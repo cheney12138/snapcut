@@ -69,18 +69,27 @@ private enum OCRViewMode: String {
 private final class OCRPanelController: NSObject, NSTextViewDelegate {
     private static let screenMargin: CGFloat = 12
     private static let headerHeight: CGFloat = 38
-    private static let qrBarHeight: CGFloat = 40
+    /// 二维码内卡行高：42pt 卡片 + 上下各 8pt 呼吸
+    private static let qrBarHeight: CGFloat = 58
+    private static let qrCardHeight: CGFloat = 42
     private static let footerHeight: CGFloat = 46
+    /// `OuterShadowView` 双层光学投影留白：窗口 = 视觉卡片外扩该尺寸，卡片本体位置 100% 不变
+    private static let shadowMargin: CGFloat = 18
     private static let bodyFont = NSFont.systemFont(ofSize: 13.5, weight: .regular)
     private static let bodyLineSpacing: CGFloat = 4.5
     /// 富文本（尤其带表格）需要更宽版面：上限 640pt
     private static let richMaxWidth: CGFloat = 640
     /// 带表格时的最小宽度，保证一列数字不至于挤成两行
     private static let richTableMinWidth: CGFloat = 480
+    /// 4 列以上宽表的面板宽度上限 / 最小可读宽度（宽度不足时每格反复折行可读性极差）。
+    private static let wideTableMaxWidth: CGFloat = 680
+    private static let wideTableMinWidth: CGFloat = 560
 
     private let panel: OCRResultPanelWindow
     private let textView: NSTextView
     private let scrollView: NSScrollView
+    /// Markdown 态的极轻代码底衬（排版态隐藏）
+    private let codeBackdrop: OCRGlassInnerCardView?
     private let result: StructuredOCRResult
     private let primaryQR: DetectedQRCode?
     private let isTextEmpty: Bool
@@ -117,8 +126,13 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         self.mode = .formatted
 
         let placement = Self.computeFrame(for: result, selection: rect, on: screen, avoidRect: avoidRect)
+        // 窗口 frame = 视觉卡片 + 四周 shadowMargin（双层投影留白）；卡片本体位置 / 尺寸完全不变
         let frame = placement
-        let size = frame.size
+        let shadowMargin = Self.shadowMargin
+        let cardSize = NSSize(
+            width: max(160, frame.width - shadowMargin * 2),
+            height: max(80, frame.height - shadowMargin * 2)
+        )
 
         let panel = OCRResultPanelWindow(
             contentRect: frame,
@@ -130,16 +144,70 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         panel.backgroundColor = .clear
         // 严格高于 OverlayWindow (.screenSaver)、ToolbarPanel (+1) 与 Tooltip (+2)，绝不被工具栏压切
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 3)
-        panel.hasShadow = true
+        // 阴影交给 OuterShadowView 的双层光学投影（贴边接触影 + 柔散环境影），窗口自带的方框阴影不要
+        panel.hasShadow = false
         panel.ignoresMouseEvents = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-        let effect = DesignTokens.Mat.glass(
-            material: DesignTokens.Mat.hud,
+        // 0) 外框：卡片外一圈透明投影留白，落在这圈留白上的鼠标全部透传给桌面
+        let outer = OCRPanelOuterView(frame: NSRect(origin: .zero, size: frame.size))
+        outer.wantsLayer = true
+
+        let shadowHost = OuterShadowView(
+            spec: .spotlight,
+            margin: shadowMargin,
             cornerRadius: DesignTokens.Radius.xl
         )
-        effect.frame = NSRect(origin: .zero, size: size)
-        effect.autoresizingMask = [.width, .height]
+        shadowHost.translatesAutoresizingMaskIntoConstraints = false
+        outer.addSubview(shadowHost)
+
+        // 视觉卡片本体矩形（用于外留白区的鼠标透传判定）
+        let cardRoot = NSView()
+        cardRoot.wantsLayer = true
+        cardRoot.translatesAutoresizingMaskIntoConstraints = false
+        outer.addSubview(cardRoot)
+        outer.cardRootView = cardRoot
+
+        // 通透液态玻璃本体：macOS 26 原生 NSGlassEffectView(.clear)，macOS 15 回落 AdaptiveGlassView。
+        // 绝不铺实色背景——透过卡片能看原文像素，才是 Snapcut 的玻璃语言。
+        let glassSurface = DesignTokens.Mat.liquidGlass(
+            cornerRadius: DesignTokens.Radius.xl,
+            style: .clear,
+            tintColor: DesignTokens.Mat.floatingGlassTint,
+            fallbackMaterial: DesignTokens.Mat.hud
+        )
+        let glassHost = glassSurface.hostView
+        glassHost.translatesAutoresizingMaskIntoConstraints = false
+        cardRoot.addSubview(glassHost)
+
+        // 内容独立宿主（盖在玻璃之上）：隔离 NSGlassEffectView 内容区对模板图的活性反转，
+        // 保证 label1/2/3 与 accent 图标在任何背景亮度下都稳定不失真。
+        let card = NSView()
+        card.wantsLayer = true
+        card.translatesAutoresizingMaskIntoConstraints = false
+        cardRoot.addSubview(card)
+
+        NSLayoutConstraint.activate([
+            shadowHost.leadingAnchor.constraint(equalTo: outer.leadingAnchor),
+            shadowHost.trailingAnchor.constraint(equalTo: outer.trailingAnchor),
+            shadowHost.topAnchor.constraint(equalTo: outer.topAnchor),
+            shadowHost.bottomAnchor.constraint(equalTo: outer.bottomAnchor),
+
+            cardRoot.leadingAnchor.constraint(equalTo: outer.leadingAnchor, constant: shadowMargin),
+            cardRoot.trailingAnchor.constraint(equalTo: outer.trailingAnchor, constant: -shadowMargin),
+            cardRoot.topAnchor.constraint(equalTo: outer.topAnchor, constant: shadowMargin),
+            cardRoot.bottomAnchor.constraint(equalTo: outer.bottomAnchor, constant: -shadowMargin),
+
+            glassHost.leadingAnchor.constraint(equalTo: cardRoot.leadingAnchor),
+            glassHost.trailingAnchor.constraint(equalTo: cardRoot.trailingAnchor),
+            glassHost.topAnchor.constraint(equalTo: cardRoot.topAnchor),
+            glassHost.bottomAnchor.constraint(equalTo: cardRoot.bottomAnchor),
+
+            card.leadingAnchor.constraint(equalTo: cardRoot.leadingAnchor),
+            card.trailingAnchor.constraint(equalTo: cardRoot.trailingAnchor),
+            card.topAnchor.constraint(equalTo: cardRoot.topAnchor),
+            card.bottomAnchor.constraint(equalTo: cardRoot.bottomAnchor),
+        ])
 
         // 1) 顶部拖拽标题栏：[图标 + 识别结果 + 字数/二维码角标] ··· [×]
         let headerBar = OCRHeaderDragView()
@@ -204,7 +272,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         paragraph.lineSpacing = Self.bodyLineSpacing
         paragraph.lineBreakMode = .byWordWrapping
 
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: max(100, size.width - 28), height: 60))
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: max(100, cardSize.width - 28), height: 60))
         textView.autoresizingMask = [.width]
         textView.drawsBackground = false
         // 富文本模式才能承接 NSTextList / NSTextTable 的段落样式（纯文本会直接被抹平）
@@ -240,21 +308,30 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         textView.isSelectable = true
         scrollView.documentView = textView
 
+        // 「Markdown」态才出现的极轻代码底衬（排版态 alpha 0，完全通透无底框）
+        let codeBackdrop: OCRGlassInnerCardView? = hasOnlyQR
+            ? nil
+            : OCRGlassInnerCardView(cornerRadius: 10, fillAlpha: 0.04)
+        // 初始态是「排版」：底衬必须先隐形，否则一打开就带一层底框
+        codeBackdrop?.alphaValue = 0
+
         let bottomDivider = OCRHairlineView()
         bottomDivider.translatesAutoresizingMaskIntoConstraints = false
 
         // 3) 底部操作栏：左侧克制快捷键提示 + 富文本双按钮（次要格式 + 当前格式主按钮）
         let hintText: String
         if hasRichDocument {
-            hintText = "↩ 复制并关闭  ·  ⌘M 切视图  ·  Esc 关闭"
+            hintText = "↩ 复制  ·  ⌘M 切视图  ·  Esc"
         } else {
-            hintText = isTextEmpty ? "Esc 关闭" : "↩ 复制并关闭  ·  Esc 关闭"
+            hintText = isTextEmpty ? "Esc" : "↩ 复制  ·  Esc"
         }
         let shortcutHint = NSTextField(labelWithString: hintText)
         shortcutHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
         shortcutHint.textColor = DesignTokens.label3
         shortcutHint.lineBreakMode = .byTruncatingTail
-        shortcutHint.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // 提示文案不得被压缩截断（需要真正缺地方时才让位，而不是一有按钮就截）
+        shortcutHint.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        shortcutHint.setContentHuggingPriority(.defaultLow, for: .horizontal)
         shortcutHint.translatesAutoresizingMaskIntoConstraints = false
 
         let copyButton: OCRPrimaryButton
@@ -276,6 +353,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         self.panel = panel
         self.textView = textView
         self.scrollView = scrollView
+        self.codeBackdrop = codeBackdrop
         self.shortcutHint = shortcutHint
         self.copyButton = copyButton
         self.modeButton = modeButton
@@ -296,19 +374,22 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             modeButton.action = #selector(copyOtherModeAndClose)
         }
 
-        effect.addSubview(headerBar)
-        effect.addSubview(topDivider)
-        if !hasOnlyQR {
-            effect.addSubview(scrollView)
+        card.addSubview(headerBar)
+        card.addSubview(topDivider)
+        if let codeBackdrop {
+            card.addSubview(codeBackdrop)
         }
-        effect.addSubview(bottomDivider)
-        effect.addSubview(shortcutHint)
-        effect.addSubview(copyButton)
+        if !hasOnlyQR {
+            card.addSubview(scrollView)
+        }
+        card.addSubview(bottomDivider)
+        card.addSubview(shortcutHint)
+        card.addSubview(copyButton)
 
         var constraints: [NSLayoutConstraint] = [
-            headerBar.topAnchor.constraint(equalTo: effect.topAnchor),
-            headerBar.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            headerBar.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            headerBar.topAnchor.constraint(equalTo: card.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: card.trailingAnchor),
             headerBar.heightAnchor.constraint(equalToConstant: Self.headerHeight),
 
             iconView.leadingAnchor.constraint(equalTo: headerBar.leadingAnchor, constant: 14),
@@ -328,19 +409,19 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             closeBtn.heightAnchor.constraint(equalToConstant: 22),
 
             topDivider.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
-            topDivider.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 14),
-            topDivider.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -14),
+            topDivider.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            topDivider.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
             topDivider.heightAnchor.constraint(equalToConstant: 0.5),
 
-            bottomDivider.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 14),
-            bottomDivider.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -14),
+            bottomDivider.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
+            bottomDivider.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -14),
             bottomDivider.heightAnchor.constraint(equalToConstant: 0.5),
-            bottomDivider.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -Self.footerHeight),
+            bottomDivider.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -Self.footerHeight),
 
-            shortcutHint.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 14),
+            shortcutHint.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 14),
             shortcutHint.centerYAnchor.constraint(equalTo: copyButton.centerYAnchor),
 
-            copyButton.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -12),
+            copyButton.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
             copyButton.topAnchor.constraint(equalTo: bottomDivider.bottomAnchor, constant: 9),
             copyButton.heightAnchor.constraint(equalToConstant: 28),
         ]
@@ -358,54 +439,62 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             )
         }
 
-        // 二维码直达动作条（在标题栏下方）
+        // 二维码直达动作条：玻璃上的轻透内卡（圆角 10 + 0.5pt 发丝边）
+        // 左侧 28×28 图标徽章 · 中间粗体标题 + 等宽截断内容 · 右侧紧凑「打开链接 / 复制」胶囊
         var bodyTopAnchor = topDivider.bottomAnchor
         if let primaryQR {
-            let qrBar = NSView()
-            qrBar.translatesAutoresizingMaskIntoConstraints = false
+            let qrCard = OCRGlassInnerCardView(cornerRadius: 10, fillAlpha: 0.045)
+            card.addSubview(qrCard)
 
-            let qrIcon = NSImageView()
-            qrIcon.image = TBIcon.symbolImage(named: "qrcode", pointSize: 13, weight: .medium, hierarchical: true)
-            qrIcon.contentTintColor = DesignTokens.accent
-            qrIcon.translatesAutoresizingMaskIntoConstraints = false
+            let badge = OCRQRBadgeView()
+
+            let qrTitle = NSTextField(labelWithString:
+                result.qrCodes.count > 1 ? "二维码 · 共 \(result.qrCodes.count) 个" : "二维码"
+            )
+            qrTitle.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+            qrTitle.textColor = DesignTokens.label1
+            qrTitle.setContentCompressionResistancePriority(.required, for: .horizontal)
+            qrTitle.translatesAutoresizingMaskIntoConstraints = false
 
             let qrLabel = NSTextField(labelWithString: primaryQR.payload)
-            qrLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-            qrLabel.textColor = DesignTokens.label1
+            qrLabel.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            qrLabel.textColor = DesignTokens.label2
             qrLabel.lineBreakMode = .byTruncatingMiddle
             qrLabel.toolTip = primaryQR.payload
             qrLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             qrLabel.translatesAutoresizingMaskIntoConstraints = false
 
-            let copyQRButton = OCRSecondaryButton(title: "复制二维码", symbol: "doc.on.doc", height: 24)
+            let copyQRButton = OCRSecondaryButton(title: "复制", symbol: "doc.on.doc", height: 24)
             copyQRButton.toolTip = "复制二维码内容"
             copyQRButton.target = self
             copyQRButton.action = #selector(copyQRPayload)
             copyQRButton.translatesAutoresizingMaskIntoConstraints = false
 
-            qrBar.addSubview(qrIcon)
-            qrBar.addSubview(qrLabel)
-            qrBar.addSubview(copyQRButton)
-            effect.addSubview(qrBar)
+            qrCard.addSubview(badge)
+            qrCard.addSubview(qrTitle)
+            qrCard.addSubview(qrLabel)
+            qrCard.addSubview(copyQRButton)
 
             constraints.append(contentsOf: [
-                qrBar.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-                qrBar.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-                qrBar.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-                qrBar.heightAnchor.constraint(equalToConstant: Self.qrBarHeight),
+                qrCard.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 8),
+                qrCard.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+                qrCard.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+                qrCard.heightAnchor.constraint(equalToConstant: Self.qrCardHeight),
 
-                qrIcon.leadingAnchor.constraint(equalTo: qrBar.leadingAnchor, constant: 14),
-                qrIcon.centerYAnchor.constraint(equalTo: qrBar.centerYAnchor),
-                qrIcon.widthAnchor.constraint(equalToConstant: 14),
-                qrIcon.heightAnchor.constraint(equalToConstant: 14),
+                badge.leadingAnchor.constraint(equalTo: qrCard.leadingAnchor, constant: 7),
+                badge.centerYAnchor.constraint(equalTo: qrCard.centerYAnchor),
 
-                qrLabel.leadingAnchor.constraint(equalTo: qrIcon.trailingAnchor, constant: 7),
-                qrLabel.centerYAnchor.constraint(equalTo: qrBar.centerYAnchor),
+                qrTitle.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 10),
+                qrTitle.topAnchor.constraint(equalTo: qrCard.topAnchor, constant: 7),
 
-                copyQRButton.trailingAnchor.constraint(equalTo: qrBar.trailingAnchor, constant: -12),
-                copyQRButton.centerYAnchor.constraint(equalTo: qrBar.centerYAnchor),
+                qrLabel.leadingAnchor.constraint(equalTo: qrTitle.leadingAnchor),
+                qrLabel.topAnchor.constraint(equalTo: qrTitle.bottomAnchor, constant: 1),
+
+                copyQRButton.trailingAnchor.constraint(equalTo: qrCard.trailingAnchor, constant: -7),
+                copyQRButton.centerYAnchor.constraint(equalTo: qrCard.centerYAnchor),
             ])
 
+            // 「打开链接」主胶囊挂在「复制」左侧（仅可打开链接时出现），两个按钮共用一条右侧基线
             var leadingButtonAnchor = copyQRButton.leadingAnchor
             if let openURL = primaryQR.openableURL {
                 let openButton = OCRPrimaryButton(title: "打开链接", symbol: "arrow.up.right.square", height: 24, fontSize: 11.5)
@@ -413,63 +502,52 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
                 openButton.target = self
                 openButton.action = #selector(openPrimaryQRLink)
                 openButton.translatesAutoresizingMaskIntoConstraints = false
-                qrBar.addSubview(openButton)
+                qrCard.addSubview(openButton)
 
                 constraints.append(contentsOf: [
                     openButton.trailingAnchor.constraint(equalTo: copyQRButton.leadingAnchor, constant: -6),
-                    openButton.centerYAnchor.constraint(equalTo: qrBar.centerYAnchor),
+                    openButton.centerYAnchor.constraint(equalTo: qrCard.centerYAnchor),
                 ])
                 leadingButtonAnchor = openButton.leadingAnchor
             }
 
-            if result.qrCodes.count > 1 {
-                let multiLabel = NSTextField(labelWithString: "共 \(result.qrCodes.count) 个")
-                multiLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
-                multiLabel.textColor = DesignTokens.label3
-                multiLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-                multiLabel.setContentHuggingPriority(.required, for: .horizontal)
-                multiLabel.translatesAutoresizingMaskIntoConstraints = false
-                qrBar.addSubview(multiLabel)
-
-                constraints.append(contentsOf: [
-                    multiLabel.leadingAnchor.constraint(greaterThanOrEqualTo: qrLabel.trailingAnchor, constant: 6),
-                    multiLabel.trailingAnchor.constraint(equalTo: leadingButtonAnchor, constant: -8),
-                    multiLabel.centerYAnchor.constraint(equalTo: qrBar.centerYAnchor),
-                ])
-            } else {
-                constraints.append(
-                    qrLabel.trailingAnchor.constraint(lessThanOrEqualTo: leadingButtonAnchor, constant: -8)
-                )
-            }
+            // 标题与内容都不得越过按钮组：URL 过长时等宽截断（toolTip 看全文）
+            constraints.append(contentsOf: [
+                qrTitle.trailingAnchor.constraint(lessThanOrEqualTo: leadingButtonAnchor, constant: -10),
+                qrLabel.trailingAnchor.constraint(lessThanOrEqualTo: leadingButtonAnchor, constant: -10),
+            ])
 
             if hasOnlyQR {
-                constraints.append(qrBar.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor))
+                // 仅二维码：卡片贴住上下分隔线之间的呼吸区，不留空文本块
+                constraints.append(
+                    qrCard.bottomAnchor.constraint(lessThanOrEqualTo: bottomDivider.topAnchor, constant: -8)
+                )
             } else {
-                let qrDivider = OCRHairlineView()
-                qrDivider.translatesAutoresizingMaskIntoConstraints = false
-                effect.addSubview(qrDivider)
-                constraints.append(contentsOf: [
-                    qrDivider.topAnchor.constraint(equalTo: qrBar.bottomAnchor),
-                    qrDivider.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 14),
-                    qrDivider.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -14),
-                    qrDivider.heightAnchor.constraint(equalToConstant: 0.5),
-                ])
-                bodyTopAnchor = qrDivider.bottomAnchor
+                bodyTopAnchor = qrCard.bottomAnchor
             }
         }
 
         if !hasOnlyQR {
             constraints.append(contentsOf: [
                 scrollView.topAnchor.constraint(equalTo: bodyTopAnchor, constant: 4),
-                scrollView.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: 12),
-                scrollView.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -12),
+                scrollView.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+                scrollView.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
                 scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -4),
             ])
+            // 代码底衬比滚动区外扩一圈（上下各 2pt，不盖住顶/底分隔线），文字不贴边
+            if let codeBackdrop {
+                constraints.append(contentsOf: [
+                    codeBackdrop.topAnchor.constraint(equalTo: scrollView.topAnchor, constant: -2),
+                    codeBackdrop.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor, constant: 2),
+                    codeBackdrop.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor, constant: -5),
+                    codeBackdrop.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor, constant: 5),
+                ])
+            }
         }
 
         if let modeButton {
             // 富文本双按钮：次按钮（另一格式）+ 主按钮（当前格式），文案随模式即时刷新
-            effect.addSubview(modeButton)
+            card.addSubview(modeButton)
             constraints.append(contentsOf: [
                 modeButton.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -8),
                 modeButton.centerYAnchor.constraint(equalTo: copyButton.centerYAnchor),
@@ -481,7 +559,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             markdownButton.target = self
             markdownButton.action = #selector(copyMarkdownTable)
             markdownButton.translatesAutoresizingMaskIntoConstraints = false
-            effect.addSubview(markdownButton)
+            card.addSubview(markdownButton)
 
             constraints.append(contentsOf: [
                 markdownButton.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -8),
@@ -495,7 +573,9 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         }
 
         NSLayoutConstraint.activate(constraints)
-        panel.contentView = effect
+        panel.contentView = outer
+        outer.layoutSubtreeIfNeeded()
+        shadowHost.refreshGeometry()
     }
 
     func present() {
@@ -745,6 +825,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         cacheCurrentEdits()
         mode = newMode
         applyContent()
+        updateCodeBackdrop(animated: animated)
         segment?.setMode(newMode, animated: animated)
         refreshFooter()
         if animated, !DesignTokens.Motion.reduceMotion {
@@ -761,6 +842,21 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         Log.event(.ocr, "ocr.panel.mode", ["mode": newMode.rawValue])
     }
 
+    /// 底衬随视图模式淡入淡出：Markdown 态才有一层极轻代码衬底，排版态 alpha 0 完全通透
+    private func updateCodeBackdrop(animated: Bool) {
+        guard let codeBackdrop else { return }
+        let target: CGFloat = mode == .markdown ? 1 : 0
+        guard animated, !DesignTokens.Motion.reduceMotion else {
+            codeBackdrop.alphaValue = target
+            return
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = DesignTokens.Motion.crossfadeDuration
+            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+            codeBackdrop.animator().alphaValue = target
+        }
+    }
+
     /// 写回正文（只在切模式时调用，程序写入不算「用户编辑」）
     private func applyContent() {
         guard !isTextEmpty else { return }
@@ -773,9 +869,9 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
 
         switch mode {
         case .markdown where hasRichDocument:
-            let mono = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
+            let mono = OCRDocumentRenderer.markdownFont
             let monoParagraph = NSMutableParagraphStyle()
-            monoParagraph.lineSpacing = Self.bodyLineSpacing
+            monoParagraph.lineSpacing = OCRDocumentRenderer.markdownLineSpacing
             monoParagraph.lineBreakMode = .byWordWrapping
             textView.isRichText = true
             textView.textStorage?.setAttributedString(markdownAttributed)
@@ -903,19 +999,32 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
 
         // 富文本（尤其带表格）需要更宽的版面：上限 640pt，表格场景最小 480pt
         let minDesiredW: CGFloat
-        let capW: CGFloat
+        var capW: CGFloat
         if hasRich {
-            // 底栏「↩ 复制并关闭 · ⌘M 切视图 · Esc 关闭」+ 双按钮实测需 456pt，留出余量
+            // 底栏「↩ 复制 · ⌘M 切视图 · Esc」+ 双按钮实测需 430pt，留出余量
             minDesiredW = hasTable ? richTableMinWidth : 480
             capW = richMaxWidth
         } else {
             minDesiredW = hasTable ? 436 : (hasQR ? 400 : 360)
             capW = (hasTable || hasQR) ? 540 : 500
         }
+        // 4 列以上宽表：每格被挤得太窄会反复折行、表头撕裂，适度放宽面板上限（屏幕可用宽留 64pt 余量）
+        let tableColumnCount = max(
+            result.tableColumnCount,
+            document?.primaryTableDimensions?.columns ?? 0
+        )
+        if hasTable, tableColumnCount >= 4 {
+            capW = max(capW, min(wideTableMaxWidth, visible.width - 64))
+        }
         let maxW = min(capW, max(320, visible.width - m * 2))
-        let width = max(320, min(max(rect.width * 0.92, minDesiredW), maxW)).rounded()
+        var desiredWidth = max(320, min(max(rect.width * 0.92, minDesiredW), maxW))
+        if hasTable, tableColumnCount >= 4 {
+            // 宽表给个最小可读宽度（仍受屏幕与上限约束）
+            desiredWidth = max(desiredWidth, min(wideTableMinWidth, maxW))
+        }
+        let width = desiredWidth.rounded()
 
-        let qrTotalH: CGFloat = hasQR ? (qrBarHeight + (hasOnlyQR ? 0 : 1)) : 0
+        let qrTotalH: CGFloat = hasQR ? qrBarHeight : 0
 
         let minH: CGFloat
         let desiredH: CGFloat
@@ -1013,12 +1122,15 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         }
 
         originY = max(visible.minY + m, min(originY, visible.maxY - height - m))
-        return CGRect(
+        // 视觉卡片本体（位置 / 尺寸 / 避让面板逻辑与入场微滑距离 100% 与之前一致）
+        let cardRect = CGRect(
             x: originX.rounded(),
             y: originY.rounded(),
             width: width.rounded(),
             height: height.rounded()
         )
+        // 窗口 = 卡片本体向外精确扩 shadowMargin：给两层光学投影留白，玻璃圆角不外翻
+        return cardRect.insetBy(dx: -shadowMargin, dy: -shadowMargin)
     }
 }
 
@@ -1070,6 +1182,94 @@ private final class OCRHairlineView: NSView {
     private func refresh() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = DesignTokens.hair.cgColor
+        }
+    }
+}
+
+/// 面板外框：透明投影留白区承载 `OuterShadowView` 双层光学影；
+/// 落在这圈留白上的鼠标一律返回 `nil` 直接透传，绝不偷吃桌面点击。
+@MainActor
+private final class OCRPanelOuterView: NSView {
+    weak var cardRootView: NSView?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let cardRootView else { return super.hitTest(point) }
+        let local = convert(point, from: superview)
+        return cardRootView.frame.contains(local) ? super.hitTest(point) : nil
+    }
+}
+
+/// 玻璃上的极轻内卡（二维码条 / Markdown 代码底衬）：
+/// 明暗自适应轻底（label α.04~.045）+ 0.5pt `hair` 发丝边，圆角连续，绝不实心厚重。
+@MainActor
+private final class OCRGlassInnerCardView: NSView {
+    private let fillAlpha: CGFloat
+
+    init(cornerRadius: CGFloat = 10, fillAlpha: CGFloat = 0.045) {
+        self.fillAlpha = fillAlpha
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        refresh()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refresh()
+    }
+
+    private func refresh() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(fillAlpha).cgColor
+            layer?.borderColor = DesignTokens.hair.cgColor
+        }
+    }
+}
+
+/// 二维码条左侧图标徽章：28×28 连续圆角，accent.soft 底 + accent 二维码符号
+@MainActor
+private final class OCRQRBadgeView: NSView {
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        layer?.cornerCurve = .continuous
+
+        let icon = NSImageView()
+        icon.image = TBIcon.symbolImage(named: "qrcode", pointSize: 12.5, weight: .medium, hierarchical: true)
+        icon.contentTintColor = DesignTokens.accent
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(icon)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 28),
+            heightAnchor.constraint(equalToConstant: 28),
+            icon.centerXAnchor.constraint(equalTo: centerXAnchor),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15),
+        ])
+        refresh()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refresh()
+    }
+
+    private func refresh() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = DesignTokens.accentSoft.cgColor
         }
     }
 }

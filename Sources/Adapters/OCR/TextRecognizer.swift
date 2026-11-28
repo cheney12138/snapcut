@@ -39,14 +39,20 @@ enum TextRecognizer {
     static func recognizeStructured(_ image: CGImage) async throws -> StructuredOCRResult {
         let start = ContinuousClock.now
         do {
-            let (blocks, qrPayloads) = try await runStructuredRecognition(image)
+            let (blocks, qrPayloads, separators) = try await runStructuredRecognition(image)
             let items = blocks.map {
                 OCRTextItem(text: $0.text, minX: $0.minX, minY: $0.minY, maxY: $0.maxY)
             }
             let plainText = OCRTextAssembler.assemble(items)
             let qrCodes = qrPayloads.map(StructuredOCRFormatter.makeQRCode(payload:))
-            let table = StructuredOCRFormatter.detectMarkdownTable(from: blocks)
-            let document = StructuredOCRFormatter.parseDocument(from: blocks)
+            let table = StructuredOCRFormatter.detectMarkdownTable(
+                from: blocks,
+                horizontalSeparators: separators
+            )
+            let document = StructuredOCRFormatter.parseDocument(
+                from: blocks,
+                horizontalSeparators: separators
+            )
 
             // 向后兼容：整图表格检测 nil、但文档里含局部混排表格时，回填首个表格的 Markdown 与行列数
             var markdownTable = table?.markdown
@@ -71,6 +77,7 @@ enum TextRecognizer {
                 "qrs": "\(qrCodes.count)",
                 "table": markdownTable != nil ? "\(tableRowCount)x\(tableColumnCount)" : "none",
                 "blocks": "\(document.blocks.count)",
+                "hsep": "\(separators.count)",
                 "rich": document.hasRichStructure ? "yes" : "no",
             ])
             return StructuredOCRResult(
@@ -204,7 +211,7 @@ enum TextRecognizer {
 
     private static func runStructuredRecognition(
         _ image: CGImage
-    ) async throws -> (blocks: [OCRPositionedBlock], qrPayloads: [String]) {
+    ) async throws -> (blocks: [OCRPositionedBlock], qrPayloads: [String], separators: [Double]) {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -240,12 +247,111 @@ enum TextRecognizer {
                         qrPayloads.append(trimmed)
                     }
 
-                    continuation.resume(returning: (blocks: blocks, qrPayloads: qrPayloads))
+                    // 视觉横分隔线（表格行边界）：纯 CoreGraphics 灰度扫描，< 2ms
+                    let separators = detectHorizontalTableSeparators(in: image)
+
+                    continuation.resume(returning: (blocks: blocks, qrPayloads: qrPayloads, separators: separators))
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
+    }
+
+    // MARK: - 视觉横分隔线检测
+
+    /// 快速检测图中的表格横向分隔线（含背景色带跳变），返回归一化 Y-down 坐标升序数组。
+    ///
+    /// 纯 CoreGraphics 灰度扫描：缩放到 720px 宽上限后逐行统计「横向连贯 + 与上下 2px 邻域
+    /// 有明显亮度差」的像素比例 —— 文字行横向黑白交替剧烈，真表格横线一行内亮度几乎不变，
+    /// 因此前者会被横向梯度门禁过滤。
+    ///
+    /// 坐标系：新建的 8-bit `CGContext` 原点在左下（未翻转），但位图缓冲区第 0 行始终对应图像
+    /// **顶部**像素（本仓库已用半黑半白探针实测确认：`data[0]` = 视觉顶部），所以
+    /// `Double(row) / Double(scanHeight)` 与 `OCRPositionedBlock.minY / maxY`（左上原点 0~1）同坐标系。
+    private static func detectHorizontalTableSeparators(in image: CGImage) -> [Double] {
+        let maxScanWidth = 720
+        let sourceWidth = image.width
+        let sourceHeight = image.height
+        guard sourceWidth >= 8, sourceHeight >= 8 else { return [] }
+
+        let scanWidth = min(sourceWidth, maxScanWidth)
+        let scale = Double(scanWidth) / Double(sourceWidth)
+        let scanHeight = Int((Double(sourceHeight) * scale).rounded())
+        // 宽度取整后仍可能算出极扁（长截图倒不会），不足以判线时直接放弃
+        guard scanWidth >= 8, scanHeight >= 8 else { return [] }
+
+        let bytesPerRow = scanWidth
+        var buffer = [UInt8](repeating: 0, count: bytesPerRow * scanHeight)
+        let colorSpace = CGColorSpaceCreateDeviceGray()
+        let didRender = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let baseAddress = raw.baseAddress,
+                  let context = CGContext(
+                      data: baseAddress,
+                      width: scanWidth,
+                      height: scanHeight,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                  ) else { return false }
+            context.interpolationQuality = .low
+            context.draw(image, in: CGRect(x: 0, y: 0, width: scanWidth, height: scanHeight))
+            return true
+        }
+        guard didRender else { return [] }
+
+        let width = scanWidth
+        let height = scanHeight
+        let rowStride = bytesPerRow
+        var candidateRows: [Int] = []
+
+        for y in 2..<(height - 2) {
+            let rowOffset = y * rowStride
+            let aboveOffset = (y - 2) * rowStride
+            let belowOffset = (y + 2) * rowStride
+            var hitCount = 0
+            for x in 0..<(width - 1) {
+                let center = Int(buffer[rowOffset + x])
+                let verticalDiff = max(
+                    abs(center - Int(buffer[aboveOffset + x])),
+                    abs(center - Int(buffer[belowOffset + x]))
+                )
+                guard verticalDiff >= 5 else { continue }
+                // 横向梯度必须平缓：过滤文字笔画的剧烈横向黑白跳变
+                guard abs(center - Int(buffer[rowOffset + x + 1])) <= 12 else { continue }
+                hitCount += 1
+            }
+            let hitRatio = Double(hitCount) / Double(width - 1)
+            if hitRatio >= 0.55 {
+                candidateRows.append(y)
+            }
+        }
+
+        guard !candidateRows.isEmpty else { return [] }
+
+        // 相邻候选行（粗线 / 抗锯齿边缘）合并成单条分隔线
+        let mergeDistance = max(4, height / 120)
+        var groups: [[Int]] = []
+        for y in candidateRows {
+            if let lastGroup = groups.last, let lastY = lastGroup.last, y - lastY <= mergeDistance {
+                groups[groups.count - 1].append(y)
+            } else {
+                groups.append([y])
+            }
+        }
+
+        var separators: [Double] = []
+        separators.reserveCapacity(groups.count)
+        for group in groups {
+            guard let first = group.first, let last = group.last else { continue }
+            let centerY = (Double(first) + Double(last)) * 0.5
+            let normalized = centerY / Double(height)
+            // 剔除紧贴图像最顶/最底的外边框
+            guard normalized >= 0.015, normalized <= 0.985 else { continue }
+            separators.append(normalized)
+        }
+        return separators.sorted()
     }
 
     private static func elapsedMs(since start: ContinuousClock.Instant) -> String {

@@ -4,8 +4,9 @@ import Foundation
 /// structured OCR 文档解析真实验证入口（纯 Core，不依赖 App / Vision / AppKit）。
 /// 由 scripts/test-structured-ocr.sh 编译运行：StructuredOCR.swift + 本文件。
 ///
-/// 9 个场景全部直接喂带坐标的 `OCRPositionedBlock`（等价于 Vision 输出的归一化包围盒），
-/// 断言解析出的文档块序列、列表层级 / 序号、表格切片、三种渲染输出与二维码安全校验。
+/// 13 个场景全部直接喂带坐标的 `OCRPositionedBlock`（等价于 Vision 输出的归一化包围盒），
+/// 断言解析出的文档块序列、列表层级 / 序号、表格切片、三种渲染输出与二维码安全校验；
+/// 场景 11–13 覆盖「表格内多行折行单元格被错拆成多行」的真实病例（横线主导 / 纯几何兜底 / 零误合并）。
 @main
 struct TestStructuredOCRMain {
     static func main() {
@@ -20,6 +21,9 @@ struct TestStructuredOCRMain {
             try test8MixedDocument()
             try test9RendersAndQR()
             try test10NoSpaceCJKListAndMixedNesting()
+            try test11WrappedTableWithSeparators()
+            try test12WrappedTableGeometryOnly()
+            try test13NoOverMergeAndTailContinuation()
             print("[TestStructuredOCR] ALL PASS ✅")
         } catch {
             print("[TestStructuredOCR] FAILED ❌: \(error)")
@@ -430,6 +434,238 @@ struct TestStructuredOCRMain {
             "HTML 子列表嵌入父 <li> 内"
         )
         try expectFalse(html.contains("</ul></li></ul>"), "HTML 无多余 </li> 闭合错位")
+    }
+
+    // MARK: - 场景 11：带视觉横分隔线的多行折行表格（真实病例：4 列 7 视觉行 → 5 逻辑行）
+
+    /// 用户实机截图里那张网页表格：第 3、4 行含折行单元格（`（DRACO）` / `3.6 倍）` /
+    /// `（Teamwork）` / `但延迟成本最重`），旧实现把 7 条视觉行当成 7 条表格行。
+    static func test11WrappedTableWithSeparators() throws {
+        print("[TestStructuredOCR] 场景11: 横分隔线主导的 4 列折行表格合出 1 表头 + 4 数据行")
+
+        let fixture = wrappedTableFixture()
+        let blocks = fixture.blocks
+        let separators = fixture.separators
+
+        // 注意：不传横线时纯几何口径也会正确合出 5 行（场景 12 断言），这里只断言块结构
+        try expectTrue(StructuredOCRFormatter.parseDocument(from: blocks).hasTable, "无横线信息时仍识别为表格")
+
+        guard let table = StructuredOCRFormatter.detectMarkdownTable(
+            from: blocks,
+            horizontalSeparators: separators
+        ) else {
+            throw Failure.message("场景11 表格检测失败")
+        }
+        try expectEqual(table.rows, 5, "横线主导合并后的逻辑行数（1 表头 + 4 数据行）")
+        try expectEqual(table.columns, 4, "列数")
+
+        let doc = StructuredOCRFormatter.parseDocument(from: blocks, horizontalSeparators: separators)
+        try expectEqual(doc.blocks.count, 1, "整图单表块")
+        guard case let .table(headers, rows)? = doc.blocks.first else {
+            throw Failure.message("期望 table 块，实际 \(String(describing: doc.blocks.first))")
+        }
+        try expectEqual(headers, ["日常工作场景", "推荐模式", "相对单智能体耗时", "核心收益与原因"], "表头")
+        try expectEqual(rows.count, 4, "数据行数")
+        try expectEqual(
+            rows[0],
+            ["单表指标查询", "单智能体 (Solo)", "1.0 倍", "响应最快"],
+            "第 1 行单行零合并"
+        )
+        try expectEqual(
+            rows[1],
+            ["复杂代码重构", "协同复核 (Boost)", "约 2.5 至 3.0 倍", "独立上下文复核"],
+            "第 2 行单行零合并"
+        )
+        try expectEqual(
+            rows[2],
+            [
+                "大型代码工程多模块并行、多策略探索、深度调研（DRACO）",
+                "蜂群并行（Swarm）",
+                "约 0.8 至 1.5 倍（较 Boost 快 1.8 至 3.6 倍）",
+                "多路径并行显著压缩等待时间，可拆分大任务提分明显",
+            ],
+            "第 3 行两视觉行合并（中英文空格智能拼接）"
+        )
+        try expectEqual(
+            rows[3],
+            [
+                "跨多份异构文档检索、多阶段长链路合规核查",
+                "团队编排（Teamwork）",
+                "约 5.0 至 6.5 倍",
+                "并发信息召回率与多阶段管理上限高，但延迟成本最重",
+            ],
+            "第 4 行两视觉行合并"
+        )
+        try expectTrue(doc.renderMarkdown().contains("| 大型代码工程多模块并行、多策略探索、深度调研（DRACO） |"), "Markdown 单元格无空格粘连")
+    }
+
+    // MARK: - 场景 12：无横分隔线的同一张表，纯几何 + 语境兜底
+
+    static func test12WrappedTableGeometryOnly() throws {
+        print("[TestStructuredOCR] 场景12: 无横线（horizontalSeparators 为空）纯几何+语境兜底")
+
+        let fixture = wrappedTableFixture()
+        let blocks = fixture.blocks
+
+        guard let table = StructuredOCRFormatter.detectMarkdownTable(from: blocks, horizontalSeparators: []) else {
+            throw Failure.message("场景12 表格检测失败")
+        }
+        try expectEqual(table.rows, 5, "纯几何兜底合并后的逻辑行数")
+        try expectEqual(table.columns, 4, "列数")
+
+        // 默认参数口径（不传 horizontalSeparators）必须与显式传 [] 完全一致
+        guard let legacy = StructuredOCRFormatter.detectMarkdownTable(from: blocks) else {
+            throw Failure.message("场景12 默认参数表格检测失败")
+        }
+        try expectEqual(legacy.markdown, table.markdown, "默认参数与空横线等价（向后兼容）")
+
+        let doc = StructuredOCRFormatter.parseDocument(from: blocks)
+        try expectEqual(doc.blocks.count, 1, "整图单表块")
+        guard case let .table(headers, rows)? = doc.blocks.first else {
+            throw Failure.message("期望 table 块，实际 \(String(describing: doc.blocks.first))")
+        }
+        try expectEqual(headers.count, 4, "表头列数")
+        try expectEqual(rows.count, 4, "数据行数")
+        try expectEqual(
+            rows[2][2],
+            "约 0.8 至 1.5 倍（较 Boost 快 1.8 至 3.6 倍）",
+            "未闭合「至」触发的折行续接"
+        )
+        try expectEqual(
+            rows[3][3],
+            "并发信息召回率与多阶段管理上限高，但延迟成本最重",
+            "稀疏列子集信号触发的折行续接"
+        )
+        try expectTrue(rows[3][0].hasSuffix("合规核查"), "第 4 行首列不得被折行行覆盖")
+    }
+
+    // MARK: - 场景 13：零误合并（满列紧凑表）+ 末尾单列折行不被截断
+
+    static func test13NoOverMergeAndTailContinuation() throws {
+        print("[TestStructuredOCR] 场景13: 满列紧凑表格零误合并 + 末行单列折行零截断")
+
+        // 13-a：行距均匀、每行满列的单行表格（横线 / 无横线两种口径都必须 4 行）
+        let columnXs = [0.06, 0.36, 0.66]
+        let denseRows = [
+            ["指标", "本月", "上月"],
+            ["收入", "1200", "980"],
+            ["成本", "800", "760"],
+            ["毛利", "400", "220"],
+        ]
+        var denseBlocks: [OCRPositionedBlock] = []
+        for (rowIndex, row) in denseRows.enumerated() {
+            let y = 0.10 + Double(rowIndex) * 0.040
+            for (columnIndex, cell) in row.enumerated() {
+                denseBlocks.append(blk(cell, x: columnXs[columnIndex], y: y, w: 0.22))
+            }
+        }
+        var denseSeparators: [Double] = []
+        for rowIndex in 0..<denseRows.count {
+            let rowTop = 0.10 + Double(rowIndex) * 0.040
+            denseSeparators.append(rowTop - 0.011)
+        }
+        denseSeparators.append(0.10 + Double(denseRows.count - 1) * 0.040 + 0.029)
+
+        let denseGeometry = StructuredOCRFormatter.parseDocument(from: denseBlocks)
+        try expectEqual(denseGeometry.primaryTableDimensions?.rows, 4, "满列紧凑表格无横线零误合并")
+
+        let denseWithSeparators = StructuredOCRFormatter.parseDocument(
+            from: denseBlocks,
+            horizontalSeparators: denseSeparators
+        )
+        try expectEqual(denseWithSeparators.primaryTableDimensions?.rows, 4, "满列紧凑表格带横线零误合并")
+        try expectEqual(
+            denseWithSeparators.renderCleanPlainText(),
+            denseGeometry.renderCleanPlainText(),
+            "横线口径与无横线口径输出一致"
+        )
+
+        // 13-b：混排文档里「末尾单列折行」的表格，残句不能被 tableRun 截断成表外段落
+        let tableXs = [0.08, 0.38, 0.68]
+        var mixedBlocks: [OCRPositionedBlock] = [
+            blk("团队交付清单", x: 0.08, y: 0.06, w: 0.44, h: 0.030),
+            blk("本季度交付情况如下表所示，各小组均按计划推进，", x: 0.08, y: 0.115, w: 0.80),
+            blk("整体质量稳定。", x: 0.08, y: 0.137, w: 0.40),
+        ]
+        let mixedRows: [[String]] = [
+            ["小组", "人数", "主要交付"],
+            ["前端", "6", "客户控制台"],
+            ["后端", "8", "调度服务与"],
+        ]
+        for (rowIndex, row) in mixedRows.enumerated() {
+            let y = 0.20 + Double(rowIndex) * 0.035
+            for (columnIndex, cell) in row.enumerated() {
+                mixedBlocks.append(blk(cell, x: tableXs[columnIndex], y: y, w: 0.22))
+            }
+        }
+        // 末行第 3 列折到第 2 行（整条视觉行只剩 1 格）
+        mixedBlocks.append(blk("数据同步", x: tableXs[2], y: 0.2885, w: 0.18))
+        mixedBlocks.append(blk("以上数据截至本季度末。", x: 0.08, y: 0.32, w: 0.44))
+
+        let mixed = StructuredOCRFormatter.parseDocument(from: mixedBlocks)
+        try expectEqual(mixed.blocks.count, 4, "标题 + 段落 + 表格 + 尾段")
+        try expectBlock(mixed.blocks[0], .heading(level: 1, text: "团队交付清单"), "混排标题")
+        try expectBlock(
+            mixed.blocks[1],
+            .paragraph(text: "本季度交付情况如下表所示，各小组均按计划推进，整体质量稳定。"),
+            "混排介绍段落"
+        )
+        guard case let .table(headers, rows) = mixed.blocks[2] else {
+            throw Failure.message("混排第 3 块应为表格，实际 \(mixed.blocks[2])")
+        }
+        try expectEqual(headers, ["小组", "人数", "主要交付"], "混排表头")
+        try expectEqual(rows.count, 2, "混排表格数据行数（末尾折行不额外占行）")
+        try expectEqual(
+            rows[1],
+            ["后端", "8", "调度服务与数据同步"],
+            "末尾单列折行并入同格，零截断零空格"
+        )
+        try expectBlock(mixed.blocks[3], .paragraph(text: "以上数据截至本季度末。"), "表后段落独立")
+        try expectTrue(
+            mixed.renderCleanPlainText().contains("后端\t8\t调度服务与数据同步"),
+            "纯文本表格里折行残句不独立成行"
+        )
+        try expectFalse(
+            mixed.renderCleanPlainText().contains("\n数据同步"),
+            "纯文本不得把折行残句渲染成表外孤立行"
+        )
+    }
+
+    // MARK: - 真实病例数据（4 列 7 视觉行 / 5 逻辑行）
+
+    /// 复刻用户截图：第 1、2 行单行，第 3、4 行各含一条折行残句；共 7 条视觉行。
+    static func wrappedTableFixture() -> (blocks: [OCRPositionedBlock], separators: [Double]) {
+        let columnXs = [0.05, 0.27, 0.50, 0.72]
+
+        func row(_ y: Double, _ cells: [String?]) -> [OCRPositionedBlock] {
+            cells.enumerated().compactMap { column, text in
+                guard let text else { return nil }
+                return blk(text, x: columnXs[column], y: y, w: 0.19)
+            }
+        }
+
+        var blocks: [OCRPositionedBlock] = []
+        blocks += row(0.100, ["日常工作场景", "推荐模式", "相对单智能体耗时", "核心收益与原因"])
+        blocks += row(0.140, ["单表指标查询", "单智能体 (Solo)", "1.0 倍", "响应最快"])
+        blocks += row(0.180, ["复杂代码重构", "协同复核 (Boost)", "约 2.5 至 3.0 倍", "独立上下文复核"])
+        blocks += row(0.220, [
+            "大型代码工程多模块并行、多策略探索、深度调研",
+            "蜂群并行（Swarm）",
+            "约 0.8 至 1.5 倍（较 Boost 快 1.8 至",
+            "多路径并行显著压缩等待时间，",
+        ])
+        blocks += row(0.240, ["（DRACO）", nil, "3.6 倍）", "可拆分大任务提分明显"])
+        blocks += row(0.280, [
+            "跨多份异构文档检索、多阶段长链路合规核查",
+            "团队编排",
+            "约 5.0 至 6.5 倍",
+            "并发信息召回率与多阶段管理上限高，",
+        ])
+        blocks += row(0.300, [nil, "（Teamwork）", nil, "但延迟成本最重"])
+
+        // 视觉横分隔线：表头下边线 + 3 条行间线 + 表格底边（折行内部没有横线）
+        let separators = [0.129, 0.169, 0.209, 0.269, 0.330]
+        return (blocks: blocks, separators: separators)
     }
 
     // MARK: - 断言工具

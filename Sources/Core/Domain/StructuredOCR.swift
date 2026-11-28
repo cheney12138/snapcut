@@ -429,15 +429,23 @@ public enum StructuredOCRFormatter {
     /// 从带坐标的 OCR 块检测表格结构并输出 GitHub Flavored Markdown 表格。
     ///
     /// 对普通单列段落、稀疏标题+页码等非表格文本保持零误判，不满足结构条件时返回 `nil`。
+    ///
+    /// - Parameter horizontalSeparators: 视觉横分隔线（归一化 Y-down 坐标，升序，见
+    ///   `TextRecognizer.detectHorizontalTableSeparators`）。传入时按横线主导合并折行单元格；
+    ///   为空时走「纯几何 + 语境」兜底，行为与旧版本兼容。
     public static func detectMarkdownTable(
-        from blocks: [OCRPositionedBlock]
+        from blocks: [OCRPositionedBlock],
+        horizontalSeparators: [Double] = []
     ) -> (markdown: String, rows: Int, columns: Int)? {
-        guard let grid = buildTable(from: blocks) else { return nil }
+        guard let grid = buildTable(from: blocks, horizontalSeparators: horizontalSeparators) else { return nil }
         return (markdown: grid.markdown, rows: grid.rowCount, columns: grid.columnCount)
     }
 
-    /// 表格聚类主流程：行聚类 → 列聚类 → 结构验证 → 网格 + Markdown。
-    private static func buildTable(from blocks: [OCRPositionedBlock]) -> TableGrid? {
+    /// 表格聚类主流程：行聚类 → 列聚类 → 折行单元格合并 → 结构验证 → 网格 + Markdown。
+    private static func buildTable(
+        from blocks: [OCRPositionedBlock],
+        horizontalSeparators: [Double] = []
+    ) -> TableGrid? {
         let cleanBlocks = sanitizeBlocks(blocks)
         guard cleanBlocks.count >= 2 else { return nil }
 
@@ -455,26 +463,40 @@ public enum StructuredOCRFormatter {
         let colCount = clustered.columnCount
         guard (2...12).contains(colCount) else { return nil }
 
-        // 4) 填充二维表格并验证结构化特征
-        var grid = Array(
+        // 4) 填充二维表格：每条「视觉行」占一格（多行折行单元格此时仍是被劈开的多行）
+        var rawGrid = Array(
             repeating: Array(repeating: "", count: colCount),
             count: rows.count
         )
         for seg in clustered.assignments {
-            let existing = grid[seg.segment.rowIndex][seg.columnIndex]
+            let existing = rawGrid[seg.segment.rowIndex][seg.columnIndex]
             if existing.isEmpty {
-                grid[seg.segment.rowIndex][seg.columnIndex] = seg.segment.text
+                rawGrid[seg.segment.rowIndex][seg.columnIndex] = seg.segment.text
             } else {
-                grid[seg.segment.rowIndex][seg.columnIndex] = joinSegmentText(existing, seg.segment.text)
+                rawGrid[seg.segment.rowIndex][seg.columnIndex] = joinSegmentText(existing, seg.segment.text)
             }
         }
 
+        // 4.5) 多行折行单元格合并：视觉行 → 逻辑行（横线主导 / 纯几何+语境兜底）
+        let bands = rows.map { row in
+            VisualRowBand(
+                minY: row.map(\.minY).min() ?? 0,
+                maxY: row.map(\.maxY).max() ?? 0
+            )
+        }
+        let grid = mergeWrappedRows(
+            in: rawGrid,
+            bands: bands,
+            horizontalSeparators: horizontalSeparators
+        )
+
+        // 5) 结构验证（合并后的逻辑行更准确：稀疏的折行残句不再拉低门禁比例）
         let rowsWithTwoPlusCols = grid.filter { row in
             row.filter { !$0.isEmpty }.count >= 2
         }.count
-        guard Double(rowsWithTwoPlusCols) / Double(rows.count) >= 0.60 else { return nil }
+        guard Double(rowsWithTwoPlusCols) / Double(grid.count) >= 0.60 else { return nil }
 
-        let totalCells = rows.count * colCount
+        let totalCells = grid.count * colCount
         let nonEmptyCells = grid.reduce(0) { partial, row in
             partial + row.filter { !$0.isEmpty }.count
         }
@@ -487,14 +509,14 @@ public enum StructuredOCRFormatter {
         }.count
         guard alignedColumnCount >= 2 else { return nil }
 
-        if rows.count == 2 {
-            let maxSegmentsInAnyRow = rowSegments.map(\.count).max() ?? 0
+        if grid.count == 2 {
+            let maxNonEmptyInAnyRow = grid.map { $0.filter { !$0.isEmpty }.count }.max() ?? 0
             // 仅 2 行时不允许聚出比单行最大段数还多的错位列，且填充率须 ≥ 75%
-            guard colCount <= maxSegmentsInAnyRow,
+            guard colCount <= maxNonEmptyInAnyRow,
                   Double(nonEmptyCells) / Double(totalCells) >= 0.75 else { return nil }
         }
 
-        // 5) 输出标准 GitHub Flavored Markdown 表格
+        // 6) 输出标准 GitHub Flavored Markdown 表格
         let escapedGrid = grid.map { row in
             row.map(escapeMarkdownCell)
         }
@@ -505,16 +527,232 @@ public enum StructuredOCRFormatter {
         }
 
         let markdown = ([headerLine, separatorLine] + bodyLines).joined(separator: "\n")
-        return TableGrid(grid: grid, markdown: markdown)
+        return TableGrid(grid: grid, markdown: markdown, sourceLineCount: rows.count)
     }
 
     /// 表格聚类结果：原始网格 + 渲染好的 Markdown。
     private struct TableGrid {
         let grid: [[String]]
         let markdown: String
+        /// 合并折行单元格之前的原始视觉行数（`grid.count` 是逻辑行数）。
+        let sourceLineCount: Int
 
         var rowCount: Int { grid.count }
         var columnCount: Int { grid.first?.count ?? 0 }
+    }
+
+    // MARK: - 多行折行单元格合并
+
+    /// 一条视觉行的垂直带（归一化 Y-down）。
+    private struct VisualRowBand {
+        let minY: Double
+        let maxY: Double
+
+        var midY: Double { (minY + maxY) * 0.5 }
+        var height: Double { max(0, maxY - minY) }
+    }
+
+    /// 折行单元格的「悬挂收尾」判定：这些字符收尾说明这句话/这个括号没结束。
+    private static let danglingTrailingCharacters: Set<Character> = [
+        "（", "(", ",", "，", "、", "：", ":", "至", "与", "和", "及", "-", "—",
+    ]
+
+    /// 收尾是连接词时，下一行该列必须还有内容才算「没写完」。
+    private static let connectiveTrailingCharacters: Set<Character> = ["与", "和", "及", "-", "—"]
+
+    /// 折行单元格的「承接开头」判定：正常新行不会以这些标点起头。
+    private static let danglingLeadingCharacters: Set<Character> = ["）", ")", "]", "、", "，", "。"]
+
+    /// 把「同一逻辑行的多条视觉行」合并成一行。
+    ///
+    /// 模式 A（视觉横分隔线主导）：横线是表格行边界的最强证据；模式 B（纯几何 + 语境兜底）：
+    /// 无横线表格或横线漏检时，靠「行距紧凑 + 稀疏列子集 / 未闭合标点」双重信号判定。
+    private static func mergeWrappedRows(
+        in rawGrid: [[String]],
+        bands: [VisualRowBand],
+        horizontalSeparators: [Double]
+    ) -> [[String]] {
+        guard rawGrid.count >= 2, rawGrid.count == bands.count else { return rawGrid }
+        if let merged = mergeWrappedRowsBySeparators(
+            grid: rawGrid,
+            bands: bands,
+            separators: horizontalSeparators
+        ) {
+            return merged
+        }
+        return mergeWrappedRowsByGeometry(grid: rawGrid, bands: bands)
+    }
+
+    /// 模式 A：相邻两条视觉行中线之间没有横线 ⇒ 同属一个单元格行。
+    ///
+    /// 返回 nil 表示横线证据不足/不可靠（内部横线 < 2 条，或合并后整表塌缩），交由模式 B 兜底。
+    private static func mergeWrappedRowsBySeparators(
+        grid: [[String]],
+        bands: [VisualRowBand],
+        separators: [Double]
+    ) -> [[String]]? {
+        guard bands.count >= 3, !separators.isEmpty else { return nil }
+        let sortedSeparators = separators.sorted()
+        let headerMidY = bands[0].midY
+        let lastMidY = bands[bands.count - 1].midY
+        // 只认落在表头中线与末行中线之间的「内部横线」；1 条可能只是表头下边线，无法区分折行
+        let innerCount = sortedSeparators.filter { $0 > headerMidY && $0 < lastMidY }.count
+        guard innerCount >= 2 else { return nil }
+
+        var merged: [[String]] = [grid[0]]
+        for index in 1..<grid.count {
+            let lowerBound = bands[index - 1].midY
+            let upperBound = bands[index].midY
+            let hasSeparator = sortedSeparators.contains { $0 > lowerBound && $0 < upperBound }
+            if hasSeparator {
+                merged.append(grid[index])
+            } else {
+                merged[merged.count - 1] = mergeRowCells(merged[merged.count - 1], grid[index])
+            }
+        }
+
+        // 安全闸门：横线漏检导致整张表塌缩成 < 2 行 ⇒ 回落到模式 B
+        guard merged.count >= 2 else { return nil }
+        return merged
+    }
+
+    /// 模式 B：无边框表格 / 横线不可靠时的纯几何 + 语境兜底。
+    private static func mergeWrappedRowsByGeometry(
+        grid: [[String]],
+        bands: [VisualRowBand]
+    ) -> [[String]] {
+        guard grid.count >= 2, grid.count == bands.count else { return grid }
+        let columnCount = grid.first?.count ?? 0
+        guard columnCount >= 2 else { return grid }
+
+        let heights = bands.map(\.height).filter { $0 > 0 }
+        let medianHeight = max(percentile(heights, 0.5), 0.0001)
+
+        var gaps: [Double] = []
+        gaps.reserveCapacity(bands.count - 1)
+        for index in 1..<bands.count {
+            gaps.append(max(0, bands[index].minY - bands[index - 1].maxY))
+        }
+        let positiveGaps = gaps.filter { $0 > 0 }.sorted()
+        // 逻辑行间距估计：正间隙的第 75 百分位。折行间隙远窄于行间距（双峰极清晰）
+        let interRowGap = positiveGaps.isEmpty ? 0 : percentile(positiveGaps, 0.75)
+        let hasWideRowGap = interRowGap > medianHeight * 0.9
+
+        var merged: [[String]] = [grid[0]]
+        // 当前逻辑行的「起始视觉行」原始内容：折行只会续接已出现过的列
+        var logicalRowStart = grid[0]
+
+        for index in 1..<grid.count {
+            let currentRow = grid[index]
+            let currentNonEmpty = nonEmptyCount(currentRow)
+            let gap = gaps[index - 1]
+
+            guard currentNonEmpty > 0 else { continue }
+
+            // 1) 垂直间距紧凑（折行行距远小于逻辑行间距）
+            var isTight = gap <= max(medianHeight * 0.78, 0.008)
+            if hasWideRowGap {
+                isTight = isTight && gap < interRowGap * 0.68
+            }
+
+            if isTight {
+                let hasEmptyColumn = currentNonEmpty < columnCount
+                let punctuationSignal = continuationPunctuationSignal(
+                    previousRow: merged[merged.count - 1],
+                    currentRow: currentRow,
+                    columnCount: columnCount
+                ) && (hasEmptyColumn || hasWideRowGap)
+
+                if merged.count == 1 {
+                    // 表头行保护：仅「极强未闭合标点 + 极紧间距 + 稀疏列」才允许表头续行，
+                    // 避免把第 1 条数据行误并进表头
+                    let isVeryTight = gap <= max(medianHeight * 0.5, 0.004)
+                    let isSparse = currentNonEmpty * 3 <= columnCount
+                    if isVeryTight, isSparse, punctuationSignal {
+                        merged[merged.count - 1] = mergeRowCells(merged[merged.count - 1], currentRow)
+                        continue
+                    }
+                } else {
+                    // 2) 结构 / 语义续行信号
+                    let continuesExistingColumns = currentRow.enumerated().allSatisfy { column, cell in
+                        guard !cell.isEmpty else { return true }
+                        guard column < merged[merged.count - 1].count else { return false }
+                        return !merged[merged.count - 1][column].isEmpty
+                    }
+                    let sparseSubsetSignal = currentNonEmpty < columnCount
+                        && currentNonEmpty < max(nonEmptyCount(logicalRowStart), 1)
+                        && continuesExistingColumns
+                    if sparseSubsetSignal || punctuationSignal {
+                        merged[merged.count - 1] = mergeRowCells(merged[merged.count - 1], currentRow)
+                        continue
+                    }
+                }
+            }
+
+            merged.append(currentRow)
+            logicalRowStart = currentRow
+        }
+
+        return merged
+    }
+
+    /// 是否存在「上一行该列未闭合 / 本行该列以承接标点起头」的续行证据。
+    private static func continuationPunctuationSignal(
+        previousRow: [String],
+        currentRow: [String],
+        columnCount: Int
+    ) -> Bool {
+        for column in 0..<columnCount {
+            let previous = column < previousRow.count ? previousRow[column] : ""
+            let current = column < currentRow.count ? currentRow[column] : ""
+            guard !previous.isEmpty || !current.isEmpty else { continue }
+            if let last = previous.last, danglingTrailingCharacters.contains(last) {
+                if connectiveTrailingCharacters.contains(last), current.isEmpty { continue }
+                return true
+            }
+            if let first = current.first, danglingLeadingCharacters.contains(first) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 把折行残句并入同一逻辑行的对应列（空列直接填空，非空列智能拼接）。
+    private static func mergeRowCells(_ base: [String], _ extra: [String]) -> [String] {
+        var row = base
+        for (column, cell) in extra.enumerated() where !cell.isEmpty {
+            guard column < row.count else { continue }
+            if row[column].isEmpty {
+                row[column] = cell
+            } else {
+                row[column] = joinWrappedCellText(row[column], cell)
+            }
+        }
+        return row
+    }
+
+    private static func nonEmptyCount(_ row: [String]) -> Int {
+        row.reduce(0) { $0 + ($1.isEmpty ? 0 : 1) }
+    }
+
+    /// 单元格内折行拼接：中文/全角标点相邻不插空格（`深度调研` + `（DRACO）`），
+    /// 中英 / 数字边界保留自然单空格（`1.8 至` + `3.6 倍）`、`Boost` + `fast`）。
+    private static func joinWrappedCellText(_ lhs: String, _ rhs: String) -> String {
+        guard !lhs.isEmpty else { return rhs }
+        guard !rhs.isEmpty else { return lhs }
+        guard let last = lhs.last, let first = rhs.first else { return lhs + rhs }
+
+        let lastIsCJK = isCJK(last)
+        let firstIsCJK = isCJK(first)
+        if lastIsCJK || firstIsCJK {
+            let lastIsASCIIWord = last.isASCII && (last.isLetter || last.isNumber)
+            let firstIsASCIIWord = first.isASCII && (first.isLetter || first.isNumber)
+            if (lastIsCJK && firstIsASCIIWord) || (firstIsCJK && lastIsASCIIWord) {
+                return lhs + " " + rhs
+            }
+            return lhs + rhs
+        }
+        return lhs + " " + rhs
     }
 
     private static func sanitizeBlocks(_ blocks: [OCRPositionedBlock]) -> [OCRPositionedBlock] {
@@ -536,7 +774,12 @@ public enum StructuredOCRFormatter {
     /// 把带坐标的 OCR 块解析成富结构文档（标题 / 自然段 / 列表 / 混排局部表格）。
     ///
     /// 非表格文本保持零误判：单行 / 单段短文只产出一个 `.paragraph`，`hasRichStructure` 为 false。
-    public static func parseDocument(from blocks: [OCRPositionedBlock]) -> OCRDocument {
+    /// - Parameter horizontalSeparators: 视觉横分隔线（归一化 Y-down 坐标，升序）。传入时表格内
+    ///   的多行折行单元格会合并成一条逻辑行；为空时走纯几何 + 语境兜底。
+    public static func parseDocument(
+        from blocks: [OCRPositionedBlock],
+        horizontalSeparators: [Double] = []
+    ) -> OCRDocument {
         let cleanBlocks = sanitizeBlocks(blocks)
         guard !cleanBlocks.isEmpty else { return OCRDocument(blocks: []) }
 
@@ -545,8 +788,12 @@ public enum StructuredOCRFormatter {
 
         let metrics = DocumentMetrics(lines: lines)
 
-        // 整图纯表格快速通道：全文所有行都落入同一张表 ⇒ 直接输出单表（兼容旧表格路径）
-        if let whole = buildTable(from: cleanBlocks), whole.rowCount == lines.count {
+        // 整图纯表格快速通道：全文所有视觉行都落入同一张表 ⇒ 直接输出单表（兼容旧表格路径）。
+        // 多格行占比门禁保证「标题 + 段落 + 表格」的混排文档不会被整表通道吞成一张表。
+        let multiCellLineRatio = Double(lines.filter(\.isMultiCell).count) / Double(lines.count)
+        if multiCellLineRatio >= 0.55,
+           let whole = buildTable(from: cleanBlocks, horizontalSeparators: horizontalSeparators),
+           whole.sourceLineCount == lines.count {
             return OCRDocument(blocks: [tableBlock(from: whole)])
         }
 
@@ -555,7 +802,7 @@ public enum StructuredOCRFormatter {
         var index = 0
 
         while index < lines.count {
-            if lines[index].isMultiCell, let run = tableRun(startingAt: index, in: lines) {
+            if lines[index].isMultiCell, let run = tableRun(startingAt: index, in: lines, metrics: metrics) {
                 // 仅 2 行的局部切片若首行本身就是列表项（如 `2. xxx [图标] yyy` 折两行），绝不误切为表格
                 let isTwoLineListItem = run.lines.count == 2
                     && (detectOrderedMarker(run.lines[0]) != nil || detectBulletMarker(run.lines[0]) != nil)
@@ -565,7 +812,8 @@ public enum StructuredOCRFormatter {
                         runBlocks.append(contentsOf: line.blocks())
                     }
                 }
-                if !runBlocks.isEmpty, let grid = buildTable(from: runBlocks) {
+                if !runBlocks.isEmpty,
+                   let grid = buildTable(from: runBlocks, horizontalSeparators: horizontalSeparators) {
                     if !textLines.isEmpty {
                         output.append(contentsOf: parseTextLines(
                             textLines,
@@ -595,9 +843,13 @@ public enum StructuredOCRFormatter {
     }
 
     /// 扫描从 `start` 开始的局部表格切片：连续多格行，允许内部夹杂最多 1 行单格行。
+    ///
+    /// 末尾额外吸收最多 2 行「紧间距单格续行」：整表最后一行若只有某一列折到了第 2 行，
+    /// 那行残句不能被 `tableRun` 截断成表格外的孤立段落。
     private static func tableRun(
         startingAt start: Int,
-        in lines: [VisualLine]
+        in lines: [VisualLine],
+        metrics: DocumentMetrics
     ) -> (lines: [VisualLine], endIndex: Int)? {
         var collected: [VisualLine] = [lines[start]]
         var multiCellCount = 1
@@ -618,7 +870,24 @@ public enum StructuredOCRFormatter {
         }
 
         guard multiCellCount >= 2 else { return nil }
-        return (lines: collected, endIndex: start + collected.count)
+
+        // 末尾续行：整表最后一行的折行残句（最多 2 行单格、间距极紧、非列表项）
+        var tailCount = 0
+        while cursor < lines.count, tailCount < 2 {
+            let tail = lines[cursor]
+            guard !tail.isMultiCell,
+                  detectBulletMarker(tail) == nil,
+                  detectOrderedMarker(tail) == nil,
+                  !tail.fullText.isEmpty else { break }
+            let gap = tail.minY - (collected.last?.maxY ?? tail.minY)
+            guard gap <= metrics.medianHeight * 0.6,
+                  gap <= metrics.typicalLineGap * 0.9 else { break }
+            collected.append(tail)
+            cursor += 1
+            tailCount += 1
+        }
+
+        return (lines: collected, endIndex: cursor)
     }
 
     private static func tableBlock(from grid: TableGrid) -> OCRDocumentBlock {
