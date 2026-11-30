@@ -1755,6 +1755,7 @@ final class ToolbarMiniPreviewView: NSView {
         case .mosaic: return .mosaic
         case .sequence: return .sequence
         case .highlight: return .highlight
+        case .spotlight: return .spotlight
         }
     }
 }

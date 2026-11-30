@@ -89,6 +89,27 @@ final class ToolbarPanel: NSPanel {
     /// - `commit == true`：颜色点选 / 滑杆松手，整段拖动只占一步撤销
     var onStyleChange: ((_ colorIndex: Int?, _ strokeWidth: CGFloat?, _ commit: Bool) -> Void)?
 
+    /// 打码风格（像素 / 模糊）切换：既影响下一个新画的马赛克，也原地改选中的马赛克标注
+    var onRedactStyleChange: ((AnnotationModel.RedactStyle) -> Void)?
+    /// 聚光灯洞口形态（圆角 / 直角）切换
+    var onSpotlightCornerChange: ((AnnotationModel.SpotlightCornerStyle) -> Void)?
+    /// 聚光灯压暗浓度（`commit == false` 为滑杆拖动中的预览帧）
+    var onSpotlightDimChange: ((CGFloat, Bool) -> Void)?
+
+    /// 选中已有标注的样式上下文：供二级浮岛按「选中标注自身」呈献马赛克 / 聚光灯选项
+    struct SelectionStyleContext {
+        var isMosaic = false
+        var isSpotlight = false
+        var redactStyle: AnnotationModel.RedactStyle = .pixelate
+        var spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded
+        var spotlightDimOpacity: CGFloat = 0.55
+        /// 选中马赛克标注自身的强度（滑杆初始位置按它对齐，拖了就原地改该标注）
+        var mosaicStrokeWidth: CGFloat?
+    }
+
+    /// 由 OverlayController 在选中态变化时同步（nil = 没选中任何标注）
+    var selectedStyle: SelectionStyleContext?
+
     /// 编辑画布是否有「已选中标注」：为真时即使当前是 `.none`（选择/移动态）也浮出属性胶囊，
     /// 否则选中一条线想改颜色/线宽就没有任何入口
     var annotationSelectionActive = false
@@ -172,6 +193,7 @@ final class ToolbarPanel: NSPanel {
         self.onAction = onAction
         // 新会话默认没有选中标注（上一轮残留的样式胶囊绝不能跨会话浮着）
         annotationSelectionActive = false
+        selectedStyle = nil
         lastSelectedTool = session.currentTool
         backdropStyle = BackdropStyle()
         scrollButton?.isHidden = !capabilities.supportsScroll
@@ -772,6 +794,22 @@ final class ToolbarPanel: NSPanel {
         smartAttributePill?.setBusy(busy)
     }
 
+    /// 粗细 / 强度滑杆悬停文案：马赛克按当前风格显示块大小或模糊半径
+    private func strokeHoverText(for width: CGFloat) -> String {
+        guard let session else { return String(format: "线宽 %.1f pt", width) }
+        let isMosaicContext = session.currentTool == .mosaic
+            || (session.currentTool == .none && (selectedStyle?.isMosaic ?? false))
+        guard isMosaicContext else { return String(format: "线宽 %.1f pt", width) }
+        let style = (selectedStyle?.isMosaic == true ? selectedStyle?.redactStyle : nil)
+            ?? session.redactStyle
+        switch style {
+        case .blur:
+            return String(format: "模糊 %.0f pt", CGRenderer.blurRadius(for: width))
+        case .pixelate:
+            return "马赛克 \(CGRenderer.mosaicBlockSize(for: width)) px"
+        }
+    }
+
     /// 由外部同步最新画框美化样式：更新主栏「更多」按钮提示态，并自动控制微调胶囊显隐与选中态刷新
     func updateBackdropStyle(_ style: BackdropStyle) {
         let wasEnabled = backdropStyle.enabled
@@ -815,10 +853,7 @@ final class ToolbarPanel: NSPanel {
                     self.session?.strokeWidth = width
                     // 拖动中的逐帧预览：只套样式不压栈（松手 onStrokeCommit 时整段算一步）
                     self.onStyleChange?(nil, width, false)
-                    let text = (self.session?.currentTool == .mosaic)
-                        ? "马赛克 \(Int(max(8, width * 4))) px"
-                        : String(format: "线宽 %.1f pt", width)
-                    self.handlePillHover(view: sender, text: text)
+                    self.handlePillHover(view: sender, text: self.strokeHoverText(for: width))
                 },
                 onStrokeCommit: { [weak self] width in
                     guard let self else { return }
@@ -835,6 +870,28 @@ final class ToolbarPanel: NSPanel {
                 onAutoRedact: { [weak self] in
                     self?.onAction(.autoRedact)
                 },
+                onRedactStyleSelect: { [weak self] style in
+                    guard let self else { return }
+                    self.session?.redactStyle = style
+                    self.onRedactStyleChange?(style)
+                    self.refreshSelectionState(animated: true)
+                    Log.event(.editor, "toolbar.redactStyle", ["style": style.rawValue])
+                },
+                onSpotlightCornerSelect: { [weak self] style in
+                    guard let self else { return }
+                    self.session?.spotlightCornerStyle = style
+                    self.onSpotlightCornerChange?(style)
+                    self.refreshSelectionState(animated: true)
+                    Log.event(.editor, "toolbar.spotlightCorner", ["style": style.rawValue])
+                },
+                onSpotlightDimChange: { [weak self] value, commit, sender in
+                    guard let self else { return }
+                    self.session?.spotlightDimOpacity = value
+                    self.onSpotlightDimChange?(value, commit)
+                    if !commit {
+                        self.handlePillHover(view: sender, text: "压暗 \(Int((value * 100).rounded()))%")
+                    }
+                },
                 onHoverTip: { [weak self] view, text in
                     self?.handlePillHover(view: view, text: text)
                 }
@@ -843,13 +900,27 @@ final class ToolbarPanel: NSPanel {
             return p
         }()
         pill.appearance = appearance
+        // 选中已有标注时，浮岛按「选中标注自身」呈现（如选中的是模糊马赛克 / 圆角聚光灯）
+        let selection = styleMode ? selectedStyle : nil
+        let mosaicContext = session.currentTool == .mosaic || (styleMode && (selection?.isMosaic ?? false))
+        let spotlightContext = session.currentTool == .spotlight || (styleMode && (selection?.isSpotlight ?? false))
+        let usesSelectionStyle = styleMode && (selection?.isMosaic == true || selection?.isSpotlight == true)
         pill.sync(
             tool: session.currentTool,
             colorIndex: session.colorIndex,
-            strokeWidth: session.strokeWidth,
+            strokeWidth: styleMode ? (selection?.mosaicStrokeWidth ?? session.strokeWidth) : session.strokeWidth,
             textFontSize: session.textFontSize,
             animated: animated,
-            styleMode: styleMode
+            styleMode: styleMode,
+            mosaicContext: mosaicContext,
+            spotlightContext: spotlightContext,
+            redactStyle: usesSelectionStyle ? (selection?.redactStyle ?? session.redactStyle) : session.redactStyle,
+            spotlightCornerStyle: usesSelectionStyle
+                ? (selection?.spotlightCornerStyle ?? session.spotlightCornerStyle)
+                : session.spotlightCornerStyle,
+            spotlightDimOpacity: usesSelectionStyle
+                ? (selection?.spotlightDimOpacity ?? session.spotlightDimOpacity)
+                : session.spotlightDimOpacity
         )
         let barGlobal = plannedBarFrameGlobal ?? visibleBarFrameGlobal
         // 样式模式没有「当前工具按钮」：锚在工具栏水平中心，胶囊自然浮在工具栏正上方
@@ -1239,6 +1310,7 @@ private final class TBToolButton: TBIconButton {
         case .mosaic: return .mosaic
         case .sequence: return .sequence
         case .highlight: return .highlight
+        case .spotlight: return .spotlight
         }
     }
 
@@ -1344,7 +1416,8 @@ private final class TBColorButton: NSButton {
     /// ⚠️ 必须把命中测试指回按钮自身：装饰性的 dot 子视图会吃掉 mouseDown，
     /// NSButton 收不到就没有 action（病例：颜色点了完全没反应）
     override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(convert(point, from: superview)) ? self : nil
+        guard !isHiddenOrHasHiddenAncestor, alphaValue > 0.01 else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
     }
 
     override func updateTrackingAreas() {
@@ -1356,6 +1429,7 @@ private final class TBColorButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         onHover?(true)
         guard !DesignTokens.Motion.reduceMotion, let layer = dot.layer else { return }
         let b = dot.bounds
@@ -1371,6 +1445,7 @@ private final class TBColorButton: NSButton {
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         onHover?(false)
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.14)
@@ -1456,6 +1531,8 @@ private final class TBStrokeSlider: NSView {
 
     private let minWidth: CGFloat
     private let maxWidth: CGFloat
+    /// 取值量化步长（粗细 0.1pt；聚光灯压暗浓度传 0.01）
+    private let quantum: CGFloat
     private var currentValue: CGFloat
 
     private let minDotLayer = CALayer()
@@ -1482,16 +1559,17 @@ private final class TBStrokeSlider: NSView {
     var value: CGFloat {
         get { currentValue }
         set {
-            let clamped = Self.clamp(newValue, min: minWidth, max: maxWidth)
-            guard abs(clamped - currentValue) > 0.01 else { return }
+            let clamped = clampedValue(newValue)
+            guard abs(clamped - currentValue) > 0.001 else { return }
             currentValue = clamped
             layoutSliderLayers(animated: false)
         }
     }
 
-    init(minWidth: CGFloat = 2.0, maxWidth: CGFloat = 10.0, compactForPill: Bool = false) {
+    init(minWidth: CGFloat = 2.0, maxWidth: CGFloat = 10.0, compactForPill: Bool = false, quantum: CGFloat = 0.1) {
         self.minWidth = minWidth
         self.maxWidth = maxWidth
+        self.quantum = max(0.001, quantum)
         self.currentValue = minWidth
 
         if compactForPill || TBStyle.buttonSide <= 32 {
@@ -1581,7 +1659,9 @@ private final class TBStrokeSlider: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(convert(point, from: superview)) ? self : nil
+        // 严禁隐藏态滑杆（如聚光灯 dimSlider 在马赛克模式下）拦截点击事件
+        guard !isHiddenOrHasHiddenAncestor, alphaValue > 0.01 else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
     }
 
     override func layout() {
@@ -1603,12 +1683,14 @@ private final class TBStrokeSlider: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         isHot = true
         updateKnobState(animated: true)
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         isHot = false
         if !isDragging {
             updateKnobState(animated: true)
@@ -1617,15 +1699,16 @@ private final class TBStrokeSlider: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         let local = convert(event.locationInWindow, from: nil)
         let (trackLeft, trackRight) = trackSpan()
-        // 点击左右极点圆点：步进 ±1.0pt 并柔和滑移
+        // 点击左右极点圆点：步进（粗细 ±1pt；小量程滑杆按更细步长）并柔和滑移
         if local.x < trackLeft - 2 {
-            stepBy(-1.0)
+            stepBy(-stepIncrement)
             return
         }
         if local.x > trackRight + 2 {
-            stepBy(1.0)
+            stepBy(stepIncrement)
             return
         }
         isDragging = true
@@ -1634,7 +1717,7 @@ private final class TBStrokeSlider: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isDragging else { return }
+        guard isDragging, !isHiddenOrHasHiddenAncestor else { return }
         let local = convert(event.locationInWindow, from: nil)
         updateValue(from: local.x, animated: false)
     }
@@ -1652,13 +1735,14 @@ private final class TBStrokeSlider: NSView {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         let delta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
             ? event.scrollingDeltaX
             : event.scrollingDeltaY
         guard abs(delta) > 0.05 else { return }
-        let step = delta * 0.08
-        let next = Self.clamp(currentValue + step, min: minWidth, max: maxWidth)
-        if abs(next - currentValue) >= 0.05 {
+        let step = delta * (quantum <= 0.02 ? 0.01 : 0.08)
+        let next = clampedValue(currentValue + step)
+        if abs(next - currentValue) >= quantum * 0.5 {
             currentValue = next
             layoutSliderLayers(animated: false)
             onChange?(currentValue)
@@ -1666,9 +1750,14 @@ private final class TBStrokeSlider: NSView {
         }
     }
 
+    /// 极点圆点点击的步进量（量程小到 0.5 这类透明度滑杆时不能再用 1.0）
+    private var stepIncrement: CGFloat {
+        quantum <= 0.02 ? max(0.05, quantum) : 1.0
+    }
+
     private func stepBy(_ delta: CGFloat) {
-        let next = Self.clamp(currentValue + delta, min: minWidth, max: maxWidth)
-        guard abs(next - currentValue) >= 0.05 else { return }
+        let next = clampedValue(currentValue + delta)
+        guard abs(next - currentValue) >= quantum * 0.5 else { return }
         currentValue = next
         layoutSliderLayers(animated: true)
         onChange?(currentValue)
@@ -1687,8 +1776,8 @@ private final class TBStrokeSlider: NSView {
         let centerStart = trackLeft + knobWidth / 2
         let t = min(1, max(0, (localX - centerStart) / travel))
         let raw = minWidth + t * (maxWidth - minWidth)
-        let next = Self.clamp(raw, min: minWidth, max: maxWidth)
-        if abs(next - currentValue) >= 0.05 || isDragging {
+        let next = clampedValue(raw)
+        if abs(next - currentValue) >= quantum * 0.5 || isDragging {
             currentValue = next
             layoutSliderLayers(animated: animated)
             onChange?(currentValue)
@@ -1785,9 +1874,10 @@ private final class TBStrokeSlider: NSView {
         CATransaction.commit()
     }
 
-    private static func clamp(_ v: CGFloat, min minVal: CGFloat, max maxVal: CGFloat) -> CGFloat {
-        let clamped = Swift.min(maxVal, Swift.max(minVal, v))
-        return (clamped * 10).rounded() / 10
+    private func clampedValue(_ v: CGFloat) -> CGFloat {
+        let clamped = Swift.min(maxWidth, Swift.max(minWidth, v))
+        let steps = (clamped / quantum).rounded()
+        return Swift.min(maxWidth, Swift.max(minWidth, steps * quantum))
     }
 }
 
@@ -2174,6 +2264,7 @@ private extension EditorSession.Tool {
         case .mosaic: return "checkerboard.rectangle"
         case .sequence: return "number.circle"
         case .highlight: return "highlighter"
+        case .spotlight: return "light.beacon.max"   // 实际用自绘矢量图标（见 TBIcon.spotlightImage）
         }
     }
 
@@ -2358,6 +2449,9 @@ private final class SmartToolAttributePillPanel: NSPanel {
     private let onStrokeCommit: (CGFloat) -> Void
     private let onFontSizeSelect: (Int) -> Void
     private let onAutoRedact: () -> Void
+    private let onRedactStyleSelect: (AnnotationModel.RedactStyle) -> Void
+    private let onSpotlightCornerSelect: (AnnotationModel.SpotlightCornerStyle) -> Void
+    private let onSpotlightDimChange: (CGFloat, Bool, NSView) -> Void
     private let onHoverTip: (NSView?, String?) -> Void
 
     private let glassSurface: DesignTokens.Mat.LiquidGlassSurface
@@ -2378,8 +2472,20 @@ private final class SmartToolAttributePillPanel: NSPanel {
     private var fontSizeButtons: [Int: BackdropOptionPillButton] = [:]
     private let redactButton = SmartRedactPillButton()
 
-    private var currentTool: EditorSession.Tool = .none
+    // M7：马赛克「像素 | 模糊」二态胶囊 + 聚光灯「圆角 | 直角」胶囊与压暗浓度滑杆
+    private let redactStyleGroup = NSStackView()
+    private var redactStyleButtons: [AnnotationModel.RedactStyle: BackdropOptionPillButton] = [:]
+    private let redactStyleSeparator = TBHairlineView()
+    private let spotlightCornerGroup = NSStackView()
+    private var spotlightCornerButtons: [AnnotationModel.SpotlightCornerStyle: BackdropOptionPillButton] = [:]
+    private let spotlightSeparator = TBHairlineView()
+    /// 压暗浓度滑杆（量程 0.30–0.80，quantum 0.01 = 1% 步进）
+    private let dimSlider = TBStrokeSlider(minWidth: 0.30, maxWidth: 0.80, compactForPill: true, quantum: 0.01)
+
     private var currentColorIndex = 0
+    private var currentRedactStyle: AnnotationModel.RedactStyle = .pixelate
+    private var currentMosaicContext = false
+    private var currentStrokeValue: CGFloat = 2
     private var lastAnchorGlobalX: CGFloat = 0
     private var openedBelowBar = false
     private var hideToken = 0
@@ -2394,6 +2500,9 @@ private final class SmartToolAttributePillPanel: NSPanel {
         onStrokeCommit: @escaping (CGFloat) -> Void,
         onFontSizeSelect: @escaping (Int) -> Void,
         onAutoRedact: @escaping () -> Void,
+        onRedactStyleSelect: @escaping (AnnotationModel.RedactStyle) -> Void,
+        onSpotlightCornerSelect: @escaping (AnnotationModel.SpotlightCornerStyle) -> Void,
+        onSpotlightDimChange: @escaping (CGFloat, Bool, NSView) -> Void,
         onHoverTip: @escaping (NSView?, String?) -> Void
     ) {
         self.onColorSelect = onColorSelect
@@ -2401,6 +2510,9 @@ private final class SmartToolAttributePillPanel: NSPanel {
         self.onStrokeCommit = onStrokeCommit
         self.onFontSizeSelect = onFontSizeSelect
         self.onAutoRedact = onAutoRedact
+        self.onRedactStyleSelect = onRedactStyleSelect
+        self.onSpotlightCornerSelect = onSpotlightCornerSelect
+        self.onSpotlightDimChange = onSpotlightDimChange
         self.onHoverTip = onHoverTip
         self.glassSurface = DesignTokens.Mat.fixedLightCrystalBlur(
             cornerRadius: 11,
@@ -2484,6 +2596,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
         contentStack.orientation = .horizontal
         contentStack.alignment = .centerY
         contentStack.spacing = 8
+        contentStack.detachesHiddenViews = true
         contentStack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         foregroundHost.addSubview(contentStack)
@@ -2527,7 +2640,33 @@ private final class SmartToolAttributePillPanel: NSPanel {
         colorSeparator.heightAnchor.constraint(equalToConstant: 16).isActive = true
         contentStack.addArrangedSubview(colorSeparator)
 
-        // 3) 线宽 / 马赛克块大小滑杆
+        // 2.5) 马赛克「像素 | 模糊」二态胶囊（紧贴强度滑杆左侧）
+        redactStyleGroup.orientation = .horizontal
+        redactStyleGroup.alignment = .centerY
+        redactStyleGroup.spacing = 2
+        let redactStyles: [(style: AnnotationModel.RedactStyle, title: String)] = [
+            (.pixelate, "像素"),
+            (.blur, "模糊"),
+        ]
+        for item in redactStyles {
+            let btn = BackdropOptionPillButton(title: item.title, symbolName: nil, monospacedDigits: false)
+            btn.target = self
+            btn.action = #selector(redactStyleTapped(_:))
+            btn.tag = item.style == .pixelate ? 0 : 1
+            btn.onHover = { [weak self, weak btn] inside in
+                self?.onHoverTip(inside ? btn : nil, inside ? "打码风格：\(item.title)" : nil)
+            }
+            redactStyleButtons[item.style] = btn
+            redactStyleGroup.addArrangedSubview(btn)
+        }
+        contentStack.addArrangedSubview(redactStyleGroup)
+
+        redactStyleSeparator.translatesAutoresizingMaskIntoConstraints = false
+        redactStyleSeparator.widthAnchor.constraint(equalToConstant: 0.5).isActive = true
+        redactStyleSeparator.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        contentStack.addArrangedSubview(redactStyleSeparator)
+
+        // 3) 线宽 / 马赛克块大小（模糊半径）滑杆
         strokeSlider.onChange = { [weak self] width in
             guard let self else { return }
             self.onStrokeChange(width, self.strokeSlider)
@@ -2541,10 +2680,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
                 self.onHoverTip(nil, nil)
                 return
             }
-            let tip = (self.currentTool == .mosaic)
-                ? "马赛克 \(Int(max(8, self.strokeSlider.value * 4))) px"
-                : String(format: "线宽 %.1f pt", self.strokeSlider.value)
-            self.onHoverTip(self.strokeSlider, tip)
+            self.onHoverTip(self.strokeSlider, self.strokeHoverTip)
         }
         contentStack.addArrangedSubview(strokeSlider)
 
@@ -2580,6 +2716,50 @@ private final class SmartToolAttributePillPanel: NSPanel {
         }
         contentStack.addArrangedSubview(redactButton)
 
+        // 6) 聚光灯「圆角 | 直角」胶囊 + 压暗浓度滑杆
+        spotlightCornerGroup.orientation = .horizontal
+        spotlightCornerGroup.alignment = .centerY
+        spotlightCornerGroup.spacing = 2
+        let cornerStyles: [(style: AnnotationModel.SpotlightCornerStyle, title: String)] = [
+            (.rounded, "圆角"),
+            (.sharp, "直角"),
+        ]
+        for item in cornerStyles {
+            let btn = BackdropOptionPillButton(title: item.title, symbolName: nil, monospacedDigits: false)
+            btn.target = self
+            btn.action = #selector(spotlightCornerTapped(_:))
+            btn.tag = item.style == .rounded ? 0 : 1
+            btn.onHover = { [weak self, weak btn] inside in
+                self?.onHoverTip(inside ? btn : nil, inside ? "洞口形态：\(item.title)" : nil)
+            }
+            spotlightCornerButtons[item.style] = btn
+            spotlightCornerGroup.addArrangedSubview(btn)
+        }
+        contentStack.addArrangedSubview(spotlightCornerGroup)
+
+        spotlightSeparator.translatesAutoresizingMaskIntoConstraints = false
+        spotlightSeparator.widthAnchor.constraint(equalToConstant: 0.5).isActive = true
+        spotlightSeparator.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        contentStack.addArrangedSubview(spotlightSeparator)
+
+        dimSlider.onChange = { [weak self] value in
+            guard let self else { return }
+            self.onSpotlightDimChange(value, false, self.dimSlider)
+        }
+        dimSlider.onCommit = { [weak self] value in
+            guard let self else { return }
+            self.onSpotlightDimChange(value, true, self.dimSlider)
+        }
+        dimSlider.onHover = { [weak self] inside in
+            guard let self else { return }
+            guard inside else {
+                self.onHoverTip(nil, nil)
+                return
+            }
+            self.onHoverTip(self.dimSlider, "压暗 \(Int((self.dimSlider.value * 100).rounded()))%")
+        }
+        contentStack.addArrangedSubview(dimSlider)
+
         contentView = outer
     }
 
@@ -2593,24 +2773,41 @@ private final class SmartToolAttributePillPanel: NSPanel {
         strokeWidth: CGFloat,
         textFontSize: Int,
         animated: Bool,
-        styleMode: Bool = false
+        styleMode: Bool = false,
+        mosaicContext: Bool = false,
+        spotlightContext: Bool = false,
+        redactStyle: AnnotationModel.RedactStyle = .pixelate,
+        spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded,
+        spotlightDimOpacity: CGFloat = 0.55
     ) {
         let colorChanged = colorIndex != currentColorIndex
-        currentTool = tool
         currentColorIndex = colorIndex
+        currentRedactStyle = redactStyle
+        currentMosaicContext = mosaicContext
+        currentStrokeValue = strokeWidth
 
-        // 样式模式（选中已有标注、当前是 .none 选择态）：只露「颜色 + 线宽」
-        let showColors = styleMode || (tool != .none && tool != .mosaic)
-        let showStroke = styleMode || (tool == .arrow || tool == .rect || tool == .ellipse || tool == .highlight || tool == .sequence || tool == .mosaic)
+        // 样式模式（选中已有标注、当前是 .none 选择态）：只露「颜色 + 线宽」；
+        // 选中的是马赛克 / 聚光灯时改为呈献对应专属选项
+        let showColors = !spotlightContext && (styleMode || (tool != .none && tool != .mosaic))
+        let showStroke = !spotlightContext
+            && (styleMode || (tool == .arrow || tool == .rect || tool == .ellipse
+                              || tool == .highlight || tool == .sequence || tool == .mosaic))
         let showFontSize = !styleMode && (tool == .text)
         let showRedact = !styleMode && (tool == .mosaic)
+        let showRedactStyle = mosaicContext
+        let showSpotlightOptions = spotlightContext
 
         colorsGroup.isHidden = !showColors
         strokeSlider.isHidden = !showStroke
         fontSizeGroup.isHidden = !showFontSize
         redactButton.isHidden = !showRedact
-        colorSeparator.isHidden = !(showColors && (showStroke || showFontSize))
+        colorSeparator.isHidden = !(showColors && (showStroke || showFontSize || showRedactStyle))
         redactSeparator.isHidden = !(showStroke && showRedact)
+        redactStyleGroup.isHidden = !showRedactStyle
+        redactStyleSeparator.isHidden = !showRedactStyle
+        spotlightCornerGroup.isHidden = !showSpotlightOptions
+        spotlightSeparator.isHidden = !showSpotlightOptions
+        dimSlider.isHidden = !showSpotlightOptions
 
         for (i, btn) in colorButtons.enumerated() {
             let isSel = (i == colorIndex)
@@ -2623,9 +2820,29 @@ private final class SmartToolAttributePillPanel: NSPanel {
         for (sz, btn) in fontSizeButtons {
             btn.setSelected(sz == textFontSize)
         }
+        for (style, btn) in redactStyleButtons {
+            btn.setSelected(style == redactStyle)
+        }
+        for (style, btn) in spotlightCornerButtons {
+            btn.setSelected(style == spotlightCornerStyle)
+        }
+        dimSlider.value = min(0.80, max(0.30, spotlightDimOpacity))
 
         contentView?.layoutSubtreeIfNeeded()
         updateColorRing(show: showColors, colorIndex: colorIndex, animated: animated)
+    }
+
+    /// 强度滑杆悬停文案：马赛克按当前风格给块大小 / 模糊半径
+    private var strokeHoverTip: String {
+        guard currentMosaicContext else {
+            return String(format: "线宽 %.1f pt", currentStrokeValue)
+        }
+        switch currentRedactStyle {
+        case .blur:
+            return String(format: "模糊 %.0f pt", CGRenderer.blurRadius(for: currentStrokeValue))
+        case .pixelate:
+            return "马赛克 \(CGRenderer.mosaicBlockSize(for: currentStrokeValue)) px"
+        }
     }
 
     private func updateColorRing(show: Bool, colorIndex: Int, animated: Bool) {
@@ -2779,6 +2996,16 @@ private final class SmartToolAttributePillPanel: NSPanel {
 
     @objc private func redactTapped() {
         onAutoRedact()
+    }
+
+    @objc private func redactStyleTapped(_ sender: NSButton) {
+        let style: AnnotationModel.RedactStyle = sender.tag == 1 ? .blur : .pixelate
+        onRedactStyleSelect(style)
+    }
+
+    @objc private func spotlightCornerTapped(_ sender: NSButton) {
+        let style: AnnotationModel.SpotlightCornerStyle = sender.tag == 1 ? .sharp : .rounded
+        onSpotlightCornerSelect(style)
     }
 }
 
@@ -3487,12 +3714,14 @@ private final class BackdropOptionPillButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         isHot = true
         applyStyle()
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         isHot = false
         applyStyle()
         onHover?(false)

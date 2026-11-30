@@ -37,6 +37,7 @@ private struct HistoryIndexEntry: Codable, Sendable {
     var windowTitle: String?
     var ocrText: String
     var hasEditableAnnotations: Bool
+    var isStarred: Bool
 
     init(
         id: String,
@@ -46,7 +47,8 @@ private struct HistoryIndexEntry: Codable, Sendable {
         sourceApp: String? = nil,
         windowTitle: String? = nil,
         ocrText: String = "",
-        hasEditableAnnotations: Bool = false
+        hasEditableAnnotations: Bool = false,
+        isStarred: Bool = false
     ) {
         self.id = id
         self.date = date
@@ -56,6 +58,7 @@ private struct HistoryIndexEntry: Codable, Sendable {
         self.windowTitle = windowTitle
         self.ocrText = ocrText
         self.hasEditableAnnotations = hasEditableAnnotations
+        self.isStarred = isStarred
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -67,6 +70,7 @@ private struct HistoryIndexEntry: Codable, Sendable {
         case windowTitle
         case ocrText
         case hasEditableAnnotations
+        case isStarred
     }
 
     init(from decoder: Decoder) throws {
@@ -79,6 +83,8 @@ private struct HistoryIndexEntry: Codable, Sendable {
         windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
         ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
         hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
+        // 旧版 index.json 无此字段：缺省即未星标
+        isStarred = try container.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
     }
 
     var pixelSize: CGSize { CGSize(width: width, height: height) }
@@ -110,6 +116,8 @@ final class HistoryStore {
         var windowTitle: String? = nil
         var ocrText: String = ""
         var hasEditableAnnotations: Bool = false
+        /// 星标置顶：星标条目免于普通 LRU 淘汰（index.json 兼容旧版缺字段）
+        var isStarred: Bool = false
 
         var record: HistoryRecord {
             HistoryRecord(
@@ -120,7 +128,8 @@ final class HistoryStore {
                 sourceApp: sourceApp,
                 windowTitle: windowTitle,
                 ocrText: ocrText,
-                hasEditableAnnotations: hasEditableAnnotations
+                hasEditableAnnotations: hasEditableAnnotations,
+                isStarred: isStarred
             )
         }
     }
@@ -141,6 +150,11 @@ final class HistoryStore {
 
     /// 导出后是否自动后台执行本地 OCR 文本索引
     var autoIndexOCREnabled: Bool = true
+
+    /// 按天数自动清理历史（0 = 不按时间清理；由 AppSettings.historyAutoCleanDays 同步进来）
+    ///
+    /// 只清理**未星标**条目，星标条目永久免于自动清理。
+    var autoCleanDays: Int = 0
 
     /// 条目新增、清空或后台 OCR 回填完成时在 MainActor 通知 UI（如刷新 Spotlight 面板）
     var onItemsChanged: (() -> Void)?
@@ -190,6 +204,11 @@ final class HistoryStore {
             }
             if needsPersist { persistIndex() }
             Log.event(.history, "history.load", ["count": "\(itemsCache.count)", "source": "index"])
+            // 载入索引后按时间自动清理一次（异步安全时机：init 里不抢启动，
+            // 且 autoCleanDays 此时通常还是 0，由 AppCoordinator 注入后再触发真实清理）
+            Task { @MainActor [weak self] in
+                self?.pruneExpiredIfNeeded()
+            }
         } else {
             // 索引缺失/损坏：后台扫描目录里的 png 按文件时间重建，不阻塞启动
             Log.event(.history, "history.load", ["count": "0", "source": "rebuild"])
@@ -288,6 +307,44 @@ final class HistoryStore {
         HistorySearch.filter(records(), query: query)
     }
 
+    /// 结构化检索（星标 / 精确来源 App / `@App` 与普通关键词叠加）
+    func search(criteria: HistoryFilterCriteria) -> [HistorySearchMatch] {
+        HistorySearch.filter(records(), criteria: criteria)
+    }
+
+    /// 来源 App 统计面（胶囊栏前 N 个高频来源）
+    func appFacets(limit: Int = 6) -> [HistoryAppFacet] {
+        HistorySearch.appFacets(from: records(), limit: limit)
+    }
+
+    /// 切换星标状态，返回切换后的新状态（找不到该条目时返回 `false`）
+    @discardableResult
+    func toggleStar(id: String) -> Bool {
+        guard let idx = itemsCache.firstIndex(where: { $0.id == id }) else {
+            Log.event(.history, "history.star.missing", ["id": id])
+            return false
+        }
+        let newState = !itemsCache[idx].isStarred
+        itemsCache[idx].isStarred = newState
+        Log.event(.history, "history.star.toggle", ["id": id, "starred": "\(newState)"])
+        persistIndex()
+        onItemsChanged?()
+        return newState
+    }
+
+    /// 显式设置星标状态（幂等：状态未变时不落盘、不通知 UI）
+    func setStarred(_ starred: Bool, id: String) {
+        guard let idx = itemsCache.firstIndex(where: { $0.id == id }) else {
+            Log.event(.history, "history.star.missing", ["id": id])
+            return
+        }
+        guard itemsCache[idx].isStarred != starred else { return }
+        itemsCache[idx].isStarred = starred
+        Log.event(.history, "history.star.set", ["id": id, "starred": "\(starred)"])
+        persistIndex()
+        onItemsChanged?()
+    }
+
     /// 从 `<id>.png` 解码完整原图
     func loadFullImage(for id: String) -> CGImage? {
         let url = HistoryPaths.imageURL(for: id)
@@ -363,30 +420,136 @@ final class HistoryStore {
         return copyToPasteboard(fallback)
     }
 
-    /// 一键清空：内存索引立即置空，磁盘删除放后台
-    func clearAll() {
-        let removed = itemsCache.count
-        itemsCache = []
-        thumbnailCache.removeAllObjects()
+    /// 一键清空：默认**仅清空非星标条目**（护城河：星标不会被误删）
+    ///
+    /// - `includeStarred = false`（默认）：内存索引保留星标条目，仅删非星标的 PNG / sidecar，
+    ///   旧调用点 `clearAll()` 零编译破坏；
+    /// - `includeStarred = true`：整库清空（用户显式确认后的行为，与旧版等价）；
+    /// - 返回实际移除条数（UI 用它弹精确提示「已清理 N 条历史」，忽略返回值也零回归）。
+    @discardableResult
+    func clearAll(includeStarred: Bool = false) -> Int {
+        if includeStarred {
+            let removed = itemsCache.count
+            guard removed > 0 else {
+                Log.event(.history, "history.clear", ["removed": "0", "scope": "all"])
+                return 0
+            }
+            itemsCache = []
+            thumbnailCache.removeAllObjects()
+            prewarmTask?.cancel()
+            prewarmTask = nil
+            backfillTask?.cancel()
+            backfillTask = nil
+            ocrQueueTask?.cancel()
+            ocrQueueTask = nil
+            Log.event(.history, "history.clear", ["removed": "\(removed)", "scope": "all"])
+            onItemsChanged?()
+            let previous = indexWriteTask
+            indexWriteTask = Task.detached(priority: .utility) {
+                await previous?.value
+                let fm = FileManager.default
+                if let children = try? fm.contentsOfDirectory(
+                    at: HistoryPaths.directory,
+                    includingPropertiesForKeys: nil,
+                    options: .skipsHiddenFiles) {
+                    for child in children { try? fm.removeItem(at: child) }
+                }
+            }
+            return removed
+        }
+
+        let removedItems = itemsCache.filter { !$0.isStarred }
+        guard !removedItems.isEmpty else {
+            Log.event(.history, "history.clear", ["removed": "0", "scope": "unstarred"])
+            return 0
+        }
+        let removedIDs = Set(removedItems.map(\.id))
+        itemsCache.removeAll { removedIDs.contains($0.id) }
+        // 缩略图缓存键为 `id#size`，无法按 id 前缀精准摘除；残留项只占受 countLimit
+        // 约束的内存，且对应 id 不会再被请求，随新图自然滚出。
         prewarmTask?.cancel()
         prewarmTask = nil
-        backfillTask?.cancel()
-        backfillTask = nil
-        ocrQueueTask?.cancel()
-        ocrQueueTask = nil
-        Log.event(.history, "history.clear", ["removed": "\(removed)"])
-        onItemsChanged?()
-        let previous = indexWriteTask
-        indexWriteTask = Task.detached(priority: .utility) {
-            await previous?.value
-            let fm = FileManager.default
-            if let children = try? fm.contentsOfDirectory(
-                at: HistoryPaths.directory,
-                includingPropertiesForKeys: nil,
-                options: .skipsHiddenFiles) {
-                for child in children { try? fm.removeItem(at: child) }
-            }
+        var urls: [URL] = []
+        urls.reserveCapacity(removedItems.count * 3)
+        for item in removedItems {
+            urls.append(item.url)
+            urls.append(HistoryPaths.baseImageURL(for: item.id))
+            urls.append(HistoryPaths.annotationsURL(for: item.id))
         }
+        Log.event(.history, "history.clear", [
+            "removed": "\(removedItems.count)",
+            "kept": "\(itemsCache.count)",
+            "scope": "unstarred",
+        ])
+        onItemsChanged?()
+        persistIndex()
+        deleteFiles(urls)
+        return removedItems.count
+    }
+
+    /// 手动同步单条历史的删除（右键「删除」/ 快捷键 ⌘⌫）
+    ///
+    /// 允许用户显式删掉**任意**单条（含星标）：这是用户主动意图，不受 LRU 与自动清理规则约束。
+    /// 返回 `false` 表示该条目已不存在（并发/已被清理），UI 侧不必再刷。
+    @discardableResult
+    func delete(id: String) -> Bool {
+        guard let index = itemsCache.firstIndex(where: { $0.id == id }) else {
+            Log.event(.history, "history.delete", ["id": id, "ok": "missing"])
+            return false
+        }
+        let item = itemsCache.remove(at: index)
+        // 缩略图缓存键为 `id#size`，无法按 id 前缀精准摘除；残留项只占受 countLimit
+        // 约束的内存，且对应 id 不会再被请求，随新图自然滚出。
+        Log.event(.history, "history.delete", [
+            "id": id,
+            "starred": "\(item.isStarred)",
+            "count": "\(itemsCache.count)",
+        ])
+        persistIndex()
+        onItemsChanged?()
+        deleteFiles([
+            item.url,
+            HistoryPaths.baseImageURL(for: id),
+            HistoryPaths.annotationsURL(for: id),
+        ])
+        return true
+    }
+
+    /// 按时间自动清理过期条目（仅非星标），返回移除条数
+    ///
+    /// 触发时机：启动载入索引后、设置变更时、以及每次新截图落盘（`commit`）时。
+    /// `autoCleanDays <= 0`（默认 / `.never`）时什么都不做——绝不偷删老用户的历史。
+    @discardableResult
+    func pruneExpiredIfNeeded(now: Date = Date()) -> Int {
+        let days = autoCleanDays
+        guard days > 0, !itemsCache.isEmpty else { return 0 }
+
+        let expiredIDs = HistoryRetention.expiredRecordIDs(
+            in: records(),
+            olderThanDays: days,
+            now: now
+        )
+        guard !expiredIDs.isEmpty else { return 0 }
+
+        let removedItems = itemsCache.filter { expiredIDs.contains($0.id) }
+        itemsCache.removeAll { expiredIDs.contains($0.id) }
+
+        var urls: [URL] = []
+        urls.reserveCapacity(removedItems.count * 3)
+        for item in removedItems {
+            urls.append(item.url)
+            urls.append(HistoryPaths.baseImageURL(for: item.id))
+            urls.append(HistoryPaths.annotationsURL(for: item.id))
+        }
+        Log.event(.history, "history.auto_clean", [
+            "removed": "\(removedItems.count)",
+            "days": "\(days)",
+            "kept": "\(itemsCache.count)",
+        ])
+        persistIndex()
+        onItemsChanged?()
+        deleteFiles(urls)
+        return removedItems.count
     }
 
     /// 缩略图（CGImageSource 按需解码 + NSCache 缓存）
@@ -601,6 +764,8 @@ final class HistoryStore {
         persistIndex()
         onItemsChanged?()
         enqueueOCRIfNeeded(id: id, image: imageForOCR)
+        // 新截图落盘后顺带按时间清理一次（高频入口 ⇒ 老条目不会被无限期留着）
+        pruneExpiredIfNeeded()
     }
 
     /// 为新落盘的条目排队执行低优先级串行 OCR 索引
@@ -649,31 +814,41 @@ final class HistoryStore {
     }
 
     /// 超出保留上限删最旧（只摘内存条目，成品 PNG + sidecar 文件删除交给 deleteFiles）
+    ///
+    /// 淘汰规则由纯领域 `HistoryRetention.evictionPlan` 决定：
+    /// - `maxItems` 只约束**非星标**条目（星标永不因普通 LRU 被淘汰）；
+    /// - 星标另有 `maxStarredItems`（200）安全硬上限，只在异常膨胀时才淘汰最旧星标。
     private func pruneIfNeeded() -> [URL] {
+        let evictedRecords = HistoryRetention.evictionPlan(records(), maxItems: maxItems)
+        guard !evictedRecords.isEmpty else { return [] }
+        let evictedIDs = Set(evictedRecords.map(\.id))
+        itemsCache.removeAll { evictedIDs.contains($0.id) }
         var evicted: [URL] = []
-        let limit = max(1, maxItems)
-        while itemsCache.count > limit {
-            let removed = itemsCache.removeLast()
-            evicted.append(removed.url)
-            evicted.append(HistoryPaths.baseImageURL(for: removed.id))
-            evicted.append(HistoryPaths.annotationsURL(for: removed.id))
+        evicted.reserveCapacity(evictedRecords.count * 3)
+        for record in evictedRecords {
+            evicted.append(HistoryPaths.imageURL(for: record.id))
+            evicted.append(HistoryPaths.baseImageURL(for: record.id))
+            evicted.append(HistoryPaths.annotationsURL(for: record.id))
         }
         return evicted
     }
 
     /// 可重编 sidecar 最多保留最近 `maxEditableItems` 条；超出条目清理 sidecar 并保留成品 PNG 与 OCR
+    ///
+    /// 淘汰优先级由 `HistoryRetention.sidecarEvictionIDs` 决定：星标条目优先保留，非星标先让位。
     private func pruneEditableSidecarsIfNeeded() -> [URL] {
+        let evictIDs = HistoryRetention.sidecarEvictionIDs(
+            records(),
+            maxEditableItems: maxEditableItems
+        )
+        guard !evictIDs.isEmpty else { return [] }
         var urlsToDelete: [URL] = []
-        var editableCount = 0
-        let editableLimit = max(0, maxEditableItems)
-        for index in itemsCache.indices where itemsCache[index].hasEditableAnnotations {
-            editableCount += 1
-            if editableCount > editableLimit {
-                let id = itemsCache[index].id
-                itemsCache[index].hasEditableAnnotations = false
-                urlsToDelete.append(HistoryPaths.baseImageURL(for: id))
-                urlsToDelete.append(HistoryPaths.annotationsURL(for: id))
-            }
+        urlsToDelete.reserveCapacity(evictIDs.count * 2)
+        for index in itemsCache.indices where evictIDs.contains(itemsCache[index].id) {
+            let id = itemsCache[index].id
+            itemsCache[index].hasEditableAnnotations = false
+            urlsToDelete.append(HistoryPaths.baseImageURL(for: id))
+            urlsToDelete.append(HistoryPaths.annotationsURL(for: id))
         }
         return urlsToDelete
     }
@@ -697,7 +872,8 @@ final class HistoryStore {
                 sourceApp: $0.sourceApp,
                 windowTitle: $0.windowTitle,
                 ocrText: $0.ocrText,
-                hasEditableAnnotations: $0.hasEditableAnnotations
+                hasEditableAnnotations: $0.hasEditableAnnotations,
+                isStarred: $0.isStarred
             )
         }
         let previous = indexWriteTask
@@ -733,7 +909,8 @@ final class HistoryStore {
             sourceApp: entry.sourceApp,
             windowTitle: entry.windowTitle,
             ocrText: entry.ocrText,
-            hasEditableAnnotations: entry.hasEditableAnnotations
+            hasEditableAnnotations: entry.hasEditableAnnotations,
+            isStarred: entry.isStarred
         )
     }
 

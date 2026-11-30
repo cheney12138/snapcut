@@ -17,7 +17,7 @@ public enum AnnotationHandle: Equatable, Hashable, Sendable {
     case start
     /// 终点手柄（`.arrow` / `.highlight`）
     case end
-    /// 左上角（`.rect` / `.mosaic` / `.ellipse`）
+    /// 左上角（`.rect` / `.mosaic` / `.spotlight` / `.ellipse`）
     case topLeft
     /// 右上角
     case topRight
@@ -158,6 +158,8 @@ public enum AnnotationEditorGeometry {
             return normalized(r)
         case .mosaic(let r):
             return normalized(r)
+        case .spotlight(let r):
+            return normalized(r)
         case .ellipse(let center, let radiusX, let radiusY):
             let rx = abs(radiusX)
             let ry = abs(radiusY)
@@ -205,7 +207,7 @@ public enum AnnotationEditorGeometry {
 
     // MARK: - 操控柄
 
-    /// 该标注可拉的操控柄（箭头/高亮给两端点；矩形/马赛克/椭圆给四角；序号与文字仅本体拖拽）
+    /// 该标注可拉的操控柄（箭头/高亮给两端点；矩形/马赛克/聚光灯/椭圆给四角；序号与文字仅本体拖拽）
     public static func handles(
         for annotation: AnnotationModel,
         textSize: CGSize? = nil
@@ -221,7 +223,7 @@ public enum AnnotationEditorGeometry {
                 AnnotationHandlePoint(handle: .start, point: from),
                 AnnotationHandlePoint(handle: .end, point: to)
             ]
-        case .rect(let r), .mosaic(let r):
+        case .rect(let r), .mosaic(let r), .spotlight(let r):
             return corners(of: normalized(r))
         case .ellipse:
             return corners(of: boundingRect(for: annotation, textSize: textSize))
@@ -262,6 +264,7 @@ public enum AnnotationEditorGeometry {
     /// - 矩形：只命中**描边环**，不拦截内部空白（框内嵌套的文字/箭头照样可点，框内拖拽仍能起选区）
     /// - 椭圆：命中椭圆边环（按平均半径把法向容差换算成归一化半径带宽）；极小椭圆退化为整块命中
     /// - 马赛克：命中整个实体面积（外扩 4pt，实体本就是"盖住的区块"语义）
+    /// - 聚光灯：与马赛克同口径的实体命中（洞口整块可点；倒序遍历保证上层标注优先）
     /// - 序号：命中徽章圆 + 4pt；文字：命中**基线对齐后的字形框**外扩（dx 6 / dy 4）
     ///
     /// - `textMetricsProvider`：UI 用 CoreText 量出的精确排版度量（优先，1:1 贴合视觉字形）
@@ -334,6 +337,10 @@ public enum AnnotationEditorGeometry {
         case .mosaic(let r):
             return normalized(r).insetBy(dx: -4, dy: -4).contains(point)
 
+        case .spotlight(let r):
+            // 与马赛克同款实体命中：洞口区域整块可点（重叠时倒序遍历保证上层标注优先）
+            return normalized(r).insetBy(dx: -4, dy: -4).contains(point)
+
         case .sequence(let anchor):
             return distance(point, anchor) <= sequenceRadius(strokeWidth: annotation.strokeWidth) + 4
 
@@ -352,7 +359,7 @@ public enum AnnotationEditorGeometry {
     ///
     /// - `.body`：整条平移
     /// - `.arrow` / `.highlight`：`.start` 移 from、`.end` 移 to
-    /// - `.rect` / `.mosaic`：拖动角、锚定对角，允许跨对角翻转（翻转后仍是合法矩形），宽/高钳制 `minSize`
+    /// - `.rect` / `.mosaic` / `.spotlight`：拖动角、锚定对角，允许跨对角翻转（翻转后仍是合法矩形），宽/高钳制 `minSize`
     /// - `.ellipse`：外接矩形按四角锚定对角缩放，再回算 center / radiusX / radiusY（半径不塌成 0）
     /// - handle 与形状不匹配：原样返回（让调用方不必先判形状）
     public static func transformed(
@@ -397,6 +404,12 @@ public enum AnnotationEditorGeometry {
                 return annotation
             }
             return replacing(annotation, with: .mosaic(newRect))
+
+        case .spotlight(let r):
+            guard let newRect = resized(r, handle: handle, delta: delta, minSize: minSize) else {
+                return annotation
+            }
+            return replacing(annotation, with: .spotlight(newRect))
 
         case .ellipse(let center, let radiusX, let radiusY):
             let box = CGRect(

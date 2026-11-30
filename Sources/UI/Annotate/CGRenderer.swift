@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreImage
 
 /// CGRenderer —— 标注绘制的唯一实现（docs/03 §6）
 ///
@@ -7,13 +8,29 @@ import CoreGraphics
 /// 导出时同一函数按最终尺寸重绘。"编辑器所见 = 导出所得"由此保证。
 /// 所有几何输入为选区本地 point 坐标（原点左上、Y 向下）。
 enum CGRenderer {
+    /// 进程级 CI 上下文（Metal GPU 加速；不缓存中间结果，避免多区域 / 多帧预览堆内存）
+    ///
+    /// `CIContext` 在现行 SDK 里已标注 `Sendable`（官方文档也明确其线程安全，鼓励跨线程复用实例），
+    /// 所以进程级静态常量在 Swift 6 严格并发下无需额外放行。
+    private static let sharedCIContext = CIContext(options: [
+        .useSoftwareRenderer: false,
+        .cacheIntermediates: false,
+    ])
+
     /// 把标注层画到 CGContext（调用方负责底图与上下文状态）
+    ///
+    /// 分层口径（M7 聚光灯）：
+    /// - 第 1 层（底图脱敏）由 `applyRedactions` 在底图像素上完成；
+    /// - 第 2 层（聚光灯全局暗罩）由 `drawSpotlights` 先铺，全部洞口共享同一层暗罩（绝不叠黑）；
+    /// - 第 3 层（其余矢量标注）永远画在暗罩之上 —— 箭头/文字/序号在聚光灯里依然高对比清晰。
     ///
     /// - Parameter contextIsYDown: 上下文是否已是 Y 向下（AppKit isFlipped 视图的
     /// cgContext 即 Y-down；导出 composite 的上下文是 Y-up + 已翻转标注层坐标系）。
     /// 文字绘制需要局部翻转，两种上下文的翻转次数不同（病例：编辑器画布上
     /// 文字倒置——Y-down 上下文里又翻了一次）
     static func render(annotations: [AnnotationModel], in size: CGSize, context: CGContext, contextIsYDown: Bool = false) {
+        // 先铺聚光灯暗罩（第 2 层），再画其余矢量标注（第 3 层）——顺序即层级
+        drawSpotlights(annotations, in: size, context: context)
         for annotation in annotations {
             draw(annotation, in: size, context: context, yDown: contextIsYDown)
         }
@@ -21,18 +38,18 @@ enum CGRenderer {
 
     /// 导出：底图 + 标注 → 合成 CGImage（选区像素坐标系）
     ///
-    /// 马赛克先对底图真实像素化（applyMosaic），再画矢量标注——
+    /// 分层顺序：底图 → 底图局部脱敏（`applyRedactions`）→ 聚光灯暗罩 → 其余矢量标注。
     /// ⚠️ 病例：旧实现 composite 只画底图 + 矢量层，马赛克仅剩矢量层里
     /// alpha 0.05 的黑罩，导出成品等于没打码（用户实报「点了没反应」）。
     static func composite(base: CGImage, annotations: [AnnotationModel], scale: CGFloat) -> CGImage {
         let width = base.width
         let height = base.height
-        // 0. 马赛克像素化：选区本地 point rect × scale → 底图像素 rect，逐个打码
+        // 0. 脱敏（像素化 / 高斯模糊）：选区本地 point rect × scale → 底图像素 rect，逐个打码
         // （与编辑器预览 renderMosaicPreview 同一算法，「编辑器所见 = 导出所得」）
-        let baseWithMosaic = applyMosaic(base: base, annotations: annotations, scale: scale)
-        guard let ctx = makeRGBA8Context(width: width, height: height, matching: baseWithMosaic) else { return base }
-        // 1. 底图（已含马赛克像素化）正常方向（Y-up 上下文直接 draw 即正立）
-        ctx.draw(baseWithMosaic, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        let baseWithRedaction = applyRedactions(base: base, annotations: annotations, scale: scale)
+        guard let ctx = makeRGBA8Context(width: width, height: height, matching: baseWithRedaction) else { return base }
+        // 1. 底图（已含脱敏像素处理）正常方向（Y-up 上下文直接 draw 即正立）
+        ctx.draw(baseWithRedaction, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
         // 2. 标注层：几何是选区本地 Y-down point 坐标 → 翻转 + 像素缩放后绘制
         ctx.saveGState()
         ctx.translateBy(x: 0, y: CGFloat(height))
@@ -43,6 +60,69 @@ enum CGRenderer {
         ctx.restoreGState()
         guard let output = ctx.makeImage() else { return base }
         return output
+    }
+
+    // MARK: - 聚光灯（压暗高亮）
+
+    /// 聚光灯洞口圆角：圆角档取 `min(8, min(w, h) * 0.25)`，直角档为 0
+    static func spotlightCornerRadius(for rect: CGRect, style: AnnotationModel.SpotlightCornerStyle) -> CGFloat {
+        switch style {
+        case .sharp:
+            return 0
+        case .rounded:
+            return min(8, min(abs(rect.width), abs(rect.height)) * 0.25)
+        }
+    }
+
+    /// 铺一层全局聚光灯暗罩（奇偶规则挖洞）+ 每个洞口描一条 1pt 半透明白内发丝边
+    ///
+    /// 多个洞口共用同一层暗罩：分次叠暗会变成 2×55% 黑，必须一次 fillPath(.evenOdd) 完成。
+    /// 两个洞口重叠时交集只会被挖掉一次（回到与洞口外同等的单层暗度），不会比背景更暗。
+    /// 暗度取所有聚光灯标注的 `spotlightDimOpacity` 最大值并钳制在 `0.25...0.85`。
+    private static func drawSpotlights(_ annotations: [AnnotationModel], in size: CGSize, context: CGContext) {
+        var holes: [(rect: CGRect, style: AnnotationModel.SpotlightCornerStyle)] = []
+        var dimOpacity: CGFloat = 0
+        for annotation in annotations {
+            guard case .spotlight(let raw) = annotation.shape else { continue }
+            let rect = normalized(raw)
+            guard rect.width > 0.5, rect.height > 0.5 else { continue }  // 拖拽起步的零尺寸 rect 跳过
+            holes.append((rect, annotation.spotlightCornerStyle))
+            dimOpacity = max(dimOpacity, annotation.spotlightDimOpacity)
+        }
+        guard !holes.isEmpty, size.width > 0, size.height > 0 else { return }
+
+        let dim = min(0.85, max(0.25, dimOpacity))
+
+        // 第 2 层：全局暗罩（外框 − 全部洞口，奇偶规则一次扣除）
+        let path = CGMutablePath()
+        path.addRect(CGRect(origin: .zero, size: size))
+        for hole in holes {
+            path.addPath(spotlightHolePath(hole.rect, style: hole.style))
+        }
+        context.saveGState()
+        context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: dim))
+        context.addPath(path)
+        context.fillPath(using: .evenOdd)
+        context.restoreGState()
+
+        // 洞口 1pt 内发丝边（极克制：低透明白线，让洞口边缘在暗底上有干净利落的收边）
+        context.saveGState()
+        context.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.45))
+        context.setLineWidth(1)
+        for hole in holes {
+            // 内缩半线宽：1pt 描边完整落在洞口内侧，不会糊溢到暗罩上
+            let inset = hole.rect.insetBy(dx: 0.5, dy: 0.5)
+            guard inset.width > 0.5, inset.height > 0.5 else { continue }
+            context.addPath(spotlightHolePath(inset, style: hole.style))
+        }
+        context.strokePath()
+        context.restoreGState()
+    }
+
+    private static func spotlightHolePath(_ rect: CGRect, style: AnnotationModel.SpotlightCornerStyle) -> CGPath {
+        let radius = spotlightCornerRadius(for: rect, style: style)
+        guard radius > 0.01 else { return CGPath(rect: rect, transform: nil) }
+        return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
     }
 
     // MARK: - 单个标注绘制
@@ -67,10 +147,15 @@ enum CGRenderer {
             drawText(a.text ?? "", at: anchor, color: color, size: a.fontSize, context: context, yDown: yDown)
 
         case .mosaic:
-            // 真实像素化在 composite / 编辑器预览阶段对底图做（applyMosaic），
+            // 真实像素化 / 高斯模糊在 composite / 编辑器预览阶段对底图做（applyRedactions），
             // 矢量层不再叠加任何罩色。
             // ⚠️ 病例：旧实现这里画 alpha 0.05 黑罩——预览/导出几乎不可见，
             // 用户实报「马赛克点了没反应」。区域几何存在标注里供打码用。
+            break
+
+        case .spotlight:
+            // 聚光灯暗罩是全局一层（多洞口共享，绝不叠黑），由 render() 开头的
+            // drawSpotlights 统一铺设，单条绘制阶段不再重复画。
             break
 
         case .sequence(let anchor):
@@ -308,7 +393,13 @@ enum CGRenderer {
         context.restoreGState()
     }
 
-    // MARK: - 马赛克像素化
+    // MARK: - 底图脱敏（像素马赛克 / 高斯模糊）
+
+    /// 单个脱敏操作（保留标注先后顺序 ⇒ 重叠区以后画的为准）
+    private enum RedactOp {
+        case pixelate(rect: CGRect, blockSize: Int)
+        case blur(rect: CGRect, radius: CGFloat)
+    }
 
     /// 块大小映射：strokeWidth 1→8px 2→16px 3→24px（预览/导出共用）
     /// （参照 Snow Shot：mosaic_block_size = 2 + 20 × strength²，块像素语义一致）
@@ -317,80 +408,166 @@ enum CGRenderer {
         Int(max(8, strokeWidth * 4))
     }
 
-    /// 对底图应用全部马赛克标注的像素化（导出 composite 与编辑器预览共用）
+    /// 高斯模糊半径（point）：strokeWidth 2→5pt、4→10pt、10→25pt，下限 4pt
+    /// （与像素化共用同一根强度滑杆，不新增交互维度）
+    static func blurRadius(for strokeWidth: CGFloat) -> CGFloat {
+        max(4, strokeWidth * 2.5)
+    }
+
+    /// 对底图应用全部脱敏标注（`.mosaic` 按各自的 `redactStyle` 走像素化或高斯模糊）
+    ///
+    /// 导出 `composite` 与编辑器预览 `renderMosaicPreview` 共用本函数 ⇒「编辑器所见 = 导出所得」。
     ///
     /// - Parameters:
     ///   - base: 底图（像素分辨率，scale 已含）
     ///   - annotations: 标注列表（geometry 为选区本地 point 坐标，Y 向下）
     ///   - scale: 底图像素 / 选区 point 的比例
-    /// - Returns: 打码后的底图（无有效马赛克时原样返回）
-    static func applyMosaic(base: CGImage, annotations: [AnnotationModel], scale: CGFloat) -> CGImage {
-        var jobs: [(rect: CGRect, blockSize: Int)] = []
-        for a in annotations {
-            if case .mosaic(let r) = a.shape {
-                let n = normalized(r)
-                guard n.width > 1, n.height > 1 else { continue }  // 拖拽起步的零尺寸 rect 跳过
-                let pxRect = CGRect(
-                    x: n.minX * scale, y: n.minY * scale,
-                    width: n.width * scale, height: n.height * scale
-                ).integral
-                jobs.append((pxRect, mosaicBlockSize(for: a.strokeWidth)))
+    /// - Returns: 脱敏后的底图（无有效区域时原样返回）
+    static func applyRedactions(base: CGImage, annotations: [AnnotationModel], scale: CGFloat) -> CGImage {
+        var ops: [RedactOp] = []
+        for annotation in annotations {
+            guard case .mosaic(let raw) = annotation.shape else { continue }
+            let n = normalized(raw)
+            guard n.width > 1, n.height > 1 else { continue }  // 拖拽起步的零尺寸 rect 跳过
+            let pxRect = CGRect(
+                x: n.minX * scale, y: n.minY * scale,
+                width: n.width * scale, height: n.height * scale
+            ).integral
+            switch annotation.redactStyle {
+            case .pixelate:
+                ops.append(.pixelate(rect: pxRect, blockSize: mosaicBlockSize(for: annotation.strokeWidth)))
+            case .blur:
+                ops.append(.blur(rect: pxRect, radius: blurRadius(for: annotation.strokeWidth) * max(1, scale)))
             }
         }
-        return pixelateRegions(of: base, regions: jobs)
+        return applyRedactOps(ops, to: base)
     }
 
-    /// 编辑器实时预览：底图 + mosaic 像素化（含拖拽中的 pending 标注）
+    /// 旧入口（签名保留，转发到 `applyRedactions`）：语义等价「全部按像素化打码」
+    static func applyMosaic(base: CGImage, annotations: [AnnotationModel], scale: CGFloat) -> CGImage {
+        applyRedactions(base: base, annotations: annotations, scale: scale)
+    }
+
+    /// 编辑器实时预览：底图 + 脱敏（含拖拽中的 pending 标注）
     ///
-    /// 与导出 composite 的像素化完全同一条路径（applyMosaic），
+    /// 与导出 composite 完全同一条路径（applyRedactions），
     /// 保证「编辑器所见 = 导出所得」。
     static func renderMosaicPreview(base: CGImage, annotations: [AnnotationModel], scale: CGFloat) -> CGImage {
-        applyMosaic(base: base, annotations: annotations, scale: scale)
+        applyRedactions(base: base, annotations: annotations, scale: scale)
     }
 
     /// 马赛克像素化：对底图多个区域做块平均（缩小再放大，GPU 加速的经典路径）
     /// - Parameter regions: 图像像素坐标（原点左上）+ 每区域块大小（px）
     static func pixelateRegions(of image: CGImage, regions: [(rect: CGRect, blockSize: Int)]) -> CGImage {
+        applyRedactOps(regions.map { RedactOp.pixelate(rect: $0.rect, blockSize: $0.blockSize) }, to: image)
+    }
+
+    /// 单个脱敏操作序列 → 新底图（一次全图上下文 + 逐区域贴回，零全图重算）
+    private static func applyRedactOps(_ ops: [RedactOp], to image: CGImage) -> CGImage {
         let width = image.width
         let height = image.height
-        // 裁剪到图像范围内并取整；块大小非法的跳过
-        var clamped: [(rect: CGRect, blockSize: Int)] = []
-        for job in regions {
-            let x = max(0, job.rect.minX), y = max(0, job.rect.minY)
-            let pxRect = CGRect(
-                x: x, y: y,
-                width: min(CGFloat(width) - x, job.rect.width),
-                height: min(CGFloat(height) - y, job.rect.height)
-            ).integral
-            guard pxRect.width > 1, pxRect.height > 1, job.blockSize > 0 else { continue }
-            clamped.append((rect: pxRect, blockSize: job.blockSize))
+        guard width > 1, height > 1 else { return image }
+
+        // 裁剪到图像范围内并取整；块大小 / 模糊半径非法的跳过
+        var clamped: [RedactOp] = []
+        for op in ops {
+            switch op {
+            case .pixelate(let rect, let blockSize):
+                guard blockSize > 0, let pxRect = clampedRect(rect, width: width, height: height) else { continue }
+                clamped.append(.pixelate(rect: pxRect, blockSize: blockSize))
+            case .blur(let rect, let radius):
+                guard radius > 0.5, let pxRect = clampedRect(rect, width: width, height: height) else { continue }
+                clamped.append(.blur(rect: pxRect, radius: radius))
+            }
         }
         guard !clamped.isEmpty,
               let ctx = makeRGBA8Context(width: width, height: height, matching: image) else { return image }
+
+        let imageHeight = CGFloat(height)
         // 画底图（一次；多区域共用同一全图上下文，避免逐区域全图重绘）
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-        for (pxRect, blockSize) in clamped {
-            // 块平均：缩小再放大
-            let blocksX = max(1, Int(pxRect.width) / blockSize)
-            let blocksY = max(1, Int(pxRect.height) / blockSize)
-            guard let cropped = image.cropping(to: pxRect),
-                  let smallCtx = makeRGBA8Context(width: blocksX, height: blocksY, matching: image) else { continue }
-            smallCtx.interpolationQuality = .low
-            smallCtx.draw(cropped, in: CGRect(x: 0, y: 0, width: CGFloat(blocksX), height: CGFloat(blocksY)))
-            guard let small = smallCtx.makeImage() else { continue }
-            ctx.interpolationQuality = .none
-            // pxRect 是图像像素坐标（原点左上）；Y-up 上下文里的贴图 y 要翻
-            ctx.draw(small, in: CGRect(
-                x: pxRect.minX,
-                y: CGFloat(height) - pxRect.maxY,
-                width: pxRect.width,
-                height: pxRect.height
-            ))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: imageHeight))
+
+        for op in clamped {
+            switch op {
+            case .pixelate(let pxRect, let blockSize):
+                // 块平均：缩小再放大
+                let blocksX = max(1, Int(pxRect.width) / blockSize)
+                let blocksY = max(1, Int(pxRect.height) / blockSize)
+                guard let cropped = image.cropping(to: pxRect),
+                      let smallCtx = makeRGBA8Context(width: blocksX, height: blocksY, matching: image) else { continue }
+                smallCtx.interpolationQuality = .low
+                smallCtx.draw(cropped, in: CGRect(x: 0, y: 0, width: CGFloat(blocksX), height: CGFloat(blocksY)))
+                guard let small = smallCtx.makeImage() else { continue }
+                ctx.interpolationQuality = .none
+                // pxRect 是图像像素坐标（原点左上）；Y-up 上下文里的贴图 y 要翻
+                ctx.draw(small, in: CGRect(
+                    x: pxRect.minX,
+                    y: imageHeight - pxRect.maxY,
+                    width: pxRect.width,
+                    height: pxRect.height
+                ))
+
+            case .blur(let pxRect, let radius):
+                guard let patch = blurredPatch(of: image, targetRect: pxRect, radius: radius) else { continue }
+                ctx.interpolationQuality = .none
+                ctx.draw(patch, in: CGRect(
+                    x: pxRect.minX,
+                    y: imageHeight - pxRect.maxY,
+                    width: pxRect.width,
+                    height: pxRect.height
+                ))
+            }
         }
         return ctx.makeImage() ?? image
     }
 
-    /// 单区域像素化（EditorSession.renderFinalImage 的既有入口，语义不变）
+    /// 单区域高斯模糊（局部裁切 + clampedToExtent 防黑边 + 精确回裁，零全图重算）
+    ///
+    /// 坐标口径：`targetRect` 为图像像素坐标（原点**左上**、Y 向下）；
+    /// `CIImage` 坐标原点在**左下**（Y 向上）—— 两者严格互换，否则会错位半张图。
+    /// 先把周围 `pad = ceil(radius × 3)` 的邻域一起裁进来并 `clampedToExtent()`，
+    /// 让模糊核在目标区内获得充分的真实像素输入（图片边缘向外延伸而非透明 ⇒ 零黑边、零透明渗漏）。
+    private static func blurredPatch(of image: CGImage, targetRect: CGRect, radius: CGFloat) -> CGImage? {
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let pad = ceil(radius * 3)
+        let minX = max(0, targetRect.minX - pad)
+        let minY = max(0, targetRect.minY - pad)
+        let maxX = min(width, targetRect.maxX + pad)
+        let maxY = min(height, targetRect.maxY + pad)
+        guard maxX - minX > 1, maxY - minY > 1 else { return nil }
+
+        func ciRect(_ rect: CGRect) -> CGRect {
+            CGRect(x: rect.minX, y: height - rect.maxY, width: rect.width, height: rect.height)
+        }
+        let ciExpanded = ciRect(CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)).integral
+        let ciTarget = ciRect(targetRect)
+
+        let blurred = CIImage(cgImage: image)
+            .cropped(to: ciExpanded)
+            .clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+            .cropped(to: ciTarget)
+
+        let preferred = image.colorSpace.flatMap { $0.model == .rgb && !CGColorSpaceUsesExtendedRange($0) ? $0 : nil }
+        let colorSpace = preferred ?? CGColorSpace(name: CGColorSpace.sRGB)
+        return sharedCIContext.createCGImage(blurred, from: ciTarget, format: .RGBA8, colorSpace: colorSpace)
+    }
+
+    /// 裁剪到图像范围内并取整；宽高不足 1px 的返回 nil
+    private static func clampedRect(_ rect: CGRect, width: Int, height: Int) -> CGRect? {
+        let x = min(max(0, rect.minX), CGFloat(width))
+        let y = min(max(0, rect.minY), CGFloat(height))
+        let pxRect = CGRect(
+            x: x, y: y,
+            width: min(CGFloat(width) - x, rect.width),
+            height: min(CGFloat(height) - y, rect.height)
+        ).integral
+        guard pxRect.width > 1, pxRect.height > 1 else { return nil }
+        return pxRect
+    }
+
+    /// 单区域像素化（既有入口，语义不变）
     static func pixelate(image: CGImage, rect: CGRect, blockSize: Int) -> CGImage {
         pixelateRegions(of: image, regions: [(rect, blockSize)])
     }

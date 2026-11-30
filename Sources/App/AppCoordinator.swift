@@ -86,6 +86,8 @@ final class AppCoordinator {
         HistoryStore.shared.onItemsChanged = {
             HistorySpotlightPanel.shared.reloadIfVisible()
         }
+        // 启动即同步「按时间自动清理」档位并清一次（默认 .never ⇒ 零删除）
+        applyHistoryAutoCleanSettings()
         Log.event(.app, "settings.applied", [
             "afterCapture": settings.afterCapture.rawValue,
             "historyLimit": "\(settings.historyLimit)",
@@ -239,6 +241,8 @@ final class AppCoordinator {
         if settings.autoIndexHistoryOCR {
             HistoryStore.shared.backfillMissingOCRIfNeeded()
         }
+        // 设置变更后即时生效：同步自动清理档位 + 立刻清一次过期非星标条目
+        applyHistoryAutoCleanSettings()
         // 设置面板切换「外部复制含文字图片时轻提示」后即时生效（无需重启）
         ClipboardImageWatcher.shared.isEnabled = settings.smartClipboardImagePrompt
 
@@ -661,9 +665,56 @@ final class AppCoordinator {
             // 拖出到 Finder/飞书等：只给文件路径，UI 层不直连 HistoryStore
             fileURLForRecord: { record in
                 HistoryStore.shared.imageFileURL(for: record.id)
+            },
+            onToggleStar: { record in
+                HistoryStore.shared.toggleStar(id: record.id)
+            },
+            onSearch: { criteria in
+                HistoryStore.shared.search(criteria: criteria)
+            },
+            appFacetsProvider: {
+                HistoryStore.shared.appFacets(limit: 6)
+            },
+            onDeleteRecord: { record in
+                HistoryStore.shared.delete(id: record.id)
+            },
+            onClearHistory: { includeStarred in
+                self.clearHistory(includeStarred: includeStarred)
             }
         )
         HistorySpotlightPanel.shared.toggle(callbacks: callbacks)
+    }
+
+    // MARK: - 视觉记忆历史手动清理 / 自动清理（设置页与浮窗共用口径）
+
+    /// 历史库快照计数（设置页「手动清理历史」副标题用）
+    func historyStats() -> (total: Int, starred: Int) {
+        let records = HistoryStore.shared.records()
+        let starred = records.reduce(0) { $0 + ($1.isStarred ? 1 : 0) }
+        return (records.count, starred)
+    }
+
+    /// 手动批量清理历史，返回实际移除条数（UI 用它弹精确提示）
+    @discardableResult
+    func clearHistory(includeStarred: Bool) -> Int {
+        let removed = HistoryStore.shared.clearAll(includeStarred: includeStarred)
+        Log.event(.history, "history.clear.manual", [
+            "includeStarred": "\(includeStarred)",
+            "removed": "\(removed)",
+        ])
+        return removed
+    }
+
+    /// 把设置里的自动清理档位同步到存储层，并立即尝试清理一次
+    @discardableResult
+    func applyHistoryAutoCleanSettings() -> Int {
+        HistoryStore.shared.autoCleanDays = settings.historyAutoCleanDays.rawValue
+        let removed = HistoryStore.shared.pruneExpiredIfNeeded()
+        Log.event(.history, "history.auto_clean.applied", [
+            "days": "\(settings.historyAutoCleanDays.rawValue)",
+            "removed": "\(removed)",
+        ])
+        return removed
     }
 
     /// 全局隐藏/恢复全部贴图（Boss Key ⌥⌘P / 托盘入口共用）

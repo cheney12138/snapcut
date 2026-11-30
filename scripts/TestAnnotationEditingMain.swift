@@ -9,7 +9,8 @@ import Foundation
 /// 椭圆环与极小椭圆退化、马赛克实体、序号徽章、文字框）/ 顶层优先 /
 /// 操控柄布局与命中优先级 / `.body` 平移 / 箭头端点与四角缩放（含跨对角翻转、minSize 保底、
 /// 椭圆回算）/ 形状与手柄不匹配 / AnnotationStore 预览+单步撤销、无变化不污染撤销栈、
-/// 删除与改样式（含调色板同色等价）。
+/// 删除与改样式（含调色板同色等价）/ 聚光灯（`.spotlight`）命中·拉柄·缩放·样式更新 /
+/// M7 新增字段的 Codable 向后兼容（旧 annotations.json 零破坏解码）。
 @main
 struct TestAnnotationEditingMain {
 
@@ -34,6 +35,8 @@ struct TestAnnotationEditingMain {
             try test14PreviewAndSingleStepUndo()
             try test15NoChangeKeepsUndoStackClean()
             try test16RemoveAndUpdateStyle()
+            try test17SpotlightGeometryAndStyle()
+            try test18CodableBackwardCompatibility()
             print("[TestAnnotationEditing] ALL PASS ✅")
         } catch {
             print("[TestAnnotationEditing] FAILED ❌: \(error)")
@@ -823,6 +826,186 @@ struct TestAnnotationEditingMain {
         try expectEqual(store.annotations[0].fontSize, 21, "撤销拖拽不影响此前的字号修改")
     }
 
+    // MARK: - 场景 17：聚光灯（`.spotlight`）几何与样式
+
+    @MainActor
+    static func test17SpotlightGeometryAndStyle() throws {
+        print("[TestAnnotationEditing] 场景17: 聚光灯包围盒 / 拉柄 / 命中 / 缩放 / 样式更新")
+
+        // 包围盒：负尺寸同样归一
+        try expectRect(
+            AnnotationEditorGeometry.boundingRect(
+                for: make(.spotlight(CGRect(x: 300, y: 300, width: -200, height: -150))),
+                textSize: nil
+            ),
+            CGRect(x: 100, y: 150, width: 200, height: 150),
+            "聚光灯负尺寸归一"
+        )
+
+        // 四角操控柄
+        let spotlight = make(.spotlight(CGRect(x: 10, y: 20, width: 30, height: 40)))
+        let handles = AnnotationEditorGeometry.handles(for: spotlight)
+        try expectEqual(handles.map(\.handle), [.topLeft, .topRight, .bottomLeft, .bottomRight], "聚光灯四角手柄")
+        try expectEqual(
+            handles.map(\.point),
+            [
+                CGPoint(x: 10, y: 20),
+                CGPoint(x: 40, y: 20),
+                CGPoint(x: 10, y: 60),
+                CGPoint(x: 40, y: 60)
+            ],
+            "聚光灯四角坐标"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestHandle(at: CGPoint(x: 39, y: 21), for: spotlight),
+            .topRight,
+            "聚光灯右上角手柄命中"
+        )
+
+        // 实体命中：洞口整块可点，外扩 4pt 内仍命中，再远不命中
+        try expectTrue(AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 25, y: 40), for: spotlight), "聚光灯内部命中")
+        try expectTrue(AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 7, y: 40), for: spotlight), "聚光灯外扩 4pt 内命中")
+        try expectTrue(!AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 0, y: 40), for: spotlight), "聚光灯外扩 4pt 外不命中")
+
+        // 与矩形描边重叠：倒序遍历仍按「最上层」优先
+        let rect = make(.rect(CGRect(x: 10, y: 20, width: 30, height: 40)))
+        let stack: [AnnotationModel] = [rect, spotlight]
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 25, y: 40), in: stack),
+            1,
+            "聚光灯压在矩形之上时命中聚光灯"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 25, y: 40), in: [spotlight, rect]),
+            0,
+            "矩形内部穿透 ⇒ 洞口（实体）仍可点"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 10, y: 40), in: [spotlight, rect]),
+            1,
+            "矩形描边叠在聚光灯上时命中矩形（上层优先，不被洞口遮挡）"
+        )
+
+        // 变换：`.body` 平移 / 四角缩放 / minSize 保底
+        try expectEqual(
+            AnnotationEditorGeometry.transformed(spotlight, handle: .body, delta: CGSize(width: 5, height: -5)),
+            spotlight.offsetBy(dx: 5, dy: -5),
+            "聚光灯 .body 平移等于 offsetBy"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.transformed(spotlight, handle: .bottomRight, delta: CGSize(width: 10, height: 10)).shape,
+            .spotlight(CGRect(x: 10, y: 20, width: 40, height: 50)),
+            "聚光灯右下角缩放：左上角锚定"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.transformed(spotlight, handle: .topLeft, delta: CGSize(width: 5, height: 5)).shape,
+            .spotlight(CGRect(x: 15, y: 25, width: 25, height: 35)),
+            "聚光灯左上角缩放：右下角锚定"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.transformed(spotlight, handle: .topLeft, delta: CGSize(width: 26, height: 36)).shape,
+            .spotlight(CGRect(x: 32, y: 52, width: 8, height: 8)),
+            "聚光灯 minSize 保底 8pt"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.transformed(
+                spotlight, handle: .bottomRight, delta: CGSize(width: 5, height: 5)
+            ).redactStyle,
+            AnnotationModel.RedactStyle.pixelate,
+            "聚光灯缩放不改打码风格字段"
+        )
+
+        // offsetBy / scaled 保持样式字段
+        let styled = make(
+            .spotlight(CGRect(x: 10, y: 20, width: 30, height: 40)),
+            spotlightCornerStyle: .sharp,
+            spotlightDimOpacity: 0.72
+        )
+        let scaled = styled.scaled(by: 2)
+        try expectEqual(scaled.shape, .spotlight(CGRect(x: 20, y: 40, width: 60, height: 80)), "聚光灯 scaled 几何 ×2")
+        try expectEqual(scaled.spotlightCornerStyle, .sharp, "聚光灯 scaled 保留洞口形态")
+        try expectApprox(scaled.spotlightDimOpacity, 0.72, "聚光灯 scaled 保留压暗浓度")
+        let moved = styled.offsetBy(dx: -10, dy: 5)
+        try expectEqual(moved.shape, .spotlight(CGRect(x: 0, y: 25, width: 30, height: 40)), "聚光灯 offsetBy 平移")
+        try expectEqual(moved.spotlightCornerStyle, .sharp, "聚光灯 offsetBy 保留洞口形态")
+
+        // 样式更新（二次编辑原地改形态 / 浓度），无变化不污染撤销栈
+        let store = AnnotationStore()
+        store.add(styled)
+        try expectTrue(!store.updateStyle(at: 0, spotlightDimOpacity: 0.7204), "0.001 内浮点噪声不算变化")
+        try expectTrue(store.updateStyle(at: 0, spotlightCornerStyle: .rounded), "改洞口形态返回 true")
+        try expectEqual(store.annotations[0].spotlightCornerStyle, .rounded, "洞口形态已改圆角")
+        try expectTrue(store.updateStyle(at: 0, spotlightDimOpacity: 0.80), "改压暗浓度返回 true")
+        try expectApprox(store.annotations[0].spotlightDimOpacity, 0.80, "压暗浓度已改 0.80")
+        store.undo()
+        try expectApprox(store.annotations[0].spotlightDimOpacity, 0.72, "撤销回到原压暗浓度")
+        store.undo()
+        try expectEqual(store.annotations[0].spotlightCornerStyle, .sharp, "再次撤销回到直角形态")
+
+        // 马赛克风格互切（像素 ⇄ 模糊）走同一条 updateStyle 通道，且不改几何
+        let mosaic = make(.mosaic(CGRect(x: 0, y: 0, width: 20, height: 20)), redactStyle: .pixelate)
+        let mosaicStore = AnnotationStore()
+        mosaicStore.add(mosaic)
+        try expectTrue(mosaicStore.updateStyle(at: 0, redactStyle: .blur), "切换为模糊返回 true")
+        try expectEqual(mosaicStore.annotations[0].redactStyle, AnnotationModel.RedactStyle.blur, "风格已切为模糊")
+        try expectEqual(mosaicStore.annotations[0].shape, mosaic.shape, "切风格不改几何")
+        try expectTrue(!mosaicStore.updateStyle(at: 0, redactStyle: .blur), "同风格再切返回 false")
+        try expectTrue(!mosaicStore.updateStyle(at: 0, strokeWidth: 2), "同粗细再改返回 false（切风格后仍不污染撤销栈）")
+    }
+
+    // MARK: - 场景 18：M7 新增字段的 Codable 向后兼容
+
+    static func test18CodableBackwardCompatibility() throws {
+        print("[TestAnnotationEditing] 场景18: 聚光灯/打码风格的 Codable 向后兼容")
+
+        let spotlight = AnnotationModel(
+            shape: .spotlight(CGRect(x: 10, y: 20, width: 30, height: 40)),
+            colorIndex: 1,
+            strokeWidth: 3,
+            spotlightCornerStyle: .sharp,
+            spotlightDimOpacity: 0.72
+        )
+        let data = try JSONEncoder().encode(spotlight)
+        let decoded = try JSONDecoder().decode(AnnotationModel.self, from: data)
+        try expectEqual(decoded, spotlight, "聚光灯全字段 Codable 往返一致")
+
+        // 模拟 M7 之前写出的旧 annotations.json：剔除三个新增 key
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw Failure.message("编码结果不是 JSON 对象")
+        }
+        object.removeValue(forKey: "redactStyle")
+        object.removeValue(forKey: "spotlightCornerStyle")
+        object.removeValue(forKey: "spotlightDimOpacity")
+        let legacyData = try JSONSerialization.data(withJSONObject: object)
+        let legacy = try JSONDecoder().decode(AnnotationModel.self, from: legacyData)
+        try expectEqual(legacy.redactStyle, AnnotationModel.RedactStyle.pixelate, "旧存档 redactStyle 默认像素化")
+        try expectEqual(legacy.spotlightCornerStyle, .rounded, "旧存档 spotlightCornerStyle 默认圆角")
+        try expectApprox(legacy.spotlightDimOpacity, 0.55, "旧存档 spotlightDimOpacity 默认 0.55")
+        try expectEqual(legacy.shape, spotlight.shape, "旧存档几何不变")
+        try expectEqual(legacy.colorIndex, 1, "旧存档颜色索引不变")
+        try expectEqual(legacy.strokeWidth, 3, "旧存档线宽不变")
+
+        // 马赛克 redactStyle 往返 + 未知取值回落像素化（不整体解码失败）
+        let blurMosaic = make(.mosaic(CGRect(x: 0, y: 0, width: 20, height: 20)), redactStyle: .blur)
+        let blurData = try JSONEncoder().encode(blurMosaic)
+        let blurDecoded = try JSONDecoder().decode(AnnotationModel.self, from: blurData)
+        try expectEqual(blurDecoded.redactStyle, AnnotationModel.RedactStyle.blur, "马赛克 blur 风格 Codable 往返一致")
+
+        guard var badObject = try JSONSerialization.jsonObject(with: blurData) as? [String: Any] else {
+            throw Failure.message("编码结果不是 JSON 对象")
+        }
+        badObject["redactStyle"] = "not-a-style"
+        let badData = try JSONSerialization.data(withJSONObject: badObject)
+        let badDecoded = try JSONDecoder().decode(AnnotationModel.self, from: badData)
+        try expectEqual(badDecoded.redactStyle, AnnotationModel.RedactStyle.pixelate, "未知风格串回落像素化（不破坏整条解码）")
+
+        // 数组级（真实 annotations.json 形态）编解码
+        let list = [blurMosaic, spotlight]
+        let listData = try JSONEncoder().encode(list)
+        let listDecoded = try JSONDecoder().decode([AnnotationModel].self, from: listData)
+        try expectEqual(listDecoded, list, "annotations 数组整体往返一致")
+    }
+
     // MARK: - 工具
 
     enum Failure: Error {
@@ -835,7 +1018,10 @@ struct TestAnnotationEditingMain {
         text: String? = nil,
         index: Int? = nil,
         fontSize: CGFloat = 14,
-        colorIndex: Int = 0
+        colorIndex: Int = 0,
+        redactStyle: AnnotationModel.RedactStyle = .pixelate,
+        spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded,
+        spotlightDimOpacity: CGFloat = 0.55
     ) -> AnnotationModel {
         AnnotationModel(
             shape: shape,
@@ -843,7 +1029,10 @@ struct TestAnnotationEditingMain {
             strokeWidth: strokeWidth,
             text: text,
             index: index,
-            fontSize: fontSize
+            fontSize: fontSize,
+            redactStyle: redactStyle,
+            spotlightCornerStyle: spotlightCornerStyle,
+            spotlightDimOpacity: spotlightDimOpacity
         )
     }
 
