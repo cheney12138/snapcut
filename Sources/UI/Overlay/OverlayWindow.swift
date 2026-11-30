@@ -711,6 +711,32 @@ final class OverlayView: NSView {
         return selectedAnnotationIndex != nil
     }
 
+    /// 当前选中标注的样式上下文（供工具栏二级浮岛呈献马赛克 / 聚光灯专属选项）
+    var selectedAnnotationStyleContext: ToolbarPanel.SelectionStyleContext? {
+        guard phase == .editing,
+              editingTextAnnotationIndex == nil,
+              let session = editorSession,
+              let idx = selectedAnnotationIndex,
+              session.store.annotations.indices.contains(idx) else { return nil }
+        let annotation = session.store.annotations[idx]
+        switch annotation.shape {
+        case .mosaic:
+            var context = ToolbarPanel.SelectionStyleContext()
+            context.isMosaic = true
+            context.redactStyle = annotation.redactStyle
+            context.mosaicStrokeWidth = annotation.strokeWidth
+            return context
+        case .spotlight:
+            var context = ToolbarPanel.SelectionStyleContext()
+            context.isSpotlight = true
+            context.spotlightCornerStyle = annotation.spotlightCornerStyle
+            context.spotlightDimOpacity = annotation.spotlightDimOpacity
+            return context
+        default:
+            return nil
+        }
+    }
+
     /// `.none`（选择与移动态）下的悬停反馈：选中标注的操控柄 → `.crosshair`，本体 → `.openHand`
     private func updateAnnotationHover(at local: CGPoint) {
         guard let session = editorSession,
@@ -809,12 +835,15 @@ final class OverlayView: NSView {
         }
     }
 
-    /// 工具栏改颜色 / 线宽 → 实时套到当前选中的标注（可单步 ⌘Z 撤销）
+    /// 工具栏改颜色 / 线宽 / 打码风格 / 聚光灯形态与浓度 → 实时套到当前选中的标注（可单步 ⌘Z 撤销）
     /// - `commit == false`：滑杆拖动中的逐帧预览（不压撤销栈）
-    /// - `commit == true`：颜色点选 / 滑杆松手，整段拖动只占一步撤销
+    /// - `commit == true`：颜色点选 / 胶囊切换 / 滑杆松手，整段拖动只占一步撤销
     func applyStyleChangeToSelectedAnnotation(
         colorIndex: Int? = nil,
         strokeWidth: CGFloat? = nil,
+        redactStyle: AnnotationModel.RedactStyle? = nil,
+        spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle? = nil,
+        spotlightDimOpacity: CGFloat? = nil,
         commit: Bool = true
     ) {
         guard let session = editorSession,
@@ -826,6 +855,9 @@ final class OverlayView: NSView {
         var updated = session.store.annotations[index]
         if let colorIndex { updated.colorIndex = colorIndex }
         if let strokeWidth { updated.strokeWidth = strokeWidth }
+        if let redactStyle { updated.redactStyle = redactStyle }
+        if let spotlightCornerStyle { updated.spotlightCornerStyle = spotlightCornerStyle }
+        if let spotlightDimOpacity { updated.spotlightDimOpacity = spotlightDimOpacity }
 
         guard commit else {
             if stylePreviewSnapshot?.index != index { stylePreviewSnapshot = (index, session.store.annotations) }
@@ -843,7 +875,14 @@ final class OverlayView: NSView {
             stylePreviewSnapshot = nil
         } else {
             stylePreviewSnapshot = nil
-            session.store.updateStyle(at: index, colorIndex: colorIndex, strokeWidth: strokeWidth)
+            session.store.updateStyle(
+                at: index,
+                colorIndex: colorIndex,
+                strokeWidth: strokeWidth,
+                redactStyle: redactStyle,
+                spotlightCornerStyle: spotlightCornerStyle,
+                spotlightDimOpacity: spotlightDimOpacity
+            )
         }
         controller.refreshToolbar()
         needsDisplay = true
@@ -1692,7 +1731,7 @@ final class OverlayView: NSView {
                 shape: .arrow(from: localToAnnotation(point), to: localToAnnotation(point)),
                 colorIndex: session.colorIndex, strokeWidth: session.strokeWidth, text: nil, index: nil
             )
-        case .rect, .mosaic:
+        case .rect, .mosaic, .spotlight:
             Log.event(.editor, "editor.shape.begin", [
             "tool": session.currentTool.label,
             "a0": "\(localToAnnotation(point))",
@@ -1700,11 +1739,22 @@ final class OverlayView: NSView {
         ])
             pendingStartPoint = localToAnnotation(point)
             let startRect = CGRect(origin: point, size: .zero)
+            let initialShape: AnnotationModel.Shape
+            switch session.currentTool {
+            case .mosaic: initialShape = .mosaic(annotationRect(startRect))
+            case .spotlight: initialShape = .spotlight(annotationRect(startRect))
+            default: initialShape = .rect(annotationRect(startRect))
+            }
             pendingAnnotation = AnnotationModel(
-                shape: session.currentTool == .rect
-                    ? .rect(annotationRect(startRect))
-                    : .mosaic(annotationRect(startRect)),
-                colorIndex: session.colorIndex, strokeWidth: session.strokeWidth, text: nil, index: nil
+                shape: initialShape,
+                colorIndex: session.colorIndex,
+                strokeWidth: session.strokeWidth,
+                text: nil,
+                index: nil,
+                // 新画标注直接采用当前会话风格（马赛克像素/模糊、聚光灯圆角/压暗浓度）
+                redactStyle: session.redactStyle,
+                spotlightCornerStyle: session.spotlightCornerStyle,
+                spotlightDimOpacity: session.spotlightDimOpacity
             )
         case .highlight:
             pendingStartPoint = localToAnnotation(point)
@@ -1851,6 +1901,12 @@ final class OverlayView: NSView {
             pending.shape = .rect(rectFromPoints(pendingStartPoint ?? a, a))
         case .mosaic:
             pending.shape = .mosaic(rectFromPoints(pendingStartPoint ?? a, a))
+        case .spotlight:
+            // ⇧ 锁正方形（与矩形工具同款体验）
+            pending.shape = .spotlight(rectFromPoints(
+                pendingStartPoint ?? a, a,
+                lockSquare: NSEvent.modifierFlags.contains(.shift)
+            ))
         case .ellipse(let center, _, _):
             pending.shape = .ellipse(
                 center: center,
@@ -2091,6 +2147,13 @@ final class OverlayView: NSView {
                 return false
             }
             final.shape = .mosaic(rect)
+        case .spotlight:
+            let rect = rectFromPoints(
+                pendingStartPoint ?? a, a,
+                lockSquare: NSEvent.modifierFlags.contains(.shift)
+            )
+            if rect.width < 3 || rect.height < 3 { pendingAnnotation = nil; needsDisplay = true; return false }
+            final.shape = .spotlight(rect)
         case .ellipse(let center, let rx, let ry):
             if abs(rx) < 2 || abs(ry) < 2 { pendingAnnotation = nil; needsDisplay = true; return false }
             final.shape = .ellipse(center: center, radiusX: rx, radiusY: ry)
@@ -2130,7 +2193,7 @@ final class OverlayView: NSView {
                 return
             }
             final.shape = .highlight(from: from, to: to)
-        case .rect(let r), .mosaic(let r):
+        case .rect(let r), .mosaic(let r), .spotlight(let r):
             if r.width < 3 || r.height < 3 {
                 Log.event(.editor, "editor.shape.flush.drop", [:])
                 cancelPendingLocal()
@@ -2757,7 +2820,7 @@ final class OverlayView: NSView {
                 controller.toolbarAction(.toggleBackdrop)
                 return
             }
-            // 热键 1-7 直选工具（R6）；再按同键取消回 .none（用户裁定
+            // 热键 1-8 直选工具（R6）；再按同键取消回 .none（用户裁定
             // 2026-11-16：默认无工具拖动=移动选区，数字键即取即还）
             if phase == .editing,
                let tool = toolFor(keyCode: Int(event.keyCode)) {
@@ -2843,10 +2906,23 @@ final class OverlayView: NSView {
     /// ⚠️ 病例：旧实现 `abs(point - (minX + width))` 在增量迭代下语义漂移——
     /// 每次 drag 都拿「上一帧 rect」再算，w 变了之后算出的宽越来越偏（拖 150pt
     /// 只得 75pt）。矩形/马赛克这类「两点定形」必须始终用固定起点做锚。
-    private func rectFromPoints(_ start: CGPoint, _ point: CGPoint) -> CGRect {
-        CGRect(
-            x: min(start.x, point.x), y: min(start.y, point.y),
-            width: abs(point.x - start.x), height: abs(point.y - start.y)
+    ///
+    /// - Parameter lockSquare: 按 `⇧` 锁正方形（取长边为边长，保留拖动方向）
+    private func rectFromPoints(_ start: CGPoint, _ point: CGPoint, lockSquare: Bool = false) -> CGRect {
+        guard lockSquare else {
+            return CGRect(
+                x: min(start.x, point.x), y: min(start.y, point.y),
+                width: abs(point.x - start.x), height: abs(point.y - start.y)
+            )
+        }
+        let side = max(abs(point.x - start.x), abs(point.y - start.y))
+        let far = CGPoint(
+            x: start.x + (point.x < start.x ? -side : side),
+            y: start.y + (point.y < start.y ? -side : side)
+        )
+        return CGRect(
+            x: min(start.x, far.x), y: min(start.y, far.y),
+            width: side, height: side
         )
     }
 

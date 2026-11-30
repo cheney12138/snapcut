@@ -24,8 +24,9 @@ final class EditorSession {
         /// 数字键选工具、再按同键取消回 none）
         ///
         /// case 声明序 = 工具栏按钮序（allCases 建按钮）：重设计版工具组顺序
-        /// 「箭头 矩形 椭圆 文字 马赛克 序号 高亮 滚动」——椭圆紧贴矩形成形状组。
-        /// rawValue 保持原值不动：数字热键（EditorKeyRouter 按名映射 1-7）、
+        /// 「箭头 矩形 椭圆 文字 马赛克 序号 高亮 聚光灯」——椭圆紧贴矩形成形状组，
+        /// 聚光灯（M7）排在最后 ⇒ 默认即工具栏第 8 位、数字快键 8。
+        /// rawValue 保持原值不动：数字热键（EditorKeyRouter 按名映射 1-8）、
         /// 按钮 tag / Tool(rawValue:) 全部不受影响。
         case none = 0
         case arrow = 1
@@ -36,6 +37,8 @@ final class EditorSession {
         case mosaic = 4
         case sequence = 5
         case highlight = 6
+        /// 聚光灯（压暗高亮）：拖出矩形洞口，其余画面统一压暗；支持多洞口共享一层暗罩
+        case spotlight = 8
 
         var label: String {
             switch self {
@@ -47,6 +50,7 @@ final class EditorSession {
             case .mosaic: return "马赛克"
             case .sequence: return "序号"
             case .highlight: return "高亮"
+            case .spotlight: return "聚光灯"
             }
         }
     }
@@ -89,6 +93,13 @@ final class EditorSession {
     var colorIndex = 0
     var strokeWidth: CGFloat = 2   // 连续 2-6pt（工具栏滑杆实时调节；下一个新标注用当前值）
     var toolbarVisible = true
+
+    /// 马赛克风格（下一个新画 / 智能脱敏生成的 `.mosaic` 采用；二次编辑时以选中标注自身的为准）
+    var redactStyle: AnnotationModel.RedactStyle = .pixelate
+    /// 聚光灯洞口形态（下一个新画 / 智能生成的 `.spotlight` 采用）
+    var spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded
+    /// 聚光灯压暗浓度（0.25...0.85，默认 0.55）
+    var spotlightDimOpacity: CGFloat = 0.55
 
     /// 文字工具当前档位（4 档：12/14/17/21，默认 14）
     /// 真相源在 session：浮动字号面板（OverlayWindow）与未来的工具栏控件都读写它
@@ -156,22 +167,14 @@ final class EditorSession {
 
     // MARK: - 导出
 
-    /// 合成最终图：底图 + 标注（含马赛克像素化 + 可选画框美化），编辑器所见 = 导出所得
+    /// 合成最终图：底图 + 标注（含本地脱敏 + 聚光灯暗罩 + 可选画框美化），编辑器所见 = 导出所得
     func renderFinalImage() -> CGImage {
-        var image = baseImage
-        // 先马赛克（直接改底图像素），再画矢量标注
-        for annotation in store.annotations {
-            if case .mosaic(let localRect) = annotation.shape {
-                let pxRect = CGRect(
-                    x: localRect.minX * scale,
-                    y: localRect.minY * scale,
-                    width: localRect.width * scale,
-                    height: localRect.height * scale
-                )
-                image = CGRenderer.pixelate(image: image, rect: pxRect, blockSize: max(2, Int(strokeWidth + 4)))
-            }
-        }
-        let composited = CGRenderer.composite(base: image, annotations: store.annotations, scale: scale)
+        // 脱敏（像素化 / 高斯模糊）与聚光灯暗罩都在 `CGRenderer.composite` 内单次执行：
+        // 先对底图真实像素做 applyRedactions，再走矢量层（暗罩 → 其余标注）。
+        // ⚠️ 病例：旧实现这里先按 session.strokeWidth 逐条像素化一次，composite 内部
+        // 又按各标注自己的 strokeWidth 再来一次（双重像素化 + 宽表不一致），
+        // 模糊风格更会被模糊两遍 ⇒ 强度翻倍。统一收敛到 composite 一条真相路径。
+        let composited = CGRenderer.composite(base: baseImage, annotations: store.annotations, scale: scale)
         guard backdropStyle.enabled else { return composited }
         return CGRenderer.renderWithBackdrop(
             image: composited,

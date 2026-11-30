@@ -139,6 +139,12 @@ public struct ScreenRecordingRequest: Sendable {
     public let options: RecordingOptions
     public let outputURL: URL
     public let isTemporaryFile: Bool
+    /// 需要**入镜**的本 App 窗口（演示增强叠加窗：点击涟漪 / 按键浮标）
+    ///
+    /// 语义是白名单例外：录制器默认进程级排除 Snapcut 全部窗口（控制条、选区框、Toast），
+    /// 这里列出的窗口 ID 会作为 `SCContentFilter(exceptingWindows:)` 重新放回画面，
+    /// 从而做到「录制者肉眼所见 = 视频所见」，且 MP4 / GIF 天然同源，零逐帧合成开销。
+    public let includedOverlayWindowIDs: [CGWindowID]
 
     public init(
         regionGlobal: CGRect,
@@ -148,7 +154,8 @@ public struct ScreenRecordingRequest: Sendable {
         preferDisplayP3: Bool,
         options: RecordingOptions,
         outputURL: URL,
-        isTemporaryFile: Bool = false
+        isTemporaryFile: Bool = false,
+        includedOverlayWindowIDs: [CGWindowID] = []
     ) {
         self.regionGlobal = regionGlobal
         self.displayID = displayID
@@ -158,6 +165,7 @@ public struct ScreenRecordingRequest: Sendable {
         self.options = options
         self.outputURL = outputURL
         self.isTemporaryFile = isTemporaryFile
+        self.includedOverlayWindowIDs = includedOverlayWindowIDs
     }
 }
 

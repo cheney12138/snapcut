@@ -25,6 +25,13 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
     public var showCursor: Bool
     public var gifFPS: Int
     public var gifScale1x: Bool
+    /// 演示增强 · 鼠标点击涟漪（左键系统蓝 / 右键琥珀橙，仅录制区内生效）
+    ///
+    /// 默认 `false`（且旧版 JSON 缺字段时解码同为 `false`）：普通录屏零额外开销、
+    /// 也不会凭空在画面上出现装饰元素。
+    public var showClickRipple: Bool = false
+    /// 演示增强 · 按键浮标（Keystroke HUD，仅回显快捷键与功能键，不回显普通打字）
+    public var showKeystrokeHUD: Bool = false
 
     public var effectiveFPS: Int {
         switch format {
@@ -40,7 +47,9 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         captureMicrophone: Bool = false,
         showCursor: Bool = true,
         gifFPS: Int = 15,
-        gifScale1x: Bool = true
+        gifScale1x: Bool = true,
+        showClickRipple: Bool = false,
+        showKeystrokeHUD: Bool = false
     ) {
         self.format = format
         self.mp4FPS = mp4FPS
@@ -49,6 +58,8 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         self.showCursor = showCursor
         self.gifFPS = gifFPS
         self.gifScale1x = gifScale1x
+        self.showClickRipple = showClickRipple
+        self.showKeystrokeHUD = showKeystrokeHUD
     }
 
     public init(from decoder: Decoder) throws {
@@ -60,6 +71,9 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         showCursor = (try? c.decodeIfPresent(Bool.self, forKey: .showCursor)) ?? true
         gifFPS = (try? c.decodeIfPresent(Int.self, forKey: .gifFPS)) ?? 15
         gifScale1x = (try? c.decodeIfPresent(Bool.self, forKey: .gifScale1x)) ?? true
+        // 旧版存档没有这两个键：解码一律回落 false（保持旧行为的「什么都没开」）
+        showClickRipple = (try? c.decodeIfPresent(Bool.self, forKey: .showClickRipple)) ?? false
+        showKeystrokeHUD = (try? c.decodeIfPresent(Bool.self, forKey: .showKeystrokeHUD)) ?? false
     }
 }
 

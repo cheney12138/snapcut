@@ -68,6 +68,8 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
     public var windowTitle: String?
     public var ocrText: String
     public var hasEditableAnnotations: Bool
+    /// 星标置顶（v0.5 #9）：星标条目永久免于普通 LRU 淘汰，并在浏览态严格置顶
+    public var isStarred: Bool = false
 
     public init(
         id: String,
@@ -77,7 +79,8 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         sourceApp: String? = nil,
         windowTitle: String? = nil,
         ocrText: String = "",
-        hasEditableAnnotations: Bool = false
+        hasEditableAnnotations: Bool = false,
+        isStarred: Bool = false
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -87,6 +90,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         self.windowTitle = windowTitle
         self.ocrText = ocrText
         self.hasEditableAnnotations = hasEditableAnnotations
+        self.isStarred = isStarred
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -98,6 +102,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         case windowTitle
         case ocrText
         case hasEditableAnnotations
+        case isStarred
     }
 
     public init(from decoder: Decoder) throws {
@@ -110,6 +115,8 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
         ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
         hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
+        // 旧版 index.json 无此字段：缺省即未星标（100% 向后兼容）
+        isStarred = try container.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
     }
 }
 
@@ -134,14 +141,80 @@ public struct HistorySearchMatch: Identifiable, Equatable, Sendable {
     }
 }
 
+/// 视觉记忆库结构化过滤条件（v0.5 #9：胶囊栏 + `@App` / `@star` 语法双轨合一）
+public struct HistoryFilterCriteria: Equatable, Sendable {
+    /// 搜索框原始文本（可含 `@App` / `@star` / `@星标` 前缀 token）
+    public var query: String
+    /// 胶囊栏「★ 星标」开关
+    public var starredOnly: Bool
+    /// 胶囊栏选中的精确来源 App（大小写不敏感全等匹配）
+    public var sourceApp: String?
+
+    public init(query: String = "", starredOnly: Bool = false, sourceApp: String? = nil) {
+        self.query = query
+        self.starredOnly = starredOnly
+        self.sourceApp = sourceApp
+    }
+}
+
+/// 来源 App 统计面（胶囊栏前 N 个高频来源）
+public struct HistoryAppFacet: Equatable, Sendable {
+    public let appName: String
+    public let count: Int
+    public let latestDate: Date
+
+    public init(appName: String, count: Int, latestDate: Date) {
+        self.appName = appName
+        self.count = count
+        self.latestDate = latestDate
+    }
+}
+
 /// 历史检索纯领域算法（零 UI/存储依赖）
 public enum HistorySearch {
-    /// 按查询词过滤并排序历史记录
+    /// 按查询词过滤并排序历史记录（向后兼容入口，等价于无结构化筛选条件）
     public static func filter(_ records: [HistoryRecord], query: String) -> [HistorySearchMatch] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            return records
+        filter(records, criteria: HistoryFilterCriteria(query: query))
+    }
+
+    /// 结构化过滤 + 打分排序（v0.5 #9）
+    ///
+    /// - 解析 `query` 中的 `@token`：`@star` / `@星标` 开启星标过滤，其余 `@xxx` 作为来源 App 子串过滤；
+    /// - `criteria.starredOnly` / `criteria.sourceApp` 来自胶囊栏，与 `@` 语法无缝叠加；
+    /// - 无普通搜索词（纯浏览 / 仅点胶囊或 `@App`）：星标严格置顶，组内按时间降序；
+    /// - 有普通搜索词：按相关性 `score` 降序，同分星标优先，再按时间降序。
+    public static func filter(
+        _ records: [HistoryRecord],
+        criteria: HistoryFilterCriteria
+    ) -> [HistorySearchMatch] {
+        let trimmed = criteria.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = parse(query: trimmed)
+        let starredOnly = criteria.starredOnly || parsed.starredOnly
+        let sourceApp = normalized(criteria.sourceApp)
+        let appFilters = parsed.appFilters
+        let plainWords = parsed.plainWords
+        // 全串命中加分只用「普通词」部分：带 @ token 时不能用整串（否则永远命中不了）
+        let fullStringProbe = parsed.hasFilterTokens
+            ? plainWords.joined(separator: " ")
+            : trimmed
+
+        // 纯浏览态（无普通词）：过滤后星标严格置顶，组内按时间降序
+        if plainWords.isEmpty {
+            var browsed: [HistoryRecord] = []
+            browsed.reserveCapacity(records.count)
+            for record in records where matchesFilters(
+                record,
+                starredOnly: starredOnly,
+                sourceApp: sourceApp,
+                appFilters: appFilters
+            ) {
+                browsed.append(record)
+            }
+            return browsed
                 .sorted { lhs, rhs in
+                    if lhs.isStarred != rhs.isStarred {
+                        return lhs.isStarred
+                    }
                     if lhs.createdAt != rhs.createdAt {
                         return lhs.createdAt > rhs.createdAt
                     }
@@ -157,13 +230,20 @@ public enum HistorySearch {
                 }
         }
 
-        let tokens = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+        let tokens = plainWords
         let calendar = Calendar.current
 
         var matches: [HistorySearchMatch] = []
         matches.reserveCapacity(records.count)
 
         for record in records {
+            guard matchesFilters(
+                record,
+                starredOnly: starredOnly,
+                sourceApp: sourceApp,
+                appFilters: appFilters
+            ) else { continue }
+
             let sizeText = "\(record.width)x\(record.height)"
             let sizeCrossText = "\(record.width)×\(record.height)"
             let comps = calendar.dateComponents([.year, .month, .day], from: record.createdAt)
@@ -207,16 +287,16 @@ public enum HistorySearch {
 
             // 全串精确命中加分（sourceApp / windowTitle / ocrText）
             if let app = record.sourceApp {
-                if app.caseInsensitiveCompare(trimmed) == .orderedSame {
+                if app.caseInsensitiveCompare(fullStringProbe) == .orderedSame {
                     score += 120
-                } else if app.localizedCaseInsensitiveContains(trimmed) {
+                } else if app.localizedCaseInsensitiveContains(fullStringProbe) {
                     score += 80
                 }
             }
-            if let title = record.windowTitle, title.localizedCaseInsensitiveContains(trimmed) {
+            if let title = record.windowTitle, title.localizedCaseInsensitiveContains(fullStringProbe) {
                 score += 60
             }
-            if record.ocrText.localizedCaseInsensitiveContains(trimmed) {
+            if record.ocrText.localizedCaseInsensitiveContains(fullStringProbe) {
                 score += 50
             }
 
@@ -247,11 +327,99 @@ public enum HistorySearch {
             if lhs.score != rhs.score {
                 return lhs.score > rhs.score
             }
+            // 同分时星标优先置顶，再按时间降序
+            if lhs.record.isStarred != rhs.record.isStarred {
+                return lhs.record.isStarred
+            }
             if lhs.record.createdAt != rhs.record.createdAt {
                 return lhs.record.createdAt > rhs.record.createdAt
             }
             return lhs.record.id > rhs.record.id
         }
+    }
+
+    /// 统计有效来源 App 面：按出现次数降序，同数按最近出现时间降序，取前 `limit` 个
+    public static func appFacets(from records: [HistoryRecord], limit: Int = 6) -> [HistoryAppFacet] {
+        guard limit > 0 else { return [] }
+        var stats: [String: (name: String, count: Int, latest: Date)] = [:]
+        for record in records {
+            guard let name = normalized(record.sourceApp) else { continue }
+            let key = name.lowercased()
+            if var existing = stats[key] {
+                existing.count += 1
+                if record.createdAt > existing.latest {
+                    existing.latest = record.createdAt
+                    existing.name = name
+                }
+                stats[key] = existing
+            } else {
+                stats[key] = (name, 1, record.createdAt)
+            }
+        }
+        let ordered = stats.values.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            if lhs.latest != rhs.latest { return lhs.latest > rhs.latest }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        return ordered.prefix(limit).map { HistoryAppFacet(appName: $0.name, count: $0.count, latestDate: $0.latest) }
+    }
+
+    // MARK: - 私有：`@token` 解析与结构化过滤
+
+    /// `@App` / `@star` 解析结果（纯内部形态，不外泄）
+    private struct ParsedQuery {
+        var starredOnly = false
+        var appFilters: [String] = []
+        var plainWords: [String] = []
+        var hasFilterTokens: Bool { starredOnly || !appFilters.isEmpty }
+    }
+
+    private static func parse(query: String) -> ParsedQuery {
+        var parsed = ParsedQuery()
+        guard !query.isEmpty else { return parsed }
+        for raw in query.split(whereSeparator: \.isWhitespace).map(String.init) {
+            guard raw.hasPrefix("@") else {
+                parsed.plainWords.append(raw)
+                continue
+            }
+            let name = raw.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+            // 裸 `@`（用户刚敲下还没输 App 名）忽略，不当作过滤词把结果清零
+            guard !name.isEmpty else { continue }
+            if name.lowercased() == "star" || name == "星标" {
+                parsed.starredOnly = true
+            } else if !parsed.appFilters.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+                parsed.appFilters.append(name)
+            }
+        }
+        return parsed
+    }
+
+    private static func matchesFilters(
+        _ record: HistoryRecord,
+        starredOnly: Bool,
+        sourceApp: String?,
+        appFilters: [String]
+    ) -> Bool {
+        if starredOnly, !record.isStarred { return false }
+        let recordApp = normalized(record.sourceApp)
+        if let sourceApp {
+            guard let recordApp, recordApp.caseInsensitiveCompare(sourceApp) == .orderedSame else {
+                return false
+            }
+        }
+        if !appFilters.isEmpty {
+            guard let recordApp else { return false }
+            guard appFilters.allSatisfy({ recordApp.localizedCaseInsensitiveContains($0) }) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func normalized(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 
     /// 压缩换行与多余空白，定位首个命中词并居中截取干净单行摘要（必要时首尾加 `…`）
@@ -331,5 +499,82 @@ public enum HistorySearch {
             snippet += "…"
         }
         return snippet
+    }
+}
+
+/// 历史库保留（防淘汰）纯策略：星标免于普通 LRU，只受独立硬上限约束。
+///
+/// 单独放进 Core/Domain 的原因：淘汰规则是产品护城河（「常用参考图截多了不能丢」），
+/// 必须能被纯 Core 单测直接验证，而不是埋在 `HistoryStore` 的 @MainActor 私有方法里。
+public enum HistoryRetention {
+    /// 星标条目的安全硬上限（防磁盘异常膨胀；正常使用永远达不到）
+    public static let maxStarredItems = 200
+
+    /// 计算需要淘汰的记录（`records` 约定为**新 → 旧**，返回顺序即淘汰顺序：最旧的先走）
+    ///
+    /// - 星标：仅当超过 `maxStarredItems` 时淘汰最旧的星标；
+    /// - 非星标：超过 `maxItems` 时淘汰最旧的非星标；
+    /// - 非星标为空时绝不误删星标（规则天然满足）。
+    public static func evictionPlan(
+        _ records: [HistoryRecord],
+        maxItems: Int,
+        maxStarredItems: Int = HistoryRetention.maxStarredItems
+    ) -> [HistoryRecord] {
+        var plan: [HistoryRecord] = []
+
+        let starred = records.filter(\.isStarred)
+        let starredLimit = max(0, maxStarredItems)
+        if starred.count > starredLimit {
+            plan.append(contentsOf: starred.suffix(starred.count - starredLimit))
+        }
+
+        let nonStarred = records.filter { !$0.isStarred }
+        let unstarredLimit = max(1, maxItems)
+        if nonStarred.count > unstarredLimit {
+            plan.append(contentsOf: nonStarred.suffix(nonStarred.count - unstarredLimit))
+        }
+        return plan
+    }
+
+    /// 按天数自动清理的截止时间（`days <= 0` 返回 nil，语义 = 不按时间清理）
+    ///
+    /// 固定 86 400 秒/天：跨夏令时的 ±1 小时偏差对本场景（7/30/90 天粒度）无意义，
+    /// 换来的是纯函数可被单测用绝对时间直接验证。
+    public static func autoCleanCutoff(olderThanDays days: Int, now: Date = Date()) -> Date? {
+        guard days > 0 else { return nil }
+        return now.addingTimeInterval(-Double(days) * 86_400)
+    }
+
+    /// 计算应按时间自动清理的条目 ID（仅清理 `createdAt` 早于截止时间且**非星标**的条目）。
+    ///
+    /// - `days <= 0`（含 `.never` / 旧配置缺省）：返回空集，绝不按时间删任何东西；
+    /// - 星标条目永久免于自动清理（护城河，与 LRU 淘汰、sidecar 摘除三条规则一致）；
+    /// - 边界：`createdAt` 恰好等于截止时间的条目**不算过期**（严格早于才清）。
+    public static func expiredRecordIDs(
+        in records: [HistoryRecord],
+        olderThanDays days: Int,
+        now: Date = Date()
+    ) -> Set<String> {
+        guard let cutoff = autoCleanCutoff(olderThanDays: days, now: now) else { return [] }
+        var expired: Set<String> = []
+        for record in records where !record.isStarred && record.createdAt < cutoff {
+            expired.insert(record.id)
+        }
+        return expired
+    }
+
+    /// 计算需要摘除可重编 sidecar 的记录 ID：星标条目优先保留，剩余名额才轮到非星标。
+    ///
+    /// 只在带 sidecar 的条目里选：星标（新 → 旧）排在非星标（新 → 旧）之前，
+    /// 超出 `maxEditableItems` 的部分（末尾）被摘除，成品 PNG 与 OCR 依然保留。
+    public static func sidecarEvictionIDs(
+        _ records: [HistoryRecord],
+        maxEditableItems: Int
+    ) -> Set<String> {
+        let editable = records.filter(\.hasEditableAnnotations)
+        let limit = max(0, maxEditableItems)
+        let ordered = editable.filter(\.isStarred) + editable.filter { !$0.isStarred }
+        guard ordered.count > limit else { return [] }
+        return Set(ordered.dropFirst(limit).map(\.id))
     }
 }

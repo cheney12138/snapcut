@@ -479,14 +479,24 @@ final class CollageEditorContentView: NSView {
                 text: nil, index: nil
             )
             needsDisplay = true
-        case .rect, .mosaic:
+        case .rect, .mosaic, .spotlight:
             pendingStartPoint = a
+            let initialShape: AnnotationModel.Shape
+            switch session.currentTool {
+            case .mosaic:
+                initialShape = .mosaic(annotationRect(CGRect(origin: point, size: .zero)))
+            case .spotlight:
+                initialShape = .spotlight(annotationRect(CGRect(origin: point, size: .zero)))
+            default:
+                initialShape = .rect(annotationRect(CGRect(origin: point, size: .zero)))
+            }
             pendingAnnotation = AnnotationModel(
-                shape: session.currentTool == .rect
-                    ? .rect(annotationRect(CGRect(origin: point, size: .zero)))
-                    : .mosaic(annotationRect(CGRect(origin: point, size: .zero))),
+                shape: initialShape,
                 colorIndex: session.colorIndex, strokeWidth: session.strokeWidth,
-                text: nil, index: nil
+                text: nil, index: nil,
+                redactStyle: session.redactStyle,
+                spotlightCornerStyle: session.spotlightCornerStyle,
+                spotlightDimOpacity: session.spotlightDimOpacity
             )
             needsDisplay = true
         case .ellipse:
@@ -512,6 +522,8 @@ final class CollageEditorContentView: NSView {
             pending.shape = .rect(rectFromPoints(start, a))
         case .mosaic:
             pending.shape = .mosaic(rectFromPoints(start, a))
+        case .spotlight:
+            pending.shape = .spotlight(rectFromPoints(start, a))
         case .ellipse(let center, _, _):
             pending.shape = .ellipse(
                 center: center, radiusX: a.x - center.x, radiusY: a.y - center.y)
@@ -549,6 +561,10 @@ final class CollageEditorContentView: NSView {
             let rect = rectFromPoints(pendingStartPoint ?? a, a)
             guard rect.width >= 3, rect.height >= 3 else { cancelPending(); return false }
             final.shape = .mosaic(rect)
+        case .spotlight:
+            let rect = rectFromPoints(pendingStartPoint ?? a, a)
+            guard rect.width >= 3, rect.height >= 3 else { cancelPending(); return false }
+            final.shape = .spotlight(rect)
         case .ellipse(let center, let rx, let ry):
             guard abs(rx) >= 2, abs(ry) >= 2 else { cancelPending(); return false }
             final.shape = .ellipse(center: center, radiusX: rx, radiusY: ry)
@@ -582,7 +598,7 @@ final class CollageEditorContentView: NSView {
                 cancelPending(); return
             }
             final.shape = .highlight(from: from, to: to)
-        case .rect(let r), .mosaic(let r):
+        case .rect(let r), .mosaic(let r), .spotlight(let r):
             guard r.width >= 3, r.height >= 3 else {
                 Log.event(.editor, "editor.shape.flush.drop", [:])
                 cancelPending(); return
@@ -706,8 +722,8 @@ final class CollageEditorContentView: NSView {
 
         let annotations = session.store.annotations + (pendingAnnotation.map { [$0] } ?? [])
 
-        // 1. 马赛克预览：已提交 + 拖拽中的 mosaic 都走与导出 composite 完全
-        //    相同的像素化算法（CGRenderer.applyMosaic →「编辑器所见 = 导出所得」）
+        // 1. 脱敏预览：已提交 + 拖拽中的 mosaic 都走与导出 composite 完全
+        //    相同的算法（CGRenderer.applyRedactions，像素化 / 高斯模糊 →「编辑器所见 = 导出所得」）
         let hasMosaic = annotations.contains { annotation in
             if case .mosaic = annotation.shape { return true }
             return false

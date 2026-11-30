@@ -16,6 +16,8 @@ final class RecordingControlBar: NSPanel {
         var onPauseToggle: () -> Void = {}
         var onStop: () -> Void = {}
         var onCancel: () -> Void = {}
+        /// 打开「按键浮标」但辅助功能未授权时的引导回呼（**不影响点击涟漪**，两者彼此独立）
+        var onKeystrokePermissionNeeded: () -> Void = {}
     }
 
     private static let shadowMargin: CGFloat = 28
@@ -53,6 +55,9 @@ final class RecordingControlBar: NSPanel {
     private var micButton: BarToggleIconButton!
     private var gifScaleButton: BarChipButton!
     private var cursorButton: BarToggleIconButton!
+    /// 演示增强：鼠标点击涟漪（0 额外权限）/ 按键浮标（需辅助功能）
+    private var clickRippleButton: BarToggleIconButton!
+    private var keystrokeHUDButton: BarToggleIconButton!
     private var startButton: BarPrimaryActionButton!
     private var prepCancelButton: BarIconButton!
 
@@ -420,6 +425,49 @@ final class RecordingControlBar: NSPanel {
             self.handleHover(inside, target: self.cursorButton, text: self.options.showCursor ? "显示鼠标指针：开" : "显示鼠标指针：关")
         }
 
+        // 演示增强两枚开关：与「显示指针」同款紧凑图标键，MP4 / GIF 均展示
+        clickRippleButton = BarToggleIconButton(
+            onSymbol: "cursorarrow.click.2",
+            offSymbol: "cursorarrow.click",
+            geom: geom,
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.options.showClickRipple.toggle()
+                self.syncOptionButtons()
+                if self.tooltipVisible {
+                    self.handleHover(true, target: self.clickRippleButton, text: self.clickRippleTooltipText)
+                }
+                self.callbacks.onOptionsChanged(self.options)
+            }
+        )
+        clickRippleButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            self.handleHover(inside, target: self.clickRippleButton, text: self.clickRippleTooltipText)
+        }
+
+        keystrokeHUDButton = BarToggleIconButton(
+            onSymbol: "keyboard.fill",
+            offSymbol: "keyboard",
+            geom: geom,
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.options.showKeystrokeHUD.toggle()
+                self.syncOptionButtons()
+                if self.tooltipVisible {
+                    self.handleHover(true, target: self.keystrokeHUDButton, text: self.keystrokeHUDTooltipText)
+                }
+                self.callbacks.onOptionsChanged(self.options)
+                // 开启时若没辅助功能权限：给一声引导，但绝不回滚开关、也不影响点击涟漪
+                if self.options.showKeystrokeHUD, !AccessibilityPermission.isTrusted() {
+                    self.callbacks.onKeystrokePermissionNeeded()
+                }
+            }
+        )
+        keystrokeHUDButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            self.handleHover(inside, target: self.keystrokeHUDButton, text: self.keystrokeHUDTooltipText)
+        }
+
         startButton = BarPrimaryActionButton(
             symbol: "record.circle.fill",
             title: "开始录制",
@@ -536,6 +584,9 @@ final class RecordingControlBar: NSPanel {
                 contentStack.addArrangedSubview(gifScaleButton)
                 contentStack.addArrangedSubview(cursorButton)
             }
+            // 演示增强（MP4 / GIF 同源支持）：点击涟漪 + 按键浮标，紧跟在指针开关之后
+            contentStack.addArrangedSubview(clickRippleButton)
+            contentStack.addArrangedSubview(keystrokeHUDButton)
             contentStack.addArrangedSubview(makeSeparator())
             contentStack.addArrangedSubview(startButton)
             contentStack.addArrangedSubview(prepCancelButton)
@@ -578,6 +629,16 @@ final class RecordingControlBar: NSPanel {
         micButton.setOn(options.captureMicrophone)
         gifScaleButton.setTitle(options.gifScale1x ? "1x 轻量" : "原画质")
         cursorButton.setOn(options.showCursor)
+        clickRippleButton.setOn(options.showClickRipple)
+        keystrokeHUDButton.setOn(options.showKeystrokeHUD)
+    }
+
+    private var clickRippleTooltipText: String {
+        options.showClickRipple ? "鼠标点击涟漪：开" : "鼠标点击涟漪：关"
+    }
+
+    private var keystrokeHUDTooltipText: String {
+        options.showKeystrokeHUD ? "按键浮标（仅快捷键）：开" : "按键浮标（仅快捷键）：关"
     }
 
     private var systemAudioTooltipText: String {

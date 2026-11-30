@@ -353,17 +353,36 @@ private final class ActiveSession: @unchecked Sendable {
             throw SCKScreenRecorder.RecorderError.displayNotFound
         }
 
-        // 进程级排除 Snapcut 自身所有窗口（选区框、控制条、Toast 等绝不入镜）
+        // 进程级排除 Snapcut 自身所有窗口（选区框、控制条、Toast 等绝不入镜），
+        // 唯一例外 = request.includedOverlayWindowIDs 白名单（演示增强叠加窗：点击涟漪 / 按键浮标），
+        // 这些窗口用 exceptingWindows 重新放回画面，做到「录制者肉眼所见 = 视频所见」。
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excludedApps = content.applications.filter { $0.processID == ownPID }
+        let includedIDSet = Set(request.includedOverlayWindowIDs)
+        let exceptedOverlayWindows = includedIDSet.isEmpty
+            ? []
+            : content.windows.filter { includedIDSet.contains($0.windowID) }
         let filter: SCContentFilter
         if !excludedApps.isEmpty {
             filter = SCContentFilter(
-                display: display, excludingApplications: excludedApps, exceptingWindows: []
+                display: display,
+                excludingApplications: excludedApps,
+                exceptingWindows: exceptedOverlayWindows
             )
         } else {
-            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+            let ownWindows = content.windows.filter { window in
+                guard window.owningApplication?.processID == ownPID else { return false }
+                return !includedIDSet.contains(window.windowID)
+            }
             filter = SCContentFilter(display: display, excludingWindows: ownWindows)
+        }
+        if !includedIDSet.isEmpty {
+            // 只记 ID 与命中数：窗口标题可能含用户文档名，不上日志。
+            // matched < requested 即 SCShareableContent 尚未列举到该窗（必须在 recorder.start 前 orderFrontRegardless）。
+            Log.event(.recording, "recording.overlay.excepted", [
+                "requested": "\(includedIDSet.count)",
+                "matched": "\(exceptedOverlayWindows.count)",
+            ])
         }
 
         // 物理像素格对齐 sourceRect

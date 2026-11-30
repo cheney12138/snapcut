@@ -115,6 +115,7 @@ final class OverlayController {
     private var recordingScreen: NSScreen?
     private var recordingOptions: RecordingOptions = RecordingOptions()
     private var recordingControlBar: RecordingControlBar?
+    private var recordingDemoOverlay: RecordingDemoOverlayController?
     private var isStoppingRecording = false
     /// 会话级 Carbon Esc 拦截：在 HIToolbox/WindowServer 层直接接管 Esc，
     /// 彻底不依赖 macOS 14+ 协作激活（NSApp.isActive / keyWindow）是否放行，
@@ -950,6 +951,27 @@ final class OverlayController {
                 commit: commit
             )
         }
+        // M7：马赛克「像素/模糊」互切、聚光灯「圆角/直角」与压暗浓度互切（二次编辑原地生效）
+        toolbar.onRedactStyleChange = { [weak self] style in
+            self?.editorWindow()?.overlayView.applyStyleChangeToSelectedAnnotation(
+                redactStyle: style,
+                commit: true
+            )
+            self?.editorWindow()?.overlayView.needsDisplay = true
+        }
+        toolbar.onSpotlightCornerChange = { [weak self] style in
+            self?.editorWindow()?.overlayView.applyStyleChangeToSelectedAnnotation(
+                spotlightCornerStyle: style,
+                commit: true
+            )
+            self?.editorWindow()?.overlayView.needsDisplay = true
+        }
+        toolbar.onSpotlightDimChange = { [weak self] value, commit in
+            self?.editorWindow()?.overlayView.applyStyleChangeToSelectedAnnotation(
+                spotlightDimOpacity: value,
+                commit: commit
+            )
+        }
         toolbar.updateBackdropStyle(session.backdropStyle)
         toolbar.onBackdropStyleChange = { [weak self] newStyle in
             guard let self, let session = self.editorSession else { return }
@@ -1102,7 +1124,9 @@ final class OverlayController {
                     strokeWidth: mosaicStroke,
                     text: nil,
                     index: nil,
-                    isAutoRedacted: true
+                    isAutoRedacted: true,
+                    // 智能一键脱敏自动使用当前所选风格（像素 / 模糊）
+                    redactStyle: liveSession.redactStyle
                 ))
                 flashRects.append(rect)
             }
@@ -2108,8 +2132,10 @@ final class OverlayController {
     func refreshToolbar() {
         if let view = editorWindow()?.overlayView {
             toolbar?.annotationSelectionActive = view.hasSelectedAnnotation
+            toolbar?.selectedStyle = view.selectedAnnotationStyleContext
         } else {
             toolbar?.annotationSelectionActive = false
+            toolbar?.selectedStyle = nil
         }
         toolbar?.refreshSelectionState()
     }
@@ -2248,6 +2274,10 @@ final class OverlayController {
                 },
                 onCancel: { [weak self] in
                     self?.cancelRecordingSession()
+                },
+                onKeystrokePermissionNeeded: {
+                    CaptureToast.show(message: "按键浮标需要辅助功能权限（不影响鼠标涟漪）", status: .warn)
+                    AccessibilityPermission.requestAndOpenSettings()
                 }
             )
         )
@@ -2290,6 +2320,23 @@ final class OverlayController {
             format: recordingOptions.format,
             settings: settings
         )
+        // 若开启鼠标点击涟漪或按键浮标：先于 recorder.start() 上屏透明叠加窗，
+        // 把其 CGWindowID 放入 SCContentFilter.exceptingWindows 白名单，实现所见即所得录制。
+        recordingDemoOverlay?.stop()
+        recordingDemoOverlay = nil
+        var includedOverlayWindowIDs: [CGWindowID] = []
+        if effectiveOptions.showClickRipple || effectiveOptions.showKeystrokeHUD {
+            let demoOverlay = RecordingDemoOverlayController(
+                regionGlobal: rect,
+                showClickRipple: effectiveOptions.showClickRipple,
+                showKeystrokeHUD: effectiveOptions.showKeystrokeHUD
+            )
+            if let windowID = demoOverlay.start() {
+                includedOverlayWindowIDs.append(windowID)
+            }
+            recordingDemoOverlay = demoOverlay
+        }
+
         let request = ScreenRecordingRequest(
             regionGlobal: rect,
             displayID: displayID,
@@ -2298,13 +2345,16 @@ final class OverlayController {
             preferDisplayP3: screen.canRepresent(.p3),
             options: effectiveOptions,
             outputURL: dest.url,
-            isTemporaryFile: dest.isTemporary
+            isTemporaryFile: dest.isTemporary,
+            includedOverlayWindowIDs: includedOverlayWindowIDs
         )
         Log.event(.recording, "recording.start.request", [
             "format": effectiveOptions.format.rawValue,
             "systemAudio": effectiveOptions.captureSystemAudio ? "1" : "0",
             "microphone": effectiveOptions.captureMicrophone ? "1" : "0",
             "cursor": effectiveOptions.showCursor ? "1" : "0",
+            "ripple": effectiveOptions.showClickRipple ? "1" : "0",
+            "keystroke": effectiveOptions.showKeystrokeHUD ? "1" : "0",
             "fps": "\(effectiveOptions.effectiveFPS)",
         ])
 
@@ -2349,11 +2399,13 @@ final class OverlayController {
             recordingControlBar?.updateAudioLevels(system: system, microphone: microphone)
         case .paused(let elapsed):
             recordingPhase = .paused(elapsed: elapsed)
+            recordingDemoOverlay?.setPaused(true)
             for win in windows where win.owningScreen == screen {
                 win.setRecordingPaused(true)
             }
             recordingControlBar?.updatePhase(.paused(elapsed: elapsed), anchorGlobalRect: rect, on: screen)
         case .resumed:
+            recordingDemoOverlay?.setPaused(false)
             for win in windows where win.owningScreen == screen {
                 win.setRecordingPaused(false)
             }
@@ -2385,6 +2437,8 @@ final class OverlayController {
               recorder.isRecording else { return }
         isStoppingRecording = true
         recordingPhase = .finalizing
+        recordingDemoOverlay?.stop()
+        recordingDemoOverlay = nil
         if let rect = recordingRegionGlobal, let screen = recordingScreen {
             recordingControlBar?.updatePhase(.finalizing, anchorGlobalRect: rect, on: screen)
         }
@@ -2428,6 +2482,8 @@ final class OverlayController {
         recordingPhase = nil
         recordingRegionGlobal = nil
         recordingScreen = nil
+        recordingDemoOverlay?.stop()
+        recordingDemoOverlay = nil
         recordingControlBar?.dismiss()
         recordingControlBar = nil
         for win in windows {

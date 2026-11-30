@@ -26,6 +26,29 @@ public struct AppSettings: Equatable, Sendable, Codable {
         case large      // 大号（42pt 按钮 / 58pt 高）
     }
 
+    /// 视觉记忆历史「按时间自动清理」档位（rawValue 即天数，`never = 0` 表示不按时间清理）
+    ///
+    /// 只清理**未星标**条目；星标条目永久免于自动清理。
+    public enum HistoryAutoCleanDays: Int, Codable, Sendable, CaseIterable {
+        case never = 0
+        case sevenDays = 7
+        case thirtyDays = 30
+        case ninetyDays = 90
+
+        /// 自动清理天数（0 = 不按时间清理）
+        public var days: Int { rawValue }
+
+        /// 设置页分段控件用短标题
+        public var shortLabel: String {
+            switch self {
+            case .never: return "不清理"
+            case .sevenDays: return "7 天"
+            case .thirtyDays: return "30 天"
+            case .ninetyDays: return "90 天"
+            }
+        }
+    }
+
     /// 截图完成后默认动作（默认 copy）
     public var afterCapture: AfterCaptureAction
     /// 默认保存目录（默认 ~/Pictures/Snapcut）
@@ -48,7 +71,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
     /// 额外允许裸键（"o"/"s"）与命名键（"return" / "esc"）——编辑器作用域，
     /// 不注册 Carbon。scroll 清空则滚动截图无键（仅工具栏按钮入口）。
     public var editorHotkeys: [String: String]
-    /// 工具栏标注工具自定义排序（仅包含可绑 1-7 数字快捷键的 `EditorSession.Tool`，滚动截图固定于取字前）。
+    /// 工具栏标注工具自定义排序（仅包含可绑 1-8 数字快捷键的 `EditorSession.Tool`，滚动截图固定于取字前）。
     public var toolbarOrder: [Int]
     /// 工具栏尺寸档位（默认 regular 标准档，更好点击）
     public var toolbarSize: ToolbarSize
@@ -62,6 +85,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
     public var autoIndexHistoryOCR: Bool
     /// 视觉记忆库浮窗内快捷操作键位（copyImage / reopenEdit / pin / copyOCR）
     public var spotlightHotkeys: [String: String]
+    /// 视觉记忆历史按时间自动清理档位（默认 .never：不按时间清理）
+    public var historyAutoCleanDays: HistoryAutoCleanDays
     /// 录屏与 GIF 录制偏好参数（记住上次选择）
     public var recordingOptions: RecordingOptions
     /// 外部剪贴板图片智能感知（默认 true）
@@ -71,7 +96,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
     /// 纯数据开关，采样与解码都在适配器层（ClipboardImageWatcher）。
     public var smartClipboardImagePrompt: Bool
 
-    /// 工具组出厂默认序（纯标注工具 1-7；滚动截图已独立置于后段「取字」前）
+    /// 工具组出厂默认序（纯标注工具 1-8；滚动截图已独立置于后段「取字」前）
     public static let defaultToolbarOrder: [Int] = EditorSession.Tool.allCases
         .filter { $0 != .none }
         .map { $0.rawValue }
@@ -110,6 +135,9 @@ public struct AppSettings: Equatable, Sendable, Codable {
         "reopenEdit": "cmd+e",
         "pin": "cmd+p",
         "copyOCR": "cmd+c",
+        "toggleStar": "cmd+s",
+        // 删除当前选中卡片（⌘⌫）：搜索框有文字且有选区时让位给文本编辑，不误删
+        "delete": "cmd+delete",
     ]
 
     /// 视觉记忆面板内操作热键查找
@@ -139,7 +167,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
         autoIndexHistoryOCR: Bool = true,
         spotlightHotkeys: [String: String] = AppSettings.defaultSpotlightHotkeys,
         recordingOptions: RecordingOptions = RecordingOptions(),
-        smartClipboardImagePrompt: Bool = true
+        smartClipboardImagePrompt: Bool = true,
+        historyAutoCleanDays: HistoryAutoCleanDays = .never
     ) {
         self.afterCapture = afterCapture
         self.saveDirectoryPath = saveDirectoryPath
@@ -159,6 +188,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         self.spotlightHotkeys = spotlightHotkeys
         self.recordingOptions = recordingOptions
         self.smartClipboardImagePrompt = smartClipboardImagePrompt
+        self.historyAutoCleanDays = historyAutoCleanDays
     }
 
     /// 出厂默认值
@@ -183,6 +213,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         case spotlightHotkeys
         case recordingOptions
         case smartClipboardImagePrompt
+        case historyAutoCleanDays
     }
 
     /// 兼容旧存档：editorHotkeys 是 2026-11-15 加的字段，旧 JSON 没有 →
@@ -217,6 +248,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
         recordingOptions = (try? container.decodeIfPresent(RecordingOptions.self, forKey: .recordingOptions)) ?? RecordingOptions()
         // 2026-11-28 新增：剪贴板图片智能感知。老存档没有这个 key → 回落 true（新功能默认开）
         smartClipboardImagePrompt = (try? container.decodeIfPresent(Bool.self, forKey: .smartClipboardImagePrompt)) ?? true
+        // 2026-11-28 新增：历史按时间自动清理。老存档没有这个 key → 回落 .never（绝不偷删老用户的历史）
+        historyAutoCleanDays = (try? container.decodeIfPresent(HistoryAutoCleanDays.self, forKey: .historyAutoCleanDays)) ?? .never
     }
 
     /// 显式 encode：与上面的 CodingKeys 一一对应（新增字段必须同步两处，避免静默丢配置）
@@ -240,5 +273,6 @@ public struct AppSettings: Equatable, Sendable, Codable {
         try container.encode(spotlightHotkeys, forKey: .spotlightHotkeys)
         try container.encode(recordingOptions, forKey: .recordingOptions)
         try container.encode(smartClipboardImagePrompt, forKey: .smartClipboardImagePrompt)
+        try container.encode(historyAutoCleanDays, forKey: .historyAutoCleanDays)
     }
 }

@@ -16,6 +16,24 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         case highlight(from: CGPoint, to: CGPoint) // 高亮笔（半透明粗线）
         /// 椭圆/圆（center 起拖到边缘：用户裁定「圆心圈选」；rect 为外接矩形）
         case ellipse(center: CGPoint, radiusX: CGFloat, radiusY: CGFloat)
+        /// 聚光灯：矩形洞口区域保持原始亮度，其余画面统一压暗（多洞口共享同一层暗罩，绝不叠黑）
+        case spotlight(CGRect)
+    }
+
+    /// 打码风格（仅 `.mosaic` 使用；旧存档无此字段 ⇒ 默认像素化，行为零变化）
+    public enum RedactStyle: String, Equatable, Codable, Sendable {
+        /// 传统方块马赛克（块平均）
+        case pixelate
+        /// Apple 风格高斯模糊打码（CIGaussianBlur 局部裁切，零黑边）
+        case blur
+    }
+
+    /// 聚光灯洞口形态（仅 `.spotlight` 使用）
+    public enum SpotlightCornerStyle: String, Equatable, Codable, Sendable {
+        /// 8pt 圆角洞口（默认）
+        case rounded
+        /// 直角洞口
+        case sharp
     }
 
     public var shape: Shape
@@ -27,6 +45,12 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
                                        // 带默认值 ⇒ 构造器对既有调用点保持兼容）
     /// 是否由「智能一键脱敏」自动生成（支持在马赛克工具下单击单独取消）
     public var isAutoRedacted: Bool = false
+    /// 打码风格（仅 `.mosaic` 使用；旧 annotations.json 无此字段 ⇒ `.pixelate`，像素化行为零变化）
+    public var redactStyle: RedactStyle = .pixelate
+    /// 聚光灯洞口形态（仅 `.spotlight` 使用）
+    public var spotlightCornerStyle: SpotlightCornerStyle = .rounded
+    /// 聚光灯压暗浓度（仅 `.spotlight` 使用，渲染时钳制 0.25...0.85）
+    public var spotlightDimOpacity: CGFloat = 0.55
 
     public init(
         shape: Shape,
@@ -35,7 +59,10 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         text: String? = nil,
         index: Int? = nil,
         fontSize: CGFloat = 14,
-        isAutoRedacted: Bool = false
+        isAutoRedacted: Bool = false,
+        redactStyle: RedactStyle = .pixelate,
+        spotlightCornerStyle: SpotlightCornerStyle = .rounded,
+        spotlightDimOpacity: CGFloat = 0.55
     ) {
         self.shape = shape
         self.colorIndex = colorIndex
@@ -44,6 +71,9 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         self.index = index
         self.fontSize = fontSize
         self.isAutoRedacted = isAutoRedacted
+        self.redactStyle = redactStyle
+        self.spotlightCornerStyle = spotlightCornerStyle
+        self.spotlightDimOpacity = spotlightDimOpacity
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -54,6 +84,9 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         case index
         case fontSize
         case isAutoRedacted
+        case redactStyle
+        case spotlightCornerStyle
+        case spotlightDimOpacity
     }
 
     public init(from decoder: Decoder) throws {
@@ -65,6 +98,13 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         index = try container.decodeIfPresent(Int.self, forKey: .index)
         fontSize = try container.decodeIfPresent(CGFloat.self, forKey: .fontSize) ?? 14
         isAutoRedacted = try container.decodeIfPresent(Bool.self, forKey: .isAutoRedacted) ?? false
+        // 以下三项为 M7 新增：decodeIfPresent + 默认值 ⇒ 历史 annotations.json 100% 零破坏解码
+        redactStyle = (try? container.decodeIfPresent(RedactStyle.self, forKey: .redactStyle)) ?? .pixelate
+        spotlightCornerStyle = (try? container.decodeIfPresent(
+            SpotlightCornerStyle.self,
+            forKey: .spotlightCornerStyle
+        )) ?? .rounded
+        spotlightDimOpacity = try container.decodeIfPresent(CGFloat.self, forKey: .spotlightDimOpacity) ?? 0.55
     }
 
     /// 调色板（领域值类型，UI 负责转 NSColor/CGColor）
@@ -99,6 +139,8 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
                 center: CGPoint(x: center.x + dx, y: center.y + dy),
                 radiusX: radiusX, radiusY: radiusY
             )
+        case .spotlight(let rect):
+            copy.shape = .spotlight(rect.offsetBy(dx: dx, dy: dy))
         }
         return copy
     }
@@ -140,6 +182,11 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
                 radiusX: radiusX * factor,
                 radiusY: radiusY * factor
             )
+        case .spotlight(let rect):
+            copy.shape = .spotlight(CGRect(
+                x: rect.minX * factor, y: rect.minY * factor,
+                width: rect.width * factor, height: rect.height * factor
+            ))
         }
         return copy
     }
@@ -249,7 +296,10 @@ final class AnnotationStore {
         at index: Int,
         colorIndex: Int? = nil,
         strokeWidth: CGFloat? = nil,
-        fontSize: CGFloat? = nil
+        fontSize: CGFloat? = nil,
+        redactStyle: AnnotationModel.RedactStyle? = nil,
+        spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle? = nil,
+        spotlightDimOpacity: CGFloat? = nil
     ) -> Bool {
         guard annotations.indices.contains(index) else { return false }
         let current = annotations[index]
@@ -265,6 +315,15 @@ final class AnnotationStore {
         }
         if let fontSize, abs(fontSize - current.fontSize) > 0.01 {
             updated.fontSize = fontSize
+        }
+        if let redactStyle, redactStyle != current.redactStyle {
+            updated.redactStyle = redactStyle
+        }
+        if let spotlightCornerStyle, spotlightCornerStyle != current.spotlightCornerStyle {
+            updated.spotlightCornerStyle = spotlightCornerStyle
+        }
+        if let spotlightDimOpacity, abs(spotlightDimOpacity - current.spotlightDimOpacity) > 0.001 {
+            updated.spotlightDimOpacity = spotlightDimOpacity
         }
         guard updated != current else { return false }
         pushUndo()

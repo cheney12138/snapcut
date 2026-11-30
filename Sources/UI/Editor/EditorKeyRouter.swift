@@ -116,17 +116,18 @@ enum EditorKeyRouter {
         }
     }
 
-    /// 返回指定工具对应的数字快捷键（1…7，按当前工具栏从左到右位置动态绑定）
+    /// 返回指定工具对应的数字快捷键（1…8，按当前工具栏从左到右位置动态绑定）
     static func shortcutNumber(for tool: EditorSession.Tool) -> Int? {
         guard let idx = orderedToolbarTools().firstIndex(of: tool) else { return nil }
         return idx + 1
     }
 
-    /// 热键 1-7 直选工具：严格按工具栏从左到右的视觉顺序映射（1 箭头 / 2 矩形 / 3 椭圆 / 4 文字 / 5 马赛克 / 6 序号 / 7 高亮）
+    /// 热键 1-8 直选工具：严格按工具栏从左到右的视觉顺序映射
+    /// （1 箭头 / 2 矩形 / 3 椭圆 / 4 文字 / 5 马赛克 / 6 序号 / 7 高亮 / 8 聚光灯）
     static func tool(for keyCode: Int) -> EditorSession.Tool? {
         let keyOrder = [
             kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
-            kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7,
+            kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8,
         ]
         guard let slot = keyOrder.firstIndex(of: keyCode) else { return nil }
         let tools = orderedToolbarTools()

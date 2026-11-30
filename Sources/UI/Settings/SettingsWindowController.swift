@@ -52,6 +52,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var pathSubtitleLabel: NSTextField!
     private var filenamePopup: GlassPopUpButton!
     private var historyStepper: GlassStepperControl!
+    private var historyAutoCleanSegment: GlassSegmentedControl!
+    private var historyCleanCountLabel: NSTextField!
+    private var historyCleanUnstarredBtn: GlassMiniButton!
+    private var historyCleanAllBtn: GlassMiniButton!
     private var autoIndexOCRSwitch: GlassSwitch!
     private var smartClipboardSwitch: GlassSwitch!
     private var notifySwitch: GlassSwitch!
@@ -308,6 +312,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         refreshPermissionStatus()
         refreshUpdateStatus()
         refreshLaunchAtLoginStatus()
+        refreshHistoryCleanRow()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -448,6 +453,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             tint: NSColor(srgbRed: 0.35, green: 0.34, blue: 0.84, alpha: 1),
             rows: [
                 settingRow("历史保留数量", trailing: [historyStepper]),
+                autoCleanHistoryRow(),
+                manualCleanHistoryRow(),
                 settingRow("后台自动识别文字", subtitle: "为截图建立本地 OCR 索引以便快速搜索", trailing: [autoIndexOCRSwitch]),
                 settingRow(
                     "外部复制含文字图片时轻提示",
@@ -658,6 +665,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case .mosaic: return NSColor(srgbRed: 0.05, green: 0.58, blue: 0.72, alpha: 1)
         case .sequence: return NSColor(srgbRed: 0.65, green: 0.28, blue: 0.82, alpha: 1)
         case .highlight: return NSColor(srgbRed: 0.78, green: 0.50, blue: 0.02, alpha: 1)
+        case .spotlight: return NSColor(srgbRed: 0.24, green: 0.26, blue: 0.32, alpha: 1)
         }
     }
 
@@ -671,6 +679,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         case .mosaic: return .mosaic
         case .sequence: return .sequence
         case .highlight: return .highlight
+        case .spotlight: return .spotlight
         }
     }
 
@@ -1507,7 +1516,134 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             recorder.setCombo(settings.spotlightHotkey(for: actionKey))
         }
         toolbarPreview?.update(order: settings.toolbarOrderSafe(), size: settings.toolbarSize)
+        historyAutoCleanSegment?.setSelectedIndex(autoCleanSegmentIndex, animated: false)
+        refreshHistoryCleanRow()
         hideHotkeyHint()
+    }
+
+    // MARK: - 视觉记忆历史：自动清理 / 手动清理
+
+    /// 当前自动清理档位在分段控件里的下标（旧配置/非法值回落「不清理」）
+    private var autoCleanSegmentIndex: Int {
+        AppSettings.HistoryAutoCleanDays.allCases.firstIndex(of: settings.historyAutoCleanDays) ?? 0
+    }
+
+    private func autoCleanHistoryRow() -> NSView {
+        let segment = GlassSegmentedControl(
+            titles: AppSettings.HistoryAutoCleanDays.allCases.map(\.shortLabel)
+        )
+        segment.setSelectedIndex(autoCleanSegmentIndex, animated: false)
+        segment.onSelect = { [weak self] index in
+            self?.historyAutoCleanChanged(index)
+        }
+        historyAutoCleanSegment = segment
+        return settingRow(
+            "自动清理过期记录",
+            subtitle: "按时间自动清理未星标截图，星标记录永久保留",
+            subtitleLines: 2,
+            trailing: [segment]
+        )
+    }
+
+    private func manualCleanHistoryRow() -> NSView {
+        let unstarred = GlassMiniButton(title: "清理未星标")
+        unstarred.target = self
+        unstarred.action = #selector(cleanUnstarredHistory)
+        historyCleanUnstarredBtn = unstarred
+
+        let clearAll = GlassMiniButton(title: "清空全部")
+        clearAll.target = self
+        clearAll.action = #selector(clearAllHistoryRecords)
+        historyCleanAllBtn = clearAll
+
+        let (row, subtitle) = settingRowWithMutableSubtitle(
+            "手动清理历史",
+            initialSubtitle: historyCleanSubtitleText(),
+            trailing: [unstarred, clearAll]
+        )
+        historyCleanCountLabel = subtitle
+        return row
+    }
+
+    private func historyCleanSubtitleText() -> String {
+        let stats = AppCoordinatorShared.coordinator?.historyStats()
+        return "当前共 \(stats?.total ?? 0) 条（含 \(stats?.starred ?? 0) 条星标）"
+    }
+
+    /// 同步副标题里的实时条数与按钮可用态（设置窗成为 key / 清理后 / 档位变更后）
+    private func refreshHistoryCleanRow() {
+        guard panesBuilt, let historyCleanCountLabel else { return }
+        let stats = AppCoordinatorShared.coordinator?.historyStats()
+        let total = stats?.total ?? 0
+        let starred = stats?.starred ?? 0
+        historyCleanCountLabel.stringValue = historyCleanSubtitleText()
+        // GlassMiniButton 没有内建禁用视觉态（它是全页面共用的控件，不动它），
+        // 这里用 alpha 轻度压暗 + isEnabled 双保险，避免“看着能点却没反应”
+        let canCleanUnstarred = total - starred > 0
+        let canCleanAll = total > 0
+        historyCleanUnstarredBtn?.isEnabled = canCleanUnstarred
+        historyCleanUnstarredBtn?.alphaValue = canCleanUnstarred ? 1 : 0.45
+        historyCleanAllBtn?.isEnabled = canCleanAll
+        historyCleanAllBtn?.alphaValue = canCleanAll ? 1 : 0.45
+    }
+
+    /// 切换自动清理档位：立即持久化 + 协调器同步档位并清一次（不等下次启动）
+    private func historyAutoCleanChanged(_ index: Int) {
+        let all = AppSettings.HistoryAutoCleanDays.allCases
+        guard all.indices.contains(index) else { return }
+        let value = all[index]
+        guard settings.historyAutoCleanDays != value else { return }
+
+        let before = AppCoordinatorShared.coordinator?.historyStats().total ?? 0
+        settings.historyAutoCleanDays = value
+        persist()
+        let after = AppCoordinatorShared.coordinator?.historyStats().total ?? 0
+        let removed = max(0, before - after)
+        refreshHistoryCleanRow()
+        if removed > 0 {
+            CaptureToast.show(message: "已按\(value.shortLabel)清理 \(removed) 条过期历史", status: .ok)
+        }
+        Log.event(.app, "settings.historyAutoClean", [
+            "days": "\(value.rawValue)",
+            "removed": "\(removed)",
+        ])
+    }
+
+    @objc private func cleanUnstarredHistory() {
+        guard let coordinator = AppCoordinatorShared.coordinator else { return }
+        let stats = coordinator.historyStats()
+        guard stats.total - stats.starred > 0 else {
+            CaptureToast.show(message: "没有未星标历史可清理", status: .warn)
+            refreshHistoryCleanRow()
+            return
+        }
+        let removed = coordinator.clearHistory(includeStarred: false)
+        refreshHistoryCleanRow()
+        CaptureToast.show(message: "已清理 \(removed) 条未星标历史", status: .ok)
+    }
+
+    @objc private func clearAllHistoryRecords() {
+        guard let coordinator = AppCoordinatorShared.coordinator else { return }
+        let stats = coordinator.historyStats()
+        guard stats.total > 0 else {
+            CaptureToast.show(message: "历史库已经是空的", status: .warn)
+            refreshHistoryCleanRow()
+            return
+        }
+
+        // 星标也会被清掉 ⇒ 必须一次轻确认（不弹二次弹窗，不改默认按钮优先级）
+        let alert = NSAlert()
+        alert.messageText = "清空全部历史记录？"
+        alert.informativeText = "将删除全部 \(stats.total) 条截图（含 \(stats.starred) 条星标），此操作不可撤销。"
+        alert.addButton(withTitle: "清空全部")
+        alert.addButton(withTitle: "取消")
+        alert.alertStyle = .warning
+        alert.buttons.last?.keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let removed = coordinator.clearHistory(includeStarred: true)
+        refreshHistoryCleanRow()
+        CaptureToast.show(message: "已清空全部 \(removed) 条历史", status: .ok)
     }
 
     private func persist() {
