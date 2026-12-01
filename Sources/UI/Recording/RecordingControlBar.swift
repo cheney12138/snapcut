@@ -36,6 +36,10 @@ final class RecordingControlBar: NSPanel {
     private var userMovedManually = false
 
     private let outerView = BarOuterView()
+    /// 动效宿主：入场浮现 / 阶段 morphPulse 等 transform 动效一律作用在这一层，
+    /// 绝不直接改 `NSWindow.contentView.layer`（会被 AppKit 周期性结构变更覆写）。
+    /// 层级：outerView → motionHost → (outerShadowView, panelRoot)
+    private let motionHost = NSView()
     private let panelRoot = NSView()
     private let glassSurface: DesignTokens.Mat.LiquidGlassSurface
     private let foregroundHost = NSView()
@@ -77,6 +81,39 @@ final class RecordingControlBar: NSPanel {
     private var tooltipWindow: BarTooltipWindow?
     /// tooltip 当前是否在展示（用于点击切换后原地刷新文案）
     private var tooltipVisible = false
+
+    /// 是否已经播过首次上屏入场动效（`dismiss()` 复位，下次唤起重新浮现）
+    private var hasPresentedOnce = false
+    /// 录制态两行（状态行 / 操作行）引用：阶段切换时给它们播柔美淡入
+    private weak var recorderStatusRow: NSStackView?
+    private weak var recorderActionsRow: NSStackView?
+    /// 当前排入 contentStack 的全部控件（含被 `detachesHiddenViews` 脱离层级的隐藏控件）
+    private var stackManagedViews: [NSView] = []
+
+    // MARK: - 玻璃条弹簧形变状态（Dynamic Island 级液态玻璃伸缩）
+
+    /// 玻璃条本体宽度（不含阴影留白）与「屏幕全局」视觉中心 X：两者由 display link 逐帧驱动
+    ///
+    /// 关键设计：玻璃条宽度由 `panelWidthConstraint` 显式给出，**与透明 `NSWindow` 的水平宽度彻底解耦**。
+    /// 窗口可以比玻璃条宽得多（形变期间先一步扩成包容框），Auto Layout 再也不会在
+    /// `layoutSubtreeIfNeeded()` 里把整窗硬扯到新宽度、把形变动画吞掉。
+    private var currentVisualBarWidth: CGFloat = 360
+    private var currentVisualCenterX: CGFloat = 0
+    private var targetVisualBarWidth: CGFloat = 360
+    private var targetVisualCenterX: CGFloat = 0
+    /// 弹簧速度（单位：pt/s）：中途换目标时保留速度，形变方向可丝滑反转
+    private var widthVelocity: CGFloat = 0
+    private var centerXVelocity: CGFloat = 0
+    /// 形变驱动（60/120Hz）：只在动画期间存在，收敛 / 拖拽 / dismiss 后立即 invalidate
+    private var morphDisplayLink: CADisplayLink?
+    private var morphProxy: BarMorphLinkProxy?
+    private var lastMorphTimestamp: CFTimeInterval = 0
+    /// 目标窗口底边 Y（玻璃条底边 = windowY，窗口 origin.y = windowY - shadowMargin）
+    private var morphTargetWindowY: CGFloat = 0
+
+    /// 玻璃条宽度 / 水平中心：形变时逐帧改，无动画时与窗口严格等宽
+    private var panelWidthConstraint: NSLayoutConstraint!
+    private var panelCenterXConstraint: NSLayoutConstraint!
 
     init(options: RecordingOptions, callbacks: Callbacks) {
         let sizeSetting = AppCoordinatorShared.coordinator?.settings.toolbarSize ?? .regular
@@ -120,33 +157,60 @@ final class RecordingControlBar: NSPanel {
     // MARK: - 公开状态更新
 
     func configure(options: RecordingOptions, callbacks: Callbacks) {
+        let previousFormat = self.options.format
         self.options = options
         self.callbacks = callbacks
         syncOptionButtons()
+        // 外部改了格式时同步准备态专属控件的显隐（不重建栈，不打断格式切换动效）
+        if previousFormat != options.format, case .preparing = phase {
+            applyPreparingFormat(animated: false)
+        }
     }
 
     func updateSelectionSize(_ sizePoints: CGSize, backingScale: CGFloat) {
         self.selectionSizePoints = sizePoints
         self.backingScale = max(1, backingScale)
-        let px = RecordingGeometry.targetPixelSize(
-            regionPoints: sizePoints,
-            backingScale: self.backingScale,
-            options: options
-        )
-        sizeBadgeLabel.stringValue = "\(options.format.displayName) · \(px.width)×\(px.height)"
+        refreshSizeBadge(animated: false)
         if case .preparing = phase {
             relayoutToFitCurrentContent()
         }
     }
 
+    /// 尺寸徽章目标文案（格式名 + 目标像素）
+    private func sizeBadgeText() -> String {
+        let px = RecordingGeometry.targetPixelSize(
+            regionPoints: selectionSizePoints,
+            backingScale: backingScale,
+            options: options
+        )
+        return "\(options.format.displayName) · \(px.width)×\(px.height)"
+    }
+
+    /// 仅在文案真正变化时柔和交叉淡变：选区实时拖拽 / 阶段切换绝不跳字
+    private func refreshSizeBadge(animated: Bool) {
+        let text = sizeBadgeText()
+        guard text != sizeBadgeLabel.stringValue else { return }
+        if animated, !DesignTokens.Motion.reduceMotion, sizeBadgeLabel.window != nil,
+           let labelLayer = sizeBadgeLabel.layer {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.16
+            fade.timingFunction = DesignTokens.Motion.easeOutStrong
+            labelLayer.add(fade, forKey: "badge.text.fade")
+        }
+        sizeBadgeLabel.stringValue = text
+    }
+
     func updatePhase(_ newPhase: RecordingPhase, anchorGlobalRect: CGRect?, on screen: NSScreen?) {
-        let modeChanged: Bool = {
-            switch (phase, newPhase) {
-            case (.preparing, .preparing): return false
-            case (.preparing, _), (_, .preparing): return true
-            default: return false
-            }
+        let wasPreparing: Bool = {
+            if case .preparing = phase { return true }
+            return false
         }()
+        let willBePreparing: Bool = {
+            if case .preparing = newPhase { return true }
+            return false
+        }()
+        let modeChanged = wasPreparing != willBePreparing
         phase = newPhase
         if modeChanged {
             hideTooltip()
@@ -154,14 +218,25 @@ final class RecordingControlBar: NSPanel {
         }
         syncLiveStateUI()
         if modeChanged, let anchorGlobalRect, let screen, !userMovedManually {
-            place(nearGlobalRect: anchorGlobalRect, on: screen)
+            // 阶段切换也走弹簧变形：绝不硬跳整栏宽度
+            place(nearGlobalRect: anchorGlobalRect, on: screen, animated: true)
         } else if modeChanged {
-            relayoutToFitCurrentContent()
+            relayoutToFitCurrentContent(animated: true)
+        }
+        if wasPreparing, !willBePreparing {
+            // 准备态 → 录制态：玻璃条收缩的同时叠加一次克制动感的 morphPulse，
+            // 并把录制态的两行柔和淡入（避免「硬切」感）
+            BarMotion.morphPulse(motionHost, scaleX: 0.96, scaleY: 0.94)
+            if let row = recorderStatusRow { BarMotion.fadeIn(row, duration: 0.18) }
+            if let row = recorderActionsRow { BarMotion.fadeIn(row, duration: 0.18) }
         }
     }
 
     func place(nearGlobalRect rect: CGRect, on screen: NSScreen) {
-        contentView?.layoutSubtreeIfNeeded()
+        place(nearGlobalRect: rect, on: screen, animated: false)
+    }
+
+    private func place(nearGlobalRect rect: CGRect, on screen: NSScreen, animated: Bool) {
         let barSize = measuredBarSize()
         let visible = screen.visibleFrame
         let gap: CGFloat = 10
@@ -181,23 +256,49 @@ final class RecordingControlBar: NSPanel {
             y = visible.minY + 24
         }
 
-        let m = Self.shadowMargin
-        let frame = CGRect(
-            x: (x - m).rounded(),
-            y: (y - m).rounded(),
-            width: barSize.width + m * 2,
-            height: barSize.height + m * 2
+        let barCenterX = x + barSize.width / 2
+        let isFirstPresent = !hasPresentedOnce
+        hasPresentedOnce = true
+        if isFirstPresent {
+            // 首次上屏：落位后播一次轻盈弹簧浮现（opacity 0→1 / scale 0.93→1 / -5pt 上浮归位）
+            alphaValue = 1
+            applyVisualGeometry(
+                barWidth: barSize.width,
+                visualCenterX: barCenterX,
+                windowY: y,
+                animated: false
+            )
+            BarMotion.entrance(motionHost)
+            return
+        }
+
+        // 首次之后的落位 / 阶段切换全部走同一套弹簧形变：绝不硬跳整栏宽度
+        applyVisualGeometry(
+            barWidth: barSize.width,
+            visualCenterX: barCenterX,
+            windowY: y,
+            animated: animated
         )
-        setFrame(frame, display: true)
     }
 
     func dismiss() {
         hideTooltip()
+        // 形变驱动先停：否则残余的 display link 会在 orderOut 之后继续拉扯窗口几何
+        stopBarMorph()
         recDotLayer.removeAllAnimations()
         // 声波胶囊归零放平：避免下次唤起时残留上一次的跳动高度
         recSystemAudioBadge?.reset()
         recMicBadge?.reset()
+        // 下次唤起重新播一次入场浮现；残留的 transform / opacity 一律归零
+        hasPresentedOnce = false
+        BarMotion.reset(motionHost)
+        alphaValue = 1
         orderOut(nil)
+    }
+
+    isolated deinit {
+        // display link 由视图 / run loop 持有；此处兜底失效，避免退出路径上残留 vsync 回调
+        morphDisplayLink?.invalidate()
     }
 
     /// 接收录制器回传的实时音频电平（0.0...1.0），驱动控制条上的声波胶囊
@@ -223,18 +324,35 @@ final class RecordingControlBar: NSPanel {
         outerView.onBackgroundDrag = { [weak self] delta in
             guard let self else { return }
             self.userMovedManually = true
+            // 手动拖拽：立即停掉弹簧并把窗口收紧到当前视觉几何，否则 display link 会把刚拖到的位置拽回旧目标
+            if self.morphDisplayLink != nil {
+                self.applyInstantGeometry(
+                    barWidth: self.currentVisualBarWidth,
+                    visualCenterX: self.currentVisualCenterX,
+                    windowY: self.frame.minY + Self.shadowMargin
+                )
+            }
             var origin = self.frame.origin
             origin.x += delta.x
             origin.y += delta.y
             self.setFrameOrigin(origin)
+            // 窗口与玻璃条一起平移：视觉中心同步跟随（拖拽期间二者等宽、中心重合）
+            self.currentVisualCenterX += delta.x
+            self.targetVisualCenterX = self.currentVisualCenterX
+            self.targetVisualBarWidth = self.currentVisualBarWidth
+            self.morphTargetWindowY = self.frame.minY + Self.shadowMargin
         }
 
+        motionHost.wantsLayer = true
+        motionHost.translatesAutoresizingMaskIntoConstraints = false
+        outerView.addSubview(motionHost)
+
         outerShadowView.translatesAutoresizingMaskIntoConstraints = false
-        outerView.addSubview(outerShadowView)
+        motionHost.addSubview(outerShadowView)
 
         panelRoot.wantsLayer = true
         panelRoot.translatesAutoresizingMaskIntoConstraints = false
-        outerView.addSubview(panelRoot)
+        motionHost.addSubview(panelRoot)
 
         let glassHost = glassSurface.hostView
         glassHost.translatesAutoresizingMaskIntoConstraints = false
@@ -243,10 +361,16 @@ final class RecordingControlBar: NSPanel {
         foregroundHost.wantsLayer = true
         foregroundHost.appearance = NSAppearance(named: .aqua)
         foregroundHost.translatesAutoresizingMaskIntoConstraints = false
+        // 形变伸缩期间把内容物裁切在玻璃圆角内：内容绝不溢出玻璃边框（灵动岛同款裁切语汇）
+        foregroundHost.layer?.masksToBounds = true
+        foregroundHost.layer?.cornerRadius = metrics.cornerRadius
+        foregroundHost.layer?.cornerCurve = .continuous
         panelRoot.addSubview(foregroundHost)
 
         contentStack.orientation = .horizontal
         contentStack.alignment = .centerY
+        // 隐藏即脱离视图层级（与 ToolbarPanel 同源）：GIF / 视频 专属控件只切 isHidden，不再重建整栈
+        contentStack.detachesHiddenViews = true
         // 组内间距/左右内边距与工具栏同一套度量（多 2pt 让相邻胶囊不粘连）
         contentStack.spacing = max(6, metrics.groupGap + 2)
         contentStack.edgeInsets = NSEdgeInsets(
@@ -258,16 +382,27 @@ final class RecordingControlBar: NSPanel {
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         foregroundHost.addSubview(contentStack)
 
-        NSLayoutConstraint.activate([
-            outerShadowView.leadingAnchor.constraint(equalTo: outerView.leadingAnchor),
-            outerShadowView.trailingAnchor.constraint(equalTo: outerView.trailingAnchor),
-            outerShadowView.topAnchor.constraint(equalTo: outerView.topAnchor),
-            outerShadowView.bottomAnchor.constraint(equalTo: outerView.bottomAnchor),
+        // 玻璃条宽度只由这条 required 常量约束决定（不再死绑 motionHost.leading/trailing）：
+        // 否则任何一次 `layoutSubtreeIfNeeded()` 都会被内容宽度反向撑开整窗，形变动画当场被吞
+        panelCenterXConstraint = panelRoot.centerXAnchor.constraint(equalTo: motionHost.centerXAnchor)
+        panelWidthConstraint = panelRoot.widthAnchor.constraint(equalToConstant: 360)
 
-            panelRoot.leadingAnchor.constraint(equalTo: outerView.leadingAnchor, constant: m),
-            panelRoot.trailingAnchor.constraint(equalTo: outerView.trailingAnchor, constant: -m),
-            panelRoot.topAnchor.constraint(equalTo: outerView.topAnchor, constant: m),
-            panelRoot.bottomAnchor.constraint(equalTo: outerView.bottomAnchor, constant: -m),
+        NSLayoutConstraint.activate([
+            motionHost.leadingAnchor.constraint(equalTo: outerView.leadingAnchor),
+            motionHost.trailingAnchor.constraint(equalTo: outerView.trailingAnchor),
+            motionHost.topAnchor.constraint(equalTo: outerView.topAnchor),
+            motionHost.bottomAnchor.constraint(equalTo: outerView.bottomAnchor),
+
+            // 阴影宿主紧贴玻璃条外扩 shadowMargin：panelRoot 每帧变形，双层阴影与挖空遮罩锁步跟随
+            outerShadowView.leadingAnchor.constraint(equalTo: panelRoot.leadingAnchor, constant: -m),
+            outerShadowView.trailingAnchor.constraint(equalTo: panelRoot.trailingAnchor, constant: m),
+            outerShadowView.topAnchor.constraint(equalTo: panelRoot.topAnchor, constant: -m),
+            outerShadowView.bottomAnchor.constraint(equalTo: panelRoot.bottomAnchor, constant: m),
+
+            panelCenterXConstraint,
+            panelWidthConstraint,
+            panelRoot.topAnchor.constraint(equalTo: motionHost.topAnchor, constant: m),
+            panelRoot.bottomAnchor.constraint(equalTo: motionHost.bottomAnchor, constant: -m),
             panelRoot.heightAnchor.constraint(equalToConstant: metrics.height),
 
             glassHost.leadingAnchor.constraint(equalTo: panelRoot.leadingAnchor),
@@ -280,10 +415,10 @@ final class RecordingControlBar: NSPanel {
             foregroundHost.topAnchor.constraint(equalTo: panelRoot.topAnchor),
             foregroundHost.bottomAnchor.constraint(equalTo: panelRoot.bottomAnchor),
 
-            contentStack.leadingAnchor.constraint(equalTo: foregroundHost.leadingAnchor),
-            contentStack.trailingAnchor.constraint(equalTo: foregroundHost.trailingAnchor),
-            contentStack.topAnchor.constraint(equalTo: foregroundHost.topAnchor),
-            contentStack.bottomAnchor.constraint(equalTo: foregroundHost.bottomAnchor),
+            // 内容栈在玻璃内居中悬挂（不绑 required leading/trailing）：
+            // 玻璃条可以比内容窄（形变途中），由 foregroundHost 的圆角裁切优雅兜住
+            contentStack.centerXAnchor.constraint(equalTo: foregroundHost.centerXAnchor),
+            contentStack.centerYAnchor.constraint(equalTo: foregroundHost.centerYAnchor),
         ])
 
         buildSubcontrols()
@@ -296,9 +431,15 @@ final class RecordingControlBar: NSPanel {
         formatSegment.onSelect = { [weak self] format in
             guard let self, self.options.format != format else { return }
             self.options.format = format
-            self.rebuildStack(for: .preparing)
-            self.updateSelectionSize(self.selectionSizePoints, backingScale: self.backingScale)
-            self.relayoutToFitCurrentContent()
+            // 关键：绝不在切格式时把 formatSegment 移出重建（那会当场杀掉刚启动的滑块弹簧），
+            // 只切 MP4 / GIF 专属控件的 isHidden，再平滑变形玻璃条宽度。
+            if case .preparing = self.phase {
+                self.applyPreparingFormat(animated: true)
+            } else {
+                self.rebuildStack(for: self.phase)
+            }
+            self.refreshSizeBadge(animated: true)
+            self.relayoutToFitCurrentContent(animated: true)
             self.callbacks.onOptionsChanged(self.options)
         }
         formatSegment.onHover = { [weak self] inside in
@@ -312,6 +453,7 @@ final class RecordingControlBar: NSPanel {
         badge.translatesAutoresizingMaskIntoConstraints = false
         sizeBadgeLabel.font = DesignTokens.Font.monoDigit(11.5)
         sizeBadgeLabel.textColor = DesignTokens.label2
+        sizeBadgeLabel.wantsLayer = true
         sizeBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         badge.addSubview(sizeBadgeLabel)
         NSLayoutConstraint.activate([
@@ -355,6 +497,9 @@ final class RecordingControlBar: NSPanel {
         fpsSliderGroup.orientation = .horizontal
         fpsSliderGroup.alignment = .centerY
         fpsSliderGroup.spacing = 6
+        // 显式图层：GIF 专属组会被频繁隐藏/显示（detachesHiddenViews 会脱离层级），
+        // 保证重新出现时的浮入动效有稳定的 layer 可用
+        fpsSliderGroup.wantsLayer = true
         fpsSliderGroup.translatesAutoresizingMaskIntoConstraints = false
 
         systemAudioButton = BarToggleIconButton(
@@ -364,7 +509,7 @@ final class RecordingControlBar: NSPanel {
             onTap: { [weak self] in
                 guard let self else { return }
                 self.options.captureSystemAudio.toggle()
-                self.syncOptionButtons()
+                self.syncOptionButtons(animated: true)
                 // tooltip 还在展示时立刻刷新文案，用户点完即看到状态变化
                 if self.tooltipVisible {
                     self.handleHover(true, target: self.systemAudioButton, text: self.systemAudioTooltipText)
@@ -384,7 +529,7 @@ final class RecordingControlBar: NSPanel {
             onTap: { [weak self] in
                 guard let self else { return }
                 self.options.captureMicrophone.toggle()
-                self.syncOptionButtons()
+                self.syncOptionButtons(animated: true)
                 // tooltip 还在展示时立刻刷新文案，用户点完即看到状态变化
                 if self.tooltipVisible {
                     self.handleHover(true, target: self.micButton, text: self.micTooltipText)
@@ -400,8 +545,10 @@ final class RecordingControlBar: NSPanel {
         gifScaleButton = BarChipButton(title: "1x 轻量", geom: geom, fixedWidth: 64) { [weak self] in
             guard let self else { return }
             self.options.gifScale1x.toggle()
-            self.syncOptionButtons()
-            self.updateSelectionSize(self.selectionSizePoints, backingScale: self.backingScale)
+            self.syncOptionButtons(animated: true)
+            self.refreshSizeBadge(animated: true)
+            // 文案变化可能撑宽胶囊：走同一套弹簧形变（宽度真没变时内部会无动画兜底）
+            self.relayoutToFitCurrentContent(animated: true)
             self.callbacks.onOptionsChanged(self.options)
         }
         gifScaleButton.onHover = { [weak self] inside in
@@ -416,7 +563,7 @@ final class RecordingControlBar: NSPanel {
             onTap: { [weak self] in
                 guard let self else { return }
                 self.options.showCursor.toggle()
-                self.syncOptionButtons()
+                self.syncOptionButtons(animated: true)
                 self.callbacks.onOptionsChanged(self.options)
             }
         )
@@ -433,7 +580,7 @@ final class RecordingControlBar: NSPanel {
             onTap: { [weak self] in
                 guard let self else { return }
                 self.options.showClickRipple.toggle()
-                self.syncOptionButtons()
+                self.syncOptionButtons(animated: true)
                 if self.tooltipVisible {
                     self.handleHover(true, target: self.clickRippleButton, text: self.clickRippleTooltipText)
                 }
@@ -452,7 +599,7 @@ final class RecordingControlBar: NSPanel {
             onTap: { [weak self] in
                 guard let self else { return }
                 self.options.showKeystrokeHUD.toggle()
-                self.syncOptionButtons()
+                self.syncOptionButtons(animated: true)
                 if self.tooltipVisible {
                     self.handleHover(true, target: self.keystrokeHUDButton, text: self.keystrokeHUDTooltipText)
                 }
@@ -502,6 +649,7 @@ final class RecordingControlBar: NSPanel {
 
         stateTagLabel.font = .systemFont(ofSize: 11, weight: .medium)
         stateTagLabel.textColor = DesignTokens.label2
+        stateTagLabel.wantsLayer = true
 
         // 录制中音频指示：实时声波胶囊，一眼确认收录了哪几路声音、哪一路正在收音
         recSystemAudioBadge = BarAudioActivityBadge(
@@ -563,37 +711,50 @@ final class RecordingControlBar: NSPanel {
     }
 
     private func rebuildStack(for phase: RecordingPhase) {
-        for view in contentStack.arrangedSubviews {
+        // `detachesHiddenViews` 下隐藏控件已脱离视图层级，但仍是 arrangedSubview：
+        // 两者都要显式摘除，否则下次 addArrangedSubview 会重复排入
+        var stale = stackManagedViews
+        for view in contentStack.arrangedSubviews where !stale.contains(where: { $0 === view }) {
+            stale.append(view)
+        }
+        for view in stale {
             contentStack.removeArrangedSubview(view)
             view.removeFromSuperview()
+        }
+        stackManagedViews.removeAll(keepingCapacity: true)
+
+        func add(_ view: NSView) {
+            contentStack.addArrangedSubview(view)
+            stackManagedViews.append(view)
         }
 
         switch phase {
         case .preparing:
-            contentStack.addArrangedSubview(formatSegment)
-            contentStack.addArrangedSubview(sizeBadgeContainer)
-            contentStack.addArrangedSubview(makeSeparator())
-            if options.format == .mp4 {
-                // 系统声与麦克风完全独立，可自由组合：无声 / 仅系统声 / 仅麦克风 / 两者
-                contentStack.addArrangedSubview(fpsButton)
-                contentStack.addArrangedSubview(systemAudioButton)
-                contentStack.addArrangedSubview(micButton)
-                contentStack.addArrangedSubview(cursorButton)
-            } else {
-                contentStack.addArrangedSubview(fpsSliderGroup)
-                contentStack.addArrangedSubview(gifScaleButton)
-                contentStack.addArrangedSubview(cursorButton)
-            }
+            add(formatSegment)
+            add(sizeBadgeContainer)
+            add(makeSeparator())
+            // MP4 专属：系统声与麦克风完全独立，可自由组合（无声 / 仅系统声 / 仅麦克风 / 两者）
+            add(fpsButton)
+            add(systemAudioButton)
+            add(micButton)
+            // GIF 专属：帧率滑杆 + 缩放画质
+            add(fpsSliderGroup)
+            add(gifScaleButton)
+            add(cursorButton)
             // 演示增强（MP4 / GIF 同源支持）：点击涟漪 + 按键浮标，紧跟在指针开关之后
-            contentStack.addArrangedSubview(clickRippleButton)
-            contentStack.addArrangedSubview(keystrokeHUDButton)
-            contentStack.addArrangedSubview(makeSeparator())
-            contentStack.addArrangedSubview(startButton)
-            contentStack.addArrangedSubview(prepCancelButton)
-            formatSegment.setFormat(options.format)
+            add(clickRippleButton)
+            add(keystrokeHUDButton)
+            add(makeSeparator())
+            add(startButton)
+            add(prepCancelButton)
+            // 准备态控件一次排全（含 MP4 / GIF 两套专属控件），后续切格式只切 isHidden，
+            // 绝不把 formatSegment / 其它控件移出重建
+            applyPreparingFormat(animated: false)
             syncOptionButtons()
 
         case .recording, .paused, .finalizing:
+            recorderStatusRow = nil
+            recorderActionsRow = nil
             var statusViews: [NSView] = [recDotView, timerLabel, stateTagLabel]
             if options.format == .mp4 {
                 statusViews.append(recAudioRow)
@@ -611,26 +772,51 @@ final class RecordingControlBar: NSPanel {
             actionsRow.alignment = .centerY
             actionsRow.spacing = 2
 
-            contentStack.addArrangedSubview(statusRow)
-            contentStack.addArrangedSubview(sep)
-            contentStack.addArrangedSubview(actionsRow)
+            add(statusRow)
+            add(sep)
+            add(actionsRow)
             // 光学平衡：左接实心声波胶囊留 8pt，右接无底色透明暂停键（图标自带 ~11pt 内留白）仅留 2pt
             contentStack.setCustomSpacing(8, after: statusRow)
             contentStack.setCustomSpacing(2, after: sep)
+            recorderStatusRow = statusRow
+            recorderActionsRow = actionsRow
             syncLiveStateUI()
         }
     }
 
-    private func syncOptionButtons() {
-        fpsButton.setTitle("\(options.effectiveFPS) fps")
+    /// 切换准备态里 MP4 / GIF 两套专属控件的可见性（不动共用控件、不重建栈）
+    ///
+    /// - `formatSegment` 的滑块弹簧在 `mouseUp` 里已自行启动，这里只把它的选中态改到位；
+    /// - 新出现的那组控件播 0.18s 轻浮入，宽度形变交给 `relayoutToFitCurrentContent(animated:)`。
+    private func applyPreparingFormat(animated: Bool) {
+        let isVideo = options.format == .mp4
+        let videoOnly: [NSView] = [fpsButton, systemAudioButton, micButton]
+        let gifOnly: [NSView] = [fpsSliderGroup, gifScaleButton]
+        let appearing = isVideo ? videoOnly : gifOnly
+        let disappearing = isVideo ? gifOnly : videoOnly
+        let animateAppear = animated && !DesignTokens.Motion.reduceMotion
+
+        formatSegment.setFormat(options.format, animated: animated)
+
+        for view in disappearing where !view.isHidden {
+            view.isHidden = true
+        }
+        for view in appearing where view.isHidden {
+            view.isHidden = false
+            if animateAppear { BarMotion.appearPop(view) }
+        }
+    }
+
+    private func syncOptionButtons(animated: Bool = false) {
+        fpsButton.setTitle("\(options.effectiveFPS) fps", animated: animated)
         fpsSlider.setFPS(options.effectiveFPS)
         fpsReadoutLabel.stringValue = "\(options.effectiveFPS) fps"
-        systemAudioButton.setOn(options.captureSystemAudio)
-        micButton.setOn(options.captureMicrophone)
-        gifScaleButton.setTitle(options.gifScale1x ? "1x 轻量" : "原画质")
-        cursorButton.setOn(options.showCursor)
-        clickRippleButton.setOn(options.showClickRipple)
-        keystrokeHUDButton.setOn(options.showKeystrokeHUD)
+        systemAudioButton.setOn(options.captureSystemAudio, animated: animated)
+        micButton.setOn(options.captureMicrophone, animated: animated)
+        gifScaleButton.setTitle(options.gifScale1x ? "1x 轻量" : "原画质", animated: animated)
+        cursorButton.setOn(options.showCursor, animated: animated)
+        clickRippleButton.setOn(options.showClickRipple, animated: animated)
+        keystrokeHUDButton.setOn(options.showKeystrokeHUD, animated: animated)
     }
 
     private var clickRippleTooltipText: String {
@@ -675,8 +861,8 @@ final class RecordingControlBar: NSPanel {
             syncAudioBadgePhase(paused: true)
         case .recording(let elapsed):
             timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
-            stateTagLabel.stringValue = options.format.displayName
-            pauseButton.setSymbol("pause.fill")
+            setStateTag(options.format.displayName)
+            pauseButton.setSymbol("pause.fill", animated: true)
             pauseButton.isEnabled = true
             stopButton.isEnabled = true
             recCancelButton.isEnabled = true
@@ -684,8 +870,8 @@ final class RecordingControlBar: NSPanel {
             updateDotAnimation(paused: false)
         case .paused(let elapsed):
             timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
-            stateTagLabel.stringValue = "已暂停"
-            pauseButton.setSymbol("play.fill")
+            setStateTag("已暂停")
+            pauseButton.setSymbol("play.fill", animated: true)
             pauseButton.isEnabled = true
             stopButton.isEnabled = true
             recCancelButton.isEnabled = true
@@ -694,7 +880,7 @@ final class RecordingControlBar: NSPanel {
             recMicBadge?.updateLevel(0)
             updateDotAnimation(paused: true)
         case .finalizing:
-            stateTagLabel.stringValue = "正在导出…"
+            setStateTag("正在导出…")
             pauseButton.isEnabled = false
             stopButton.isEnabled = false
             recCancelButton.isEnabled = false
@@ -703,6 +889,19 @@ final class RecordingControlBar: NSPanel {
             recMicBadge?.updateLevel(0)
             updateDotAnimation(paused: true)
         }
+    }
+
+    /// 状态标签文案（MP4 ↔ 已暂停 ↔ 正在导出…）：仅在真正变化时 0.15s 淡变
+    private func setStateTag(_ text: String) {
+        guard stateTagLabel.stringValue != text else { return }
+        if !DesignTokens.Motion.reduceMotion, stateTagLabel.window != nil, let labelLayer = stateTagLabel.layer {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.15
+            fade.timingFunction = DesignTokens.Motion.easeOutStrong
+            labelLayer.add(fade, forKey: "stateTag.fade")
+        }
+        stateTagLabel.stringValue = text
     }
 
     private func updateDotAnimation(paused: Bool) {
@@ -735,7 +934,7 @@ final class RecordingControlBar: NSPanel {
             default: options.gifFPS = 10
             }
         }
-        syncOptionButtons()
+        syncOptionButtons(animated: true)
         callbacks.onOptionsChanged(options)
     }
 
@@ -747,25 +946,200 @@ final class RecordingControlBar: NSPanel {
         return sep
     }
 
+    // MARK: - 测量（无副作用）
+
+    /// 只量 `contentStack` 自身的拟合宽度
+    ///
+    /// 绝不调用 `contentView?.layoutSubtreeIfNeeded()`：那会让 AppKit 当场按内容宽度
+    /// 把整窗硬扯开（旧实现里形变动画因此一次都跑不起来）。
     private func measuredBarSize() -> CGSize {
-        contentView?.layoutSubtreeIfNeeded()
+        contentStack.layoutSubtreeIfNeeded()
         let fit = contentStack.fittingSize
         return CGSize(width: ceil(max(180, fit.width)), height: metrics.height)
     }
 
-    private func relayoutToFitCurrentContent() {
-        let newBarSize = measuredBarSize()
+    /// 按当前内容重新拟合玻璃条宽度（中心保持不动）；`animated` 决定弹簧形变还是硬跟
+    private func relayoutToFitCurrentContent(animated: Bool = false) {
+        let barSize = measuredBarSize()
         let m = Self.shadowMargin
-        let newW = newBarSize.width + m * 2
-        let newH = newBarSize.height + m * 2
-        // 尺寸未变化时直接返回，杜绝 0.5pt 四舍五入导致的整栏 1px 抖动
-        guard abs(newW - frame.width) >= 0.5 || abs(newH - frame.height) >= 0.5 else { return }
-        let oldCenterX = frame.midX
-        var x = (oldCenterX - newW / 2).rounded()
+        // 形变进行中：以「当前视觉中心」为锚点继续长/缩，绝因调用时机不同而横跳
+        var centerX = morphDisplayLink == nil ? frame.midX : currentVisualCenterX
         if let visible = (screen ?? NSScreen.main)?.visibleFrame {
-            x = max(visible.minX + 8 - m, min(x, visible.maxX - newW + m - 8))
+            let half = barSize.width / 2
+            let minCenter = visible.minX + 8 + half
+            let maxCenter = visible.maxX - 8 - half
+            centerX = minCenter > maxCenter ? visible.midX : max(minCenter, min(centerX, maxCenter))
         }
-        setFrame(CGRect(x: x, y: frame.minY, width: newW, height: newH), display: true)
+        // 玻璃条底边在屏幕上的位置 = 窗口 origin（窗口上下各留 shadowMargin）
+        applyVisualGeometry(
+            barWidth: barSize.width,
+            visualCenterX: centerX,
+            windowY: frame.minY + m,
+            animated: animated
+        )
+    }
+
+    // MARK: - 液态玻璃弹簧形变引擎（60/120Hz · 真实速度延续 · 中途可打断）
+
+    /// 统一视觉几何应用器：窗口几何 / 玻璃条宽度 / 视觉中心在一次调用里对齐
+    private func applyVisualGeometry(
+        barWidth: CGFloat,
+        visualCenterX: CGFloat,
+        windowY: CGFloat,
+        animated: Bool
+    ) {
+        guard animated, !DesignTokens.Motion.reduceMotion, hasPresentedOnce else {
+            applyInstantGeometry(barWidth: barWidth, visualCenterX: visualCenterX, windowY: windowY)
+            return
+        }
+        let m = Self.shadowMargin
+        // 目标与当前几乎重合（< 0.5pt）：无动画兜底，不为半根头发丝起 display link
+        if abs(barWidth - currentVisualBarWidth) < 0.5,
+           abs(visualCenterX - currentVisualCenterX) < 0.5,
+           abs(windowY - (frame.minY + m)) < 0.5 {
+            applyInstantGeometry(barWidth: barWidth, visualCenterX: visualCenterX, windowY: windowY)
+            return
+        }
+
+        morphTargetWindowY = windowY
+        // 弹簧会轻微超调（中心也可能小幅冲过目标），两侧各留 16pt 透明余量：
+        // 极端快速连点时玻璃条也不会被窗口边缘裁掉一层阴影
+        let overshoot: CGFloat = 16
+        let unionMinX = (min(
+            currentVisualCenterX - currentVisualBarWidth / 2,
+            visualCenterX - barWidth / 2
+        ) - m - overshoot).rounded(.down)
+        let unionMaxX = (max(
+            currentVisualCenterX + currentVisualBarWidth / 2,
+            visualCenterX + barWidth / 2
+        ) + m + overshoot).rounded(.up)
+        let unionFrame = CGRect(
+            x: unionMinX,
+            y: (windowY - m).rounded(),
+            width: unionMaxX - unionMinX,
+            height: metrics.height + m * 2
+        )
+
+        // 1) 透明窗口先一步扩成包容框（display: false 不闪）：窗口宽度变化与玻璃条彻底解耦
+        if frame != unionFrame { setFrame(unionFrame, display: false) }
+        // 2) 立刻按「当前视觉宽度 / 当前视觉中心」锁住玻璃条：屏幕像素 0 跳动
+        panelWidthConstraint.constant = currentVisualBarWidth
+        panelCenterXConstraint.constant = currentVisualCenterX - unionFrame.midX
+        contentView?.layoutSubtreeIfNeeded()
+        outerShadowView.refreshGeometry()
+
+        // 3) 换目标并启动 display link（已在跑则只换目标 ⇒ 速度自然延续，形变可随时反向）
+        targetVisualBarWidth = barWidth
+        targetVisualCenterX = visualCenterX
+        startBarMorph()
+    }
+
+    /// 无动画路径：窗口与玻璃条严格等宽（barWidth + shadowMargin × 2）硬跟，零拖影
+    private func applyInstantGeometry(barWidth: CGFloat, visualCenterX: CGFloat, windowY: CGFloat) {
+        stopBarMorph()
+        widthVelocity = 0
+        centerXVelocity = 0
+        currentVisualBarWidth = barWidth
+        currentVisualCenterX = visualCenterX
+        targetVisualBarWidth = barWidth
+        targetVisualCenterX = visualCenterX
+        morphTargetWindowY = windowY
+        panelWidthConstraint.constant = barWidth
+        panelCenterXConstraint.constant = 0
+
+        let m = Self.shadowMargin
+        let target = CGRect(
+            x: (visualCenterX - barWidth / 2 - m).rounded(),
+            y: (windowY - m).rounded(),
+            width: barWidth + m * 2,
+            height: metrics.height + m * 2
+        )
+        if frame != target { setFrame(target, display: true) }
+        contentView?.layoutSubtreeIfNeeded()
+        outerShadowView.refreshGeometry()
+    }
+
+    private func startBarMorph() {
+        guard morphDisplayLink == nil else { return }
+        lastMorphTimestamp = 0
+        let proxy = BarMorphLinkProxy()
+        proxy.owner = self
+        morphProxy = proxy
+        let link = motionHost.displayLink(target: proxy, selector: #selector(BarMorphLinkProxy.step(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        morphDisplayLink = link
+    }
+
+    private func stopBarMorph() {
+        morphDisplayLink?.invalidate()
+        morphDisplayLink = nil
+        morphProxy = nil
+        lastMorphTimestamp = 0
+    }
+
+    /// 每帧推进一次弹簧积分（显式半隐式欧拉：先积分速度，再用新速度积分位置）
+    fileprivate func stepBarMorph(_ link: CADisplayLink) {
+        let dt: CGFloat
+        if lastMorphTimestamp <= 0 {
+            dt = 1.0 / 120.0
+        } else {
+            dt = min(1.0 / 30.0, max(1.0 / 240.0, CGFloat(link.timestamp - lastMorphTimestamp)))
+        }
+        lastMorphTimestamp = link.timestamp
+
+        // stiffness 380 / damping 30：轻微灵动回弹、~0.28s 利落收束（与 BarMotion 同源苹果味）
+        let stiffness: CGFloat = 380
+        let damping: CGFloat = 30
+
+        widthVelocity += (stiffness * (targetVisualBarWidth - currentVisualBarWidth)
+            - damping * widthVelocity) * dt
+        currentVisualBarWidth = max(120, currentVisualBarWidth + widthVelocity * dt)
+
+        if abs(targetVisualCenterX - currentVisualCenterX) > 0.01 || abs(centerXVelocity) > 0.01 {
+            centerXVelocity += (stiffness * (targetVisualCenterX - currentVisualCenterX)
+                - damping * centerXVelocity) * dt
+            currentVisualCenterX += centerXVelocity * dt
+        } else {
+            currentVisualCenterX = targetVisualCenterX
+            centerXVelocity = 0
+        }
+
+        // 约束与阴影逐帧落地：玻璃本体 / 圆角裁切层 / 双层光学阴影同一帧一起变形
+        panelWidthConstraint.constant = currentVisualBarWidth
+        panelCenterXConstraint.constant = currentVisualCenterX - frame.midX
+        contentView?.layoutSubtreeIfNeeded()
+        outerShadowView.refreshGeometry()
+
+        // 位置与速度都进死区才收尾，否则 120Hz 下会永远剩一丝亚像素抖动
+        if abs(targetVisualBarWidth - currentVisualBarWidth) < 0.25,
+           abs(widthVelocity) < 3,
+           abs(targetVisualCenterX - currentVisualCenterX) < 0.25,
+           abs(centerXVelocity) < 3 {
+            finishBarMorph()
+        }
+    }
+
+    /// 收尾：停 link → 窗口收紧到精确几何 → 约束归位（顺序不可交换，换了一帧就会 1px 抖）
+    private func finishBarMorph() {
+        stopBarMorph()
+        widthVelocity = 0
+        centerXVelocity = 0
+        currentVisualBarWidth = targetVisualBarWidth
+        currentVisualCenterX = targetVisualCenterX
+
+        let m = Self.shadowMargin
+        let tight = CGRect(
+            x: (targetVisualCenterX - targetVisualBarWidth / 2 - m).rounded(),
+            y: (morphTargetWindowY - m).rounded(),
+            width: targetVisualBarWidth + m * 2,
+            height: metrics.height + m * 2
+        )
+        if frame != tight { setFrame(tight, display: false) }
+        panelCenterXConstraint.constant = 0
+        panelWidthConstraint.constant = targetVisualBarWidth
+        contentView?.layoutSubtreeIfNeeded()
+        outerShadowView.refreshGeometry()
     }
 
     private func handleHover(_ inside: Bool, target: NSView?, text: String) {
@@ -782,7 +1156,159 @@ final class RecordingControlBar: NSPanel {
 
     private func hideTooltip() {
         tooltipVisible = false
-        tooltipWindow?.orderOut(nil)
+        tooltipWindow?.hideNow()
+    }
+}
+
+/// `CADisplayLink` 的弱引用蹦床
+///
+/// `CADisplayLink` 会**强持有** target：直接把 `self`（NSPanel）当 target 会形成
+/// 「窗口 ↔ display link」循环引用，窗口永远释放不掉。用一层弱引用代理打断它，
+/// 同时让每帧回调仍然落在主线程 / 主 actor 上。
+@MainActor
+private final class BarMorphLinkProxy: NSObject {
+    weak var owner: RecordingControlBar?
+
+    @objc fileprivate func step(_ link: CADisplayLink) {
+        owner?.stepBarMorph(link)
+    }
+}
+
+// MARK: - 动效原语（与 ToolbarPanel 的 IslandMotion / playSelectPop 同源弹簧参数）
+///
+/// 全部作用在「子视图 layer」上：绝不对 `NSWindow.contentView.layer` 施加 transform
+/// （那会被 AppKit 的结构变更 / 布局周期性覆写，也拿不到 presentation 起点）。
+@MainActor
+private enum BarMotion {
+    static func makeTransform(
+        scaleX: CGFloat,
+        scaleY: CGFloat,
+        translateY: CGFloat,
+        in bounds: CGRect
+    ) -> CATransform3D {
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, 0, translateY, 0)
+        t = CATransform3DTranslate(t, bounds.midX, bounds.midY, 0)
+        t = CATransform3DScale(t, scaleX, scaleY, 1)
+        t = CATransform3DTranslate(t, -bounds.midX, -bounds.midY, 0)
+        return t
+    }
+
+    static func reset(_ host: NSView) {
+        guard let layer = host.layer else { return }
+        layer.removeAllAnimations()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.transform = CATransform3DIdentity
+        layer.opacity = 1
+        CATransaction.commit()
+    }
+
+    /// 首次上屏：轻盈弹簧浮现（opacity 0→1 / scale 0.93→1.0 / translateY -5pt→0）
+    static func entrance(_ host: NSView) {
+        guard !DesignTokens.Motion.reduceMotion, let layer = host.layer else { return }
+        let b = host.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        layer.removeAnimation(forKey: "entranceScale")
+        layer.removeAnimation(forKey: "entranceFade")
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = 1
+        layer.transform = CATransform3DIdentity
+        CATransaction.commit()
+
+        let start = makeTransform(scaleX: 0.93, scaleY: 0.93, translateY: -5, in: b)
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: start)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.stiffness = 380
+        spring.damping = 26
+        spring.mass = 0.85
+        spring.duration = 0.22
+        layer.add(spring, forKey: "entranceScale")
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.2
+        fade.timingFunction = DesignTokens.Motion.springTimingFunction
+        layer.add(fade, forKey: "entranceFade")
+    }
+
+    /// 阶段切换：克制的整体 morphPulse（仅视觉层，不动布局）
+    static func morphPulse(_ host: NSView, scaleX: CGFloat, scaleY: CGFloat) {
+        guard !DesignTokens.Motion.reduceMotion, let layer = host.layer else { return }
+        let b = host.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        let start = makeTransform(scaleX: scaleX, scaleY: scaleY, translateY: 0, in: b)
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: start)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.stiffness = 420
+        spring.damping = 28
+        spring.mass = 0.82
+        spring.duration = spring.settlingDuration
+        layer.add(spring, forKey: "morphPulse")
+    }
+
+    /// 新控件浮入：0.18s 柔和淡入 + 轻微弹簧回弹（居中锚点）
+    static func appearPop(_ view: NSView) {
+        guard !DesignTokens.Motion.reduceMotion, let layer = view.layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.18
+        fade.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(fade, forKey: "appearFade")
+
+        let b = view.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        let start = makeTransform(scaleX: 0.88, scaleY: 0.88, translateY: 0, in: b)
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: start)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.stiffness = 420
+        spring.damping = 30
+        spring.mass = 0.8
+        spring.duration = min(spring.settlingDuration, 0.26)
+        layer.add(spring, forKey: "appearPop")
+    }
+
+    /// 容器柔美淡入（录制态 statusRow / actionsRow）
+    static func fadeIn(_ view: NSView, duration: TimeInterval = 0.18) {
+        guard !DesignTokens.Motion.reduceMotion, let layer = view.layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = duration
+        fade.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(fade, forKey: "fadeIn")
+    }
+
+    /// 弹簧微弹（图标点按 / 状态图标切换）：从 peak 弹回 1.0，自然越过再收敛
+    static func springPop(_ view: NSView, peak: CGFloat, stiffness: CGFloat = 460, damping: CGFloat = 22) {
+        guard !DesignTokens.Motion.reduceMotion, let layer = view.layer else { return }
+        let b = view.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        let start = makeTransform(scaleX: peak, scaleY: peak, translateY: 0, in: b)
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: start)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.stiffness = stiffness
+        spring.damping = damping
+        spring.mass = 0.8
+        spring.duration = min(spring.settlingDuration, 0.34)
+        layer.add(spring, forKey: "springPop")
+    }
+
+    /// 文案 / 图标换字：柔和交叉淡变
+    static func fade(_ view: NSView, duration: TimeInterval = 0.14, key: String = "contentFade") {
+        guard !DesignTokens.Motion.reduceMotion, view.window != nil, let layer = view.layer else { return }
+        let t = CATransition()
+        t.type = .fade
+        t.duration = duration
+        t.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(t, forKey: key)
     }
 }
 
@@ -798,7 +1324,9 @@ private final class BarOuterView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let panel = panelRootView else { return super.hitTest(point) }
         let local = convert(point, from: superview)
-        return panel.frame.contains(local) ? super.hitTest(point) : nil
+        // 只命中玻璃条本体：形变期间 / 拖拽后透明扩容窗口的外部留白 100% 透传鼠标
+        let barRect = panel.convert(panel.bounds, to: self)
+        return barRect.contains(local) ? super.hitTest(point) : nil
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -887,6 +1415,8 @@ private final class BarIconButton: NSView {
     /// 2pt 内缩的悬停底胶囊（对齐 TBIconButton：色块不贴边、不拉高按钮）
     private let backdropLayer = CALayer()
     private var tracking: NSTrackingArea?
+    /// 当前图标符号：同值重复赋值直接忽略，避免状态刷新时反复闪
+    private var currentSymbol: String?
     var isEnabled = true {
         didSet {
             alphaValue = isEnabled ? 1.0 : 0.4
@@ -933,13 +1463,30 @@ private final class BarIconButton: NSView {
         CATransaction.commit()
     }
 
-    func setSymbol(_ symbol: String) {
+    func setSymbol(_ symbol: String, animated: Bool = false) {
+        guard currentSymbol != symbol else { return }
+        // 图标真正切换时：先挂交叉淡变（同一轮事务内换图），再补一次弹簧轻弹
+        if animated, currentSymbol != nil {
+            BarMotion.fade(iconView, duration: 0.14, key: "symbol.fade")
+        }
+        currentSymbol = symbol
         iconView.image = TBIcon.symbolImage(
             named: symbol,
             pointSize: geom.iconPointSize - 1.5,
             weight: .medium,
             hierarchical: false
         )
+        if animated {
+            BarMotion.springPop(iconView, peak: 0.78, stiffness: 420, damping: 26)
+        }
+    }
+
+    /// 隐藏（含被 `detachesHiddenViews` 脱离层级）时绝不参与命中与悬停
+    private var isEffectivelyHidden: Bool { isHiddenOrHasHiddenAncestor }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isEffectivelyHidden else { return nil }
+        return super.hitTest(point)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -958,11 +1505,13 @@ private final class BarIconButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         setBackdrop(DesignTokens.fillHover)
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         setBackdrop(nil)
         onHover?(false)
     }
@@ -977,11 +1526,12 @@ private final class BarIconButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+        guard isEnabled, !isEffectivelyHidden else { return }
         TactilePress.animate(view: self, pressed: true)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         TactilePress.animate(view: self, pressed: false)
         guard isEnabled else { return }
         let pt = convert(event.locationInWindow, from: nil)
@@ -1046,41 +1596,91 @@ private final class BarToggleIconButton: NSView {
         CATransaction.commit()
     }
 
-    func setOn(_ on: Bool) {
+    func setOn(_ on: Bool, animated: Bool = false) {
+        let changed = isOn != on
         isOn = on
-        refreshAppearance()
+        let shouldAnimate = animated && changed && window != nil && !DesignTokens.Motion.reduceMotion
+        refreshAppearance(animated: shouldAnimate)
+        if shouldAnimate, on {
+            // 开启瞬间：图标弹簧微弹（1.0 → 1.15 → 1.0），这是「按下去真的生效了」的触觉感
+            BarMotion.springPop(iconView, peak: 1.15, stiffness: 460, damping: 22)
+        }
     }
 
-    private func refreshAppearance() {
+    private func refreshAppearance(animated: Bool = false) {
         let sym = isOn ? onSymbol : offSymbol
-        iconView.image = TBIcon.symbolImage(
-            named: sym,
-            pointSize: max(13.5, geom.iconPointSize - 1.0),
-            weight: .medium,
-            hierarchical: true
-        )
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            let targetBG: CGColor
+            let targetBorderWidth: CGFloat
+            let targetBorderColor: CGColor?
             if isOn {
-                backdropLayer.backgroundColor = DesignTokens.accentSoft.cgColor
-                backdropLayer.borderWidth = 0.5
-                backdropLayer.borderColor = DesignTokens.accent.withAlphaComponent(0.22).cgColor
+                targetBG = DesignTokens.accentSoft.cgColor
+                targetBorderWidth = 0.5
+                targetBorderColor = DesignTokens.accent.withAlphaComponent(0.22).cgColor
                 iconView.contentTintColor = DesignTokens.accent
             } else {
+                targetBG = (isHovered ? DesignTokens.fillHover : NSColor.clear).cgColor
+                targetBorderWidth = 0
+                targetBorderColor = nil
                 iconView.contentTintColor = DesignTokens.hudForeground(0.52)
-                if isHovered {
-                    backdropLayer.backgroundColor = DesignTokens.fillHover.cgColor
-                    backdropLayer.borderWidth = 0
-                    backdropLayer.borderColor = nil
-                } else {
-                    backdropLayer.backgroundColor = NSColor.clear.cgColor
-                    backdropLayer.borderWidth = 0
-                    backdropLayer.borderColor = nil
-                }
             }
+
+            let animate = animated && !DesignTokens.Motion.reduceMotion
+            if animate {
+                // 图标随开/关换符号也是一次内容替换：交叉淡变比硬切柔和
+                BarMotion.fade(iconView, duration: 0.16, key: "onoff.fade")
+            }
+            iconView.image = TBIcon.symbolImage(
+                named: sym,
+                pointSize: max(13.5, geom.iconPointSize - 1.0),
+                weight: .medium,
+                hierarchical: true
+            )
+
+            // fromValue 一律取 presentation()：连点 / 状态刷新时从当前屏幕上的颜色起滑，不跳色
+            let fromBG = backdropLayer.presentation()?.backgroundColor ?? backdropLayer.backgroundColor
+            let fromBW = backdropLayer.presentation()?.borderWidth ?? backdropLayer.borderWidth
+            let fromBC = backdropLayer.presentation()?.borderColor ?? backdropLayer.borderColor
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            backdropLayer.backgroundColor = targetBG
+            backdropLayer.borderWidth = targetBorderWidth
+            backdropLayer.borderColor = targetBorderColor
             CATransaction.commit()
+
+            guard animate else { return }
+            let bgAnim = CABasicAnimation(keyPath: "backgroundColor")
+            bgAnim.fromValue = fromBG
+            bgAnim.toValue = targetBG
+            bgAnim.duration = 0.16
+            bgAnim.timingFunction = DesignTokens.Motion.easeOutStrong
+            backdropLayer.add(bgAnim, forKey: "onoff.bg")
+
+            let bwAnim = CABasicAnimation(keyPath: "borderWidth")
+            bwAnim.fromValue = fromBW
+            bwAnim.toValue = targetBorderWidth
+            bwAnim.duration = 0.16
+            bwAnim.timingFunction = DesignTokens.Motion.easeOutStrong
+            backdropLayer.add(bwAnim, forKey: "onoff.bw")
+
+            if let targetBorderColor, let fromBC {
+                let bcAnim = CABasicAnimation(keyPath: "borderColor")
+                bcAnim.fromValue = fromBC
+                bcAnim.toValue = targetBorderColor
+                bcAnim.duration = 0.16
+                bcAnim.timingFunction = DesignTokens.Motion.easeOutStrong
+                backdropLayer.add(bcAnim, forKey: "onoff.bc")
+            }
         }
+    }
+
+    /// 隐藏（含被 `detachesHiddenViews` 脱离层级）时绝不偷吃事件
+    private var isEffectivelyHidden: Bool { isHiddenOrHasHiddenAncestor }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isEffectivelyHidden else { return nil }
+        return super.hitTest(point)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1099,22 +1699,26 @@ private final class BarToggleIconButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         isHovered = true
-        refreshAppearance()
+        refreshAppearance(animated: true)
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         isHovered = false
-        refreshAppearance()
+        refreshAppearance(animated: true)
         onHover?(false)
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         TactilePress.animate(view: self, pressed: true)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         TactilePress.animate(view: self, pressed: false)
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
@@ -1136,6 +1740,8 @@ private final class BarFormatSegment: NSView {
     private var tracking: NSTrackingArea?
     private var selectedFormat: RecordingFormat = .mp4
     private var hasLaidOutOnce = false
+    /// 胶囊尺寸上一次落位值：用于判定 layout() 是否只是宽度动画引起的重复布局
+    private var lastPillSize: CGSize = .zero
 
     private let itemWidth: CGFloat = 56
     private let inset: CGFloat = 2
@@ -1221,9 +1827,17 @@ private final class BarFormatSegment: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func setFormat(_ format: RecordingFormat, animated: Bool = false) {
+        let changed = selectedFormat != format
         selectedFormat = format
+        if changed, animated {
+            // 文字 / 图标换边：柔和交叉淡变，不再硬切
+            BarMotion.fade(gifLabel, duration: 0.16, key: "format.gif")
+            BarMotion.fade(videoLabel, duration: 0.16, key: "format.video")
+            BarMotion.fade(gifIconView, duration: 0.16, key: "format.gifIcon")
+            BarMotion.fade(videoIconView, duration: 0.16, key: "format.videoIcon")
+        }
         refreshAppearance()
-        updatePillFrame(animated: animated && hasLaidOutOnce && !DesignTokens.Motion.reduceMotion)
+        updatePillFrame(animated: animated && hasLaidOutOnce && changed && !DesignTokens.Motion.reduceMotion)
     }
 
     private func refreshAppearance() {
@@ -1242,20 +1856,49 @@ private final class BarFormatSegment: NSView {
         let selectsGIF = selectedFormat == .gif
         let x: CGFloat = selectsGIF ? inset : itemWidth + inset
         let targetFrame = CGRect(x: x, y: inset, width: itemWidth, height: max(0, bounds.height - inset * 2))
-        CATransaction.begin()
-        if animated {
-            CATransaction.setDisableActions(false)
-            CATransaction.setAnimationDuration(0.16)
-            CATransaction.setAnimationTimingFunction(DesignTokens.Motion.easeOutStrong)
-        } else {
-            CATransaction.setDisableActions(true)
+        let targetPos = CGPoint(x: targetFrame.midX, y: targetFrame.midY)
+
+        // ⚠️ 弹簧滑行中且目标未变（窗口宽度动画里 layout()/setFormat() 重入的典型情形）：
+        // 重设 position / bounds 会把正在滑行的滑块弹簧当场拾断，此处直接让位
+        if !animated,
+           pillLayer.animation(forKey: "pillGlide") != nil,
+           abs(pillLayer.bounds.height - targetFrame.height) < 0.01,
+           abs(pillLayer.position.x - targetPos.x) < 0.5 {
+            return
         }
-        pillLayer.frame = targetFrame
+
+        // 从屏幕上的当前位置起滑：连点 / 中途反向绝不跳帧
+        let fromPos = pillLayer.presentation()?.position ?? pillLayer.position
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pillLayer.bounds = CGRect(origin: .zero, size: targetFrame.size)
+        pillLayer.position = targetPos
         CATransaction.commit()
+
+        guard animated, !DesignTokens.Motion.reduceMotion, abs(fromPos.x - targetPos.x) > 0.5 else { return }
+        let spring = CASpringAnimation(keyPath: "position")
+        spring.fromValue = NSValue(point: fromPos)
+        spring.toValue = NSValue(point: targetPos)
+        spring.stiffness = 420
+        spring.damping = 28
+        spring.mass = 0.85
+        spring.duration = spring.settlingDuration
+        pillLayer.add(spring, forKey: "pillGlide")
     }
 
     override func layout() {
         super.layout()
+        guard bounds.height > inset * 2 else { return }
+        let pillSize = CGSize(width: itemWidth, height: max(0, bounds.height - inset * 2))
+        let sizeChanged = abs(pillSize.height - lastPillSize.height) > 0.01
+        // ⚠️ 防坑：窗口宽度弹簧动画期间 layout() 每帧都会跑，
+        // 此处绝不能用无动画 set 把正在滑行的 position 弹簧拾断
+        if !sizeChanged, pillLayer.animation(forKey: "pillGlide") != nil {
+            hasLaidOutOnce = true
+            return
+        }
+        lastPillSize = pillSize
         updatePillFrame(animated: false)
         hasLaidOutOnce = true
     }
@@ -1263,7 +1906,8 @@ private final class BarFormatSegment: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(convert(point, from: superview)) ? self : nil
+        guard !isHiddenOrHasHiddenAncestor else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
     }
 
     override func updateTrackingAreas() {
@@ -1280,18 +1924,22 @@ private final class BarFormatSegment: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         onHover?(false)
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         TactilePress.animate(view: self, pressed: true, scale: 0.97)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isHiddenOrHasHiddenAncestor else { return }
         TactilePress.animate(view: self, pressed: false)
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt) else { return }
@@ -1326,6 +1974,7 @@ private final class BarChipButton: NSView {
         label.font = tabularDigits ? DesignTokens.Font.monoDigit(11.5) : .systemFont(ofSize: 11.5, weight: .medium)
         label.alignment = .center
         label.textColor = DesignTokens.label1
+        label.wantsLayer = true
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
 
@@ -1346,8 +1995,24 @@ private final class BarChipButton: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func setTitle(_ title: String) {
+    func setTitle(_ title: String, animated: Bool = false) {
+        guard label.stringValue != title else { return }
+        if animated {
+            // 换字先挂交叉淡变（同一轮事务内换文案），不再硬跳字
+            BarMotion.fade(label, duration: 0.14, key: "chip.title")
+        }
         label.stringValue = title
+        if animated {
+            BarMotion.springPop(label, peak: 0.92, stiffness: 460, damping: 24)
+        }
+    }
+
+    /// 隐藏（含被 `detachesHiddenViews` 脱离层级）时绝不偷吃事件
+    private var isEffectivelyHidden: Bool { isHiddenOrHasHiddenAncestor }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isEffectivelyHidden else { return nil }
+        return super.hitTest(point)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -1366,20 +2031,47 @@ private final class BarChipButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        layer?.backgroundColor = hoverFill.cgColor
+        guard !isEffectivelyHidden else { return }
+        setFill(hoverFill, animated: true)
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
-        layer?.backgroundColor = idleFill.cgColor
+        guard !isEffectivelyHidden else { return }
+        setFill(idleFill, animated: true)
         onHover?(false)
     }
 
+    /// 悬停底色 0.12s 平滑过渡（fromValue 取 presentation，来回快扫不跳色）
+    private func setFill(_ color: NSColor, animated: Bool) {
+        let target = color.cgColor
+        guard animated, !DesignTokens.Motion.reduceMotion, let layer else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.layer?.backgroundColor = target
+            CATransaction.commit()
+            return
+        }
+        let from = layer.presentation()?.backgroundColor ?? layer.backgroundColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.backgroundColor = target
+        CATransaction.commit()
+        let anim = CABasicAnimation(keyPath: "backgroundColor")
+        anim.fromValue = from
+        anim.toValue = target
+        anim.duration = 0.12
+        anim.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(anim, forKey: "chip.fill")
+    }
+
     override func mouseDown(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         TactilePress.animate(view: self, pressed: true)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         TactilePress.animate(view: self, pressed: false)
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
@@ -1932,13 +2624,38 @@ private final class BarTooltipWindow: NSPanel {
     }
 
     func show(text: String, aboveGlobalRect rect: CGRect) {
+        let wasVisible = isVisible && alphaValue > 0.01
         label.stringValue = text
         contentView?.layoutSubtreeIfNeeded()
         let size = contentView?.fittingSize ?? NSSize(width: 100, height: 24)
         let x = (rect.midX - size.width / 2).rounded()
         let y = (rect.maxY + 8).rounded()
         setFrame(CGRect(origin: CGPoint(x: x, y: y), size: size), display: true)
+        if wasVisible {
+            // 相邻按钮间滑移：已在屏上就只平滑换位换文案，绝不闪屏
+            orderFrontRegardless()
+            alphaValue = 1
+            return
+        }
+        guard !DesignTokens.Motion.reduceMotion else {
+            alphaValue = 1
+            orderFrontRegardless()
+            return
+        }
+        // 从隐藏到弹出：0.12s 淡入
+        alphaValue = 0
         orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+            self.animator().alphaValue = 1
+        }
+    }
+
+    /// 收回时同步复位透明度，下次弹出重新淡入
+    func hideNow() {
+        orderOut(nil)
+        alphaValue = 1
     }
 }
 
@@ -2031,8 +2748,12 @@ private final class BarFPSSlider: NSView {
 
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// 隐藏（含被 `detachesHiddenViews` 脱离层级）时绝不偷吃滑杆事件
+    private var isEffectivelyHidden: Bool { isHiddenOrHasHiddenAncestor }
+
     override func hitTest(_ point: NSPoint) -> NSView? {
-        bounds.contains(convert(point, from: superview)) ? self : nil
+        guard !isEffectivelyHidden else { return nil }
+        return bounds.contains(convert(point, from: superview)) ? self : nil
     }
 
     override func layout() {
@@ -2049,12 +2770,14 @@ private final class BarFPSSlider: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         isHot = true
         updateKnobState(animated: true)
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         isHot = false
         if !isDragging {
             updateKnobState(animated: true)
@@ -2063,6 +2786,7 @@ private final class BarFPSSlider: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
         isDragging = true
         updateKnobState(animated: true)
         let local = convert(event.locationInWindow, from: nil)
