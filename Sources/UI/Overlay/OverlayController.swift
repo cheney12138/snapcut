@@ -117,6 +117,8 @@ final class OverlayController {
     private var recordingControlBar: RecordingControlBar?
     private var recordingDemoOverlay: RecordingDemoOverlayController?
     private var isStoppingRecording = false
+    /// 录前倒计时进行中（防重入：倒计时窗口内再次点「开始录制」直接忽略）
+    private var isRecordingCountdownActive = false
     /// 会话级 Carbon Esc 拦截：在 HIToolbox/WindowServer 层直接接管 Esc，
     /// 彻底不依赖 macOS 14+ 协作激活（NSApp.isActive / keyWindow）是否放行，
     /// 重启后首次唤起 0ms 也能一按 Esc 立刻关闭，且绝不漏给底层 App。
@@ -2308,7 +2310,80 @@ final class OverlayController {
               let rect = recordingRegionGlobal,
               let screen = recordingScreen,
               let displayID = DisplayRegistry.displayID(of: screen),
-              let recorder = AppCoordinatorShared.deps?.recording else { return }
+              AppCoordinatorShared.deps?.recording != nil else { return }
+        // 倒计时窗口内重复触发：直接忽略（否则会叠出两个倒计时）
+        guard !isRecordingCountdownActive else { return }
+        guard recordingOptions.countdownSeconds > 0 else {
+            // 未开倒计时：0 延迟直开，行为与历史完全一致
+            launchRecordingNow(rect: rect, screen: screen, displayID: displayID)
+            return
+        }
+        startRecordingCountdown(rect: rect, screen: screen, displayID: displayID)
+    }
+
+    /// 录前倒计时：先收起控制栏并把 overlay 切成红框透传态，让用户这 3 秒里能直接
+    /// 点底层窗口做好演示准备；倒计时结束再走真正的录制启动
+    private func startRecordingCountdown(rect: CGRect, screen: NSScreen, displayID: CGDirectDisplayID) {
+        isRecordingCountdownActive = true
+        // 会话级 Esc 先注销：把 Esc 交给 CountdownHUD 接管（两个 Carbon 热键同注册会抢键）
+        unregisterOverlayEscapeHotKey()
+        recordingControlBar?.hideTooltip()
+        recordingControlBar?.orderOut(nil)
+        for win in windows where win.owningScreen == screen {
+            win.enterRecordingActiveMode(globalRect: rect, paused: false)
+        }
+        restoreFocusRobust()
+
+        let epoch = overlaySessionEpoch
+        let seconds = recordingOptions.countdownSeconds
+        CountdownHUD.start(
+            seconds: seconds,
+            anchorRect: rect,
+            onFinish: { [weak self] in
+                guard let self, self.overlaySessionEpoch == epoch, self.isRecordingCountdownActive else { return }
+                self.isRecordingCountdownActive = false
+                self.recordingControlBar?.orderFrontRegardless()
+                guard let liveRect = self.recordingRegionGlobal,
+                      let liveScreen = self.recordingScreen,
+                      let liveDisplayID = DisplayRegistry.displayID(of: liveScreen) else { return }
+                self.launchRecordingNow(rect: liveRect, screen: liveScreen, displayID: liveDisplayID)
+            },
+            onCancel: { [weak self] in
+                // 倒计时被 Esc 取消：回到录制准备态（保留选区框与控制栏），并重新接管会话 Esc
+                guard let self, self.overlaySessionEpoch == epoch else { return }
+                guard self.isRecordingCountdownActive else { return }
+                self.isRecordingCountdownActive = false
+                self.restoreRecordingPreparingFromCountdown(rect: rect, screen: screen)
+            }
+        )
+        Log.event(.recording, "recording.countdown.begin", [
+            "seconds": "\(seconds)",
+            "format": recordingOptions.format.rawValue,
+        ])
+    }
+
+    /// 倒计时取消后的回场：重建准备态选区框 + 控制栏，并重新注册会话级 Esc
+    private func restoreRecordingPreparingFromCountdown(rect: CGRect, screen: NSScreen) {
+        recordingPhase = .preparing
+        recordingRegionGlobal = rect
+        recordingScreen = screen
+        selectionRectGlobal = rect
+        selectionScreen = screen
+        for win in windows where win.owningScreen == screen {
+            win.enterRecordingPreparingMode(globalRect: rect)
+            win.orderFrontRegardless()
+            win.makeKey()
+        }
+        recordingControlBar?.updateSelectionSize(rect.size, backingScale: screen.backingScaleFactor)
+        recordingControlBar?.place(nearGlobalRect: rect, on: screen)
+        recordingControlBar?.orderFrontRegardless()
+        registerOverlayEscapeHotKey()
+        Log.event(.recording, "recording.countdown.cancelled")
+    }
+
+    /// 真正的录制启动（倒计时结束后或未开倒计时时的同一条路径）
+    private func launchRecordingNow(rect: CGRect, screen: NSScreen, displayID: CGDirectDisplayID) {
+        guard let recorder = AppCoordinatorShared.deps?.recording else { return }
 
         // 进入实际录制后立即注销会话级 Esc 热键，绝不拦截用户在其他 App 里按 Esc
         unregisterOverlayEscapeHotKey()
@@ -2468,6 +2543,11 @@ final class OverlayController {
     }
 
     func cancelRecordingSession() {
+        // 倒计时中取消：先落旗标再收 HUD，保证其 onCancel 回场不会跟在拆除后抢回准备态
+        if isRecordingCountdownActive {
+            isRecordingCountdownActive = false
+            CountdownHUD.cancelIfActive()
+        }
         if let recorder = AppCoordinatorShared.deps?.recording, recorder.isRecording {
             Task { @MainActor in
                 await recorder.cancel()
@@ -2478,6 +2558,10 @@ final class OverlayController {
     }
 
     private func teardownRecordingSession() {
+        if isRecordingCountdownActive {
+            isRecordingCountdownActive = false
+            CountdownHUD.cancelIfActive()
+        }
         isStoppingRecording = false
         recordingPhase = nil
         recordingRegionGlobal = nil

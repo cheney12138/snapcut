@@ -29,6 +29,9 @@ struct TestVideoTrimMain {
             try test11InvalidNumbersAreSanitized()
             try test12FormatPreciseTime()
             try test13GIFConversionGuardAndAdaptiveSlimming()
+            try test14QualityBitRateGradient()
+            try test15CompactQualityResizes4K()
+            try test16LegacyOptionsJSONBackwardCompatibility()
             print("[TestVideoTrim] ALL PASS ✅")
         } catch {
             print("[TestVideoTrim] FAILED ❌: \(error)")
@@ -306,6 +309,166 @@ struct TestVideoTrimMain {
 
         let invalid = base.resolved(forDuration: 0)
         try expectTrue(invalid == nil, "0 秒返回 nil")
+    }
+
+    // MARK: - 场景 14：画质三档码率梯度
+
+    static func test14QualityBitRateGradient() throws {
+        print("[TestVideoTrim] 场景14: RecordingQuality 三档码率梯度")
+
+        // 4K@60：大选区上三档都撞到各自上限（梯度最清晰）
+        let w = 3840, h = 2160, fps = 60
+        let high = RecordingGeometry.targetMP4BitRate(width: w, height: h, fps: fps, quality: .high)
+        let standard = RecordingGeometry.targetMP4BitRate(width: w, height: h, fps: fps, quality: .standard)
+        let compact = RecordingGeometry.targetMP4BitRate(width: w, height: h, fps: fps, quality: .compact)
+        try expectTrue(compact < standard && standard < high, "码率梯度 compact(\(compact)) < standard(\(standard)) < high(\(high))")
+        // 大选区下高/标准档都撞上限，轻量档撞自己的上限
+        try expectEqual(high, 24_000_000, "高清档撞 24Mbps 上限")
+        try expectEqual(standard, 12_000_000, "标准档撞 12Mbps 上限")
+        try expectEqual(compact, 5_000_000, "轻量档撞 5Mbps 上限")
+
+        // 小选区：三档都落到各自下限，梯度依然成立（不会出现倒挂）
+        let smallHigh = RecordingGeometry.targetMP4BitRate(width: 320, height: 240, fps: 30, quality: .high)
+        let smallStd = RecordingGeometry.targetMP4BitRate(width: 320, height: 240, fps: 30, quality: .standard)
+        let smallCompact = RecordingGeometry.targetMP4BitRate(width: 320, height: 240, fps: 30, quality: .compact)
+        try expectEqual(smallHigh, 4_000_000, "小选区高清档保底 4Mbps")
+        try expectEqual(smallStd, 2_000_000, "小选区标准档保底 2Mbps")
+        try expectEqual(smallCompact, 1_000_000, "小选区轻量档保底 1Mbps")
+        try expectTrue(smallCompact < smallStd && smallStd < smallHigh, "小选区块率梯度不倒挂")
+
+        // 中间区段（未撞上下限）：标准档约合高清档 55%、轻量档约 28%
+        let midW = 1920, midH = 1080, midFps = 50
+        let base = Double(midW * midH * midFps)
+        try expectEqual(
+            RecordingGeometry.targetMP4BitRate(width: midW, height: midH, fps: midFps, quality: .high),
+            Int(base / 10), "高清档 = 像素×帧率 / 10"
+        )
+        try expectEqual(
+            RecordingGeometry.targetMP4BitRate(width: midW, height: midH, fps: midFps, quality: .standard),
+            Int(base * 0.055), "标准档 = 像素×帧率 × 0.055"
+        )
+        try expectEqual(
+            RecordingGeometry.targetMP4BitRate(width: midW, height: midH, fps: midFps, quality: .compact),
+            Int(base * 0.028), "轻量档 = 像素×帧率 × 0.028"
+        )
+    }
+
+    // MARK: - 场景 15：轻量档把 4K 选区压到最长边 1440px
+
+    static func test15CompactQualityResizes4K() throws {
+        print("[TestVideoTrim] 场景15: 轻量档 4K → 1440px 偶数缩放")
+
+        let region = CGSize(width: 1920, height: 1080) // @2x → 3840×2160
+        func px(_ quality: RecordingQuality) -> (width: Int, height: Int) {
+            RecordingGeometry.targetPixelSize(
+                regionPoints: region,
+                backingScale: 2,
+                options: RecordingOptions(format: .mp4, quality: quality)
+            )
+        }
+
+        // 高清 / 标准：保持原始物理分辨率（既有口径 100% 不变）
+        let high = px(.high)
+        try expectEqual(high.width, 3840, "高清档宽度保持 3840")
+        try expectEqual(high.height, 2160, "高清档高度保持 2160")
+        let standard = px(.standard)
+        try expectEqual(standard.width, 3840, "标准档宽度保持 3840")
+        try expectEqual(standard.height, 2160, "标准档高度保持 2160")
+
+        // 轻量：最长边压到 1440，等比 16:9 → 1440×810，且都是偶数
+        let compact = px(.compact)
+        try expectEqual(compact.width, 1440, "轻量档最长边 1440")
+        try expectEqual(compact.height, 810, "轻量档等比高度 810")
+        try expectEqual(compact.width % 2, 0, "轻量档宽度为偶数")
+        try expectEqual(compact.height % 2, 0, "轻量档高度为偶数")
+        try expectTrue(max(compact.width, compact.height) <= 1440, "轻量档最长边不超 1440")
+
+        // 竖屏大选区：最长边是高度，同样缩到 1440
+        let portrait = RecordingGeometry.targetPixelSize(
+            regionPoints: CGSize(width: 1080, height: 1920),
+            backingScale: 2,
+            options: RecordingOptions(format: .mp4, quality: .compact)
+        )
+        try expectEqual(portrait.height, 1440, "竖屏轻量档高度 1440")
+        try expectEqual(portrait.width, 810, "竖屏轻量档宽度 810")
+
+        // 中等选区（1600×1200）：最长边 1600 > 1440，缩到 1440×1080
+        let mid = RecordingGeometry.targetPixelSize(
+            regionPoints: CGSize(width: 800, height: 600),
+            backingScale: 2,
+            options: RecordingOptions(format: .mp4, quality: .compact)
+        )
+        try expectEqual(mid.width, 1440, "1600 宽轻量档缩到 1440")
+        try expectEqual(mid.height, 1080, "1600 宽轻量档等比高 1080")
+
+        // 小于上限的选区：轻量档不动像素（只降码率）
+        let small = RecordingGeometry.targetPixelSize(
+            regionPoints: CGSize(width: 700, height: 500),
+            backingScale: 1,
+            options: RecordingOptions(format: .mp4, quality: .compact)
+        )
+        try expectEqual(small.width, 700, "小选区轻量档不改宽度")
+        try expectEqual(small.height, 500, "小选区轻量档不改高度")
+
+        // GIF 不受画质档位影响（走自己的 gifScale1x 口径）
+        let gif = RecordingGeometry.targetPixelSize(
+            regionPoints: CGSize(width: 1920, height: 1080),
+            backingScale: 2,
+            options: RecordingOptions(format: .gif, gifScale1x: false, quality: .compact)
+        )
+        try expectEqual(gif.width, 3840, "GIF 不受轻量档影响")
+        try expectEqual(gif.height, 2160, "GIF 不受轻量档影响（高）")
+    }
+
+    // MARK: - 场景 16：旧版 RecordingOptions JSON 向后兼容
+
+    static func test16LegacyOptionsJSONBackwardCompatibility() throws {
+        print("[TestVideoTrim] 场景16: 旧 JSON 缺 quality / countdownSeconds")
+
+        // v0.5 之前存档：完全没有 quality / countdownSeconds 两个键
+        let legacy = """
+        {"format":"mp4","mp4FPS":30,"captureSystemAudio":true,"captureMicrophone":false,\
+        "showCursor":true,"gifFPS":12,"gifScale1x":false,"showClickRipple":true,"showKeystrokeHUD":false}
+        """.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(RecordingOptions.self, from: legacy)
+        try expectEqual(decoded.quality, .standard, "旧 JSON 缺 quality 回落标准档")
+        try expectEqual(decoded.countdownSeconds, 0, "旧 JSON 缺 countdownSeconds 回落 0")
+        try expectEqual(decoded.mp4FPS, 30, "旧字段照常解码")
+        try expectTrue(decoded.showClickRipple, "旧字段 showClickRipple 保持")
+
+        // 空对象：所有键缺失也要能解出默认值
+        let empty = "{}".data(using: .utf8)!
+        let fromEmpty = try JSONDecoder().decode(RecordingOptions.self, from: empty)
+        try expectEqual(fromEmpty, RecordingOptions(), "空对象解码等于默认值")
+
+        // 只给了非法倒计时：钳制为非负
+        let negative = "{\"countdownSeconds\":-5}".data(using: .utf8)!
+        let clamped = try JSONDecoder().decode(RecordingOptions.self, from: negative)
+        try expectEqual(clamped.countdownSeconds, 0, "负倒计时钳到 0")
+
+        // 新 JSON 往返：quality / countdownSeconds 都能持久化回来
+        let newOptions = RecordingOptions(format: .mp4, quality: .compact, countdownSeconds: 3)
+        let roundTripped = try JSONDecoder().decode(
+            RecordingOptions.self,
+            from: try JSONEncoder().encode(newOptions)
+        )
+        try expectEqual(roundTripped, newOptions, "新字段编解码往返一致")
+        try expectEqual(roundTripped.quality, .compact, "往返后画质为轻量")
+        try expectEqual(roundTripped.countdownSeconds, 3, "往返后倒计时为 3 秒")
+
+        // 码率也会随往返后的画质档生效
+        try expectTrue(
+            RecordingGeometry.targetMP4BitRate(width: 1920, height: 1080, fps: 60, quality: roundTripped.quality)
+                < RecordingGeometry.targetMP4BitRate(width: 1920, height: 1080, fps: 60, quality: .high),
+            "往返后轻量档码率低于高清档"
+        )
+
+        // 三档循环切换：高清 → 标准 → 轻量 → 高清
+        try expectEqual(RecordingQuality.high.next, .standard, "高清下一档标准")
+        try expectEqual(RecordingQuality.standard.next, .compact, "标准下一档轻量")
+        try expectEqual(RecordingQuality.compact.next, .high, "轻量下一档高清")
+        try expectEqual(RecordingQuality.allCases.count, 3, "三档枚举完备")
+        try expectEqual(RecordingQuality.compact.displayName, "轻量", "轻量档显示名")
     }
 
     // MARK: - 断言工具

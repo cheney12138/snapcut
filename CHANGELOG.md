@@ -5,6 +5,23 @@
 
 ---
 
+## [0.6.0] — 2026-12-01（贴图原地无损标注与透明度闭环、录前 3 秒倒计时与三档压缩画质、120Hz 灵动玻璃形变动效）
+
+### 新增功能（Added）
+- **贴图增强：透明度全手势闭环 + 贴图原地无损标注**
+  - **透明度闭环**：[PinWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinWindowController.swift) 与 [PinContentView.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinContentView.swift) 扩展支持 `⌥ / ⇧ + 滚轮` 平滑调节透明度（`20%–100%`）、`[` / `]` 键盘每次 ±10% 柔和微调、`0` 复位 100%，并在右键菜单新增「透明度」5 档预设子菜单（`100% / 80% / 60% / 40% / 25%`）与手势提示。
+  - **原地无损标注**：贴图右上角悬停新增 `PinHoverEditButton` 铅笔按钮，支持按 `E` 或右键「标注 / 编辑贴图 (E)」触发 [AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift) `editPin(_:)` 直接在贴图原位呼出完整编辑器；回车原地换图并复制、保存原地更新并落盘、`Esc` 原样恢复，保留原始底图与矢量标注层供反复无损续编，并自动刷新后台实况文本分析。
+- **录屏增强：录前 3 秒倒计时 + MP4 三档压缩画质**
+  - **三档画质模型与编码接入**：[RecordingModel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/RecordingModel.swift) 新增 `RecordingQuality`（`高清 / 标准 / 轻量`）与 `RecordingGeometry.targetMP4BitRate(...)`（`.compact` 轻量档对超 1440px 选区自动等比偶数缩放至 `≤ 1440px`），[SCKScreenRecorder.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/SCKScreenRecorder.swift) 接入动态码率编码，[TestVideoTrimMain.swift](file:///Users/qianyuchen/work/screenshot/snapcut/scripts/TestVideoTrimMain.swift) 扩充至 16 组双口径单测。
+  - **录前 3 秒倒计时**：[CountdownHUD.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Notification/CountdownHUD.swift) 支持 `anchorRect` 居中定位在录制选区正中与缩放淡变跳字，[RecordingControlBar.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/RecordingControlBar.swift) 新增 `高清 / 标准 / 轻量` 胶囊与 `3s` 倒计时开关，[OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) 实现倒计时期间底层透传操作、`Esc` 退回准备态与归零无缝启录。
+
+### 视觉与交互优化 & 文档（Changed）
+- **录屏 / GIF 控制栏 120Hz 灵动玻璃弹簧形变动效**：[RecordingControlBar.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/RecordingControlBar.swift) 解除玻璃条本体与透明 `NSWindow` 水平宽度锁，引入弱代理 `CADisplayLink`（60–120Hz）半隐式欧拉弹簧引擎，实现 GIF ↔ 视频、切画质、开录收缩时的丝滑双向可打断形变，配套 `BarFormatSegment` 弹簧滑块与开关按钮微弹过渡。
+- **聚光灯图标升级为 Apple 原生 SF Symbol**：[TBIcon.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/TBIcon.swift) 与 [ToolbarPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/ToolbarPanel.swift) 将 `.spotlight` 图标统一切换为原生分层图标 `light.overhead.left`，与全栏 SF Symbols 线宽与视觉语言 100% 一致。
+- **产品级 README**：新增 [README.md](file:///Users/qianyuchen/work/screenshot/snapcut/README.md) 与高清图标资源 [docs/assets/app-icon.png](file:///Users/qianyuchen/work/screenshot/snapcut/docs/assets/app-icon.png)。
+
+---
+
 ## [0.5.0] — 2026-11-30（录屏演示增强、聚光灯与模糊打码、视觉记忆星标过滤与清理、通透玻璃 OCR 面板）
 
 ### 新增功能（Added）

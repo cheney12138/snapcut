@@ -2264,7 +2264,7 @@ private extension EditorSession.Tool {
         case .mosaic: return "checkerboard.rectangle"
         case .sequence: return "number.circle"
         case .highlight: return "highlighter"
-        case .spotlight: return "light.beacon.max"   // 实际用自绘矢量图标（见 TBIcon.spotlightImage）
+        case .spotlight: return "light.overhead.left"
         }
     }
 

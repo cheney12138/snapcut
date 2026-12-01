@@ -17,22 +17,41 @@ final class CountdownHUD {
     private var onFinish: (() -> Void)?
     private var onCancel: (() -> Void)?
     private var escHotkeyID: UInt32?
+    /// 定位矩形（全局坐标，可选）：非空时玻璃卡居中于选区
+    private var anchorRect: CGRect?
 
     /// 启动倒计时。seconds <= 0 时立即回调 onFinish。
+    ///
+    /// - Parameter anchorRect: 可选的定位矩形（全局坐标）。非空且尺寸有效时，
+    ///   倒计时玻璃卡居中落在这个矩形正中（并钳制在对应屏幕可见区），
+    ///   多屏录屏时倒计时正好出现在选区中央；`nil` 时沿用「光标所在屏居中」。
     static func start(
         seconds: Int,
+        anchorRect: CGRect? = nil,
         onFinish: @escaping () -> Void,
         onCancel: @escaping () -> Void
     ) {
         current?.stop()
         let hud = CountdownHUD()
         current = hud
-        hud.run(seconds: seconds, onFinish: onFinish, onCancel: onCancel)
+        hud.run(seconds: seconds, anchorRect: anchorRect, onFinish: onFinish, onCancel: onCancel)
     }
 
-    private func run(seconds: Int, onFinish: @escaping () -> Void, onCancel: @escaping () -> Void) {
+    /// 取消在途倒计时（不触发 onCancel 回调重入风险由调用方用自身的状态位把关）
+    static func cancelIfActive() {
+        guard current != nil else { return }
+        current?.cancel()
+    }
+
+    private func run(
+        seconds: Int,
+        anchorRect: CGRect?,
+        onFinish: @escaping () -> Void,
+        onCancel: @escaping () -> Void
+    ) {
         self.onFinish = onFinish
         self.onCancel = onCancel
+        self.anchorRect = anchorRect
         remaining = max(0, seconds)
         buildPanel()
         updateLabel()
@@ -107,7 +126,7 @@ final class CountdownHUD {
         container.wantsLayer = true
         container.appearance = NSAppearance(named: .aqua)
         outer.addSubview(container)
-        let number = NSTextField(labelWithString: "3")
+        let number = NSTextField(labelWithString: "\(max(0, remaining))")
         number.font = .monospacedDigitSystemFont(ofSize: 64, weight: .semibold)
         number.alignment = .center
         number.textColor = DesignTokens.label1
@@ -127,8 +146,19 @@ final class CountdownHUD {
         self.panel = panel
         self.label = number
 
-        // 位置：光标所在显示器正居中
-        let origin = DisplayRegistry.centerOrigin(for: cardSize)
+        // 位置：优先居中于选区锚点矩形（多屏时落在选区所在屏），否则光标所在屏正居中
+        let anchorScreen = anchorRect.flatMap { Self.screen(containing: $0) }
+        var origin: CGPoint
+        if let anchorRect, anchorRect.width >= 1, anchorRect.height >= 1, let visible = anchorScreen?.visibleFrame {
+            // 玻璃卡（不含阴影留白）中心对齐锚点矩形中心，再安全钳制进可见区
+            var x = (anchorRect.midX - cardSize.width / 2).rounded()
+            var y = (anchorRect.midY - cardSize.height / 2).rounded()
+            x = min(max(x, visible.minX + 8), max(visible.minX + 8, visible.maxX - 8 - cardSize.width))
+            y = min(max(y, visible.minY + 8), max(visible.minY + 8, visible.maxY - 8 - cardSize.height))
+            origin = CGPoint(x: x, y: y)
+        } else {
+            origin = DisplayRegistry.centerOrigin(for: cardSize, on: anchorScreen)
+        }
         panel.setFrameOrigin(CGPoint(x: origin.x - margin, y: origin.y - margin))
         panel.alphaValue = 0
         panel.orderFrontRegardless()
@@ -139,9 +169,53 @@ final class CountdownHUD {
         }
     }
 
+    /// 锚点矩形落在哪一块屏（取重叠面积最大者；都不重叠时回落到光标屏）
+    private static func screen(containing rect: CGRect) -> NSScreen? {
+        var best: (screen: NSScreen, area: CGFloat)?
+        for screen in NSScreen.screens {
+            let overlap = screen.frame.intersection(rect)
+            guard !overlap.isNull else { continue }
+            let area = overlap.width * overlap.height
+            if area > (best?.area ?? 0) { best = (screen, area) }
+        }
+        return best?.screen
+    }
+
     private func updateLabel() {
-        label?.stringValue = "\(max(0, remaining))"
+        let text = "\(max(0, remaining))"
+        let changed = label?.stringValue != text
+        label?.stringValue = text
+        if changed { animateNumberChange() }
         Log.event(.app, "countdown.tick", ["left": "\(max(0, remaining))"])
+    }
+
+    /// 数字跳变：0.18s 缩放 + 淡变（轻盈「呼吸一颗」而非硬换字；尊重减弱动效）
+    private func animateNumberChange() {
+        guard let label, label.window != nil, !DesignTokens.Motion.reduceMotion else { return }
+        label.wantsLayer = true
+        guard let layer = label.layer else { return }
+        let bounds = label.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        // 以卡片中心为缩放锚点（layer-backed NSView 的 anchorPoint 在左下角，
+        // 直接 transform.scale 会视觉偏移，这里在变换矩阵里自己居中）
+        var start = CATransform3DIdentity
+        start = CATransform3DTranslate(start, bounds.midX, bounds.midY, 0)
+        start = CATransform3DScale(start, 1.12, 1.12, 1)
+        start = CATransform3DTranslate(start, -bounds.midX, -bounds.midY, 0)
+
+        let scale = CABasicAnimation(keyPath: "transform")
+        scale.fromValue = NSValue(caTransform3D: start)
+        scale.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        scale.duration = 0.18
+        scale.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(scale, forKey: "countdown.scale")
+
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.55
+        fade.toValue = 1.0
+        fade.duration = 0.18
+        fade.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(fade, forKey: "countdown.fade")
     }
 
     private func finish() {

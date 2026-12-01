@@ -43,8 +43,8 @@ enum TBIcon {
         case .highlight:
             return Spec(symbol: "highlighter", pointSizeDelta: 0, weight: .medium, hierarchical: true)
         case .spotlight:
-            // 聚光灯走自绘矢量（见 spotlightImage），此 spec 仅为 switch 穷尽占位
-            return Spec(symbol: "rectangle.dashed", pointSizeDelta: 0.5, weight: .medium, hierarchical: false)
+            // 原生 SF Symbols 顶射聚光灯（灯座实线 + 3 条分层斜射光线），与 highlighter 等全栏按钮 100% 同源
+            return Spec(symbol: "light.overhead.left", pointSizeDelta: 0.5, weight: .medium, hierarchical: true)
         case .scroll:
             return Spec(symbol: "rectangle.expand.vertical", pointSizeDelta: 0, weight: .medium, hierarchical: true)
         case .undo:
@@ -75,10 +75,6 @@ enum TBIcon {
     }
 
     static func image(_ kind: Kind, pointSize: CGFloat = 15.5) -> NSImage {
-        // 聚光灯：SF Symbols 无「矩形内透亮聚焦」的合适字形，改为自绘矢量（任意 DPI 清晰）
-        if kind == .spotlight {
-            return spotlightImage(pointSize: max(11, pointSize))
-        }
         let s = spec(for: kind)
         return symbolImage(
             named: s.symbol,
@@ -86,39 +82,6 @@ enum TBIcon {
             weight: s.weight,
             hierarchical: s.hierarchical
         )
-    }
-
-    /// 聚光灯图标（自绘：圆角外框 + 中心实心亮块 = 「矩阵框内透亮聚焦」；模板图上色）
-    private static func spotlightImage(pointSize: CGFloat) -> NSImage {
-        let side = max(11, pointSize.rounded())
-        let image = NSImage(size: NSSize(width: side, height: side))
-        image.lockFocus()
-        if let ctx = NSGraphicsContext.current?.cgContext {
-            let unit = side / 17
-            ctx.setAllowsAntialiasing(true)
-            // 1. 外框（1.5pt 线宽）：洞口边界
-            ctx.setStrokeColor(NSColor.white.cgColor)
-            ctx.setLineWidth(1.5 * unit)
-            ctx.addPath(CGPath(
-                roundedRect: CGRect(x: 1.7 * unit, y: 1.7 * unit, width: 13.6 * unit, height: 13.6 * unit),
-                cornerWidth: 3.3 * unit,
-                cornerHeight: 3.3 * unit,
-                transform: nil
-            ))
-            ctx.strokePath()
-            // 2. 中心亮块：聚焦区透亮（实心，比外框更重，一眼读出「聚光」语义）
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.addPath(CGPath(
-                roundedRect: CGRect(x: 5.1 * unit, y: 5.1 * unit, width: 6.8 * unit, height: 6.8 * unit),
-                cornerWidth: 2.0 * unit,
-                cornerHeight: 2.0 * unit,
-                transform: nil
-            ))
-            ctx.fillPath()
-        }
-        image.unlockFocus()
-        image.isTemplate = true
-        return image
     }
 
     static func symbolImage(

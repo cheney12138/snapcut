@@ -38,6 +38,8 @@ final class PinContentView: NSView {
     private let liveTextHost = PinLiveTextHostView(frame: .zero)
     /// 右上角实况文本圆钮（位于关闭钮左侧 6pt，20×20 同规范）
     private let liveTextButton = PinHoverLiveTextButton()
+    /// 右上角「标注 / 编辑贴图」圆钮（实况文本钮左侧；实况文本未就绪时直接紧贴关闭钮）
+    private let editButton = PinHoverEditButton()
     /// 后台静默分析是否识别到文字（无文字则整条实况文本入口不出现）
     private var hasLiveText = false
     /// 鼠标是否停在贴图上（悬停按钮组的显隐依据）
@@ -101,6 +103,12 @@ final class PinContentView: NSView {
         liveTextButton.target = self
         liveTextButton.action = #selector(menuToggleLiveText)
         addSubview(liveTextButton)
+
+        editButton.alphaValue = 0
+        editButton.isHidden = true
+        editButton.target = self
+        editButton.action = #selector(menuEditPin)
+        addSubview(editButton)
     }
 
     @available(*, unavailable)
@@ -120,14 +128,17 @@ final class PinContentView: NSView {
         super.layout()
         liveTextHost.frame = bounds
         refreshLiveTextButtonVisibility(animated: false)
+        refreshEditButtonVisibility(animated: false)
         layoutHoverButtons()
         refreshDragHandleVisibility(animated: false)
     }
 
     /// 悬停按钮组排布（左静右动分区）：
-    /// - 右上角（点击组，右 → 左）：关闭钮 · 实况文本钮，间距 6pt；
+    /// - 右上角（点击组，右 → 左）：关闭钮 · 实况文本钮 · 标注/编辑钮，间距 6pt；
+    ///   实况文本钮隐藏（无文字 / 还没识别完）时不占位，标注钮直接紧跟关闭钮左侧——
+    ///   三颗永远不重叠，也不会在没文字时留一个空洞；
     /// - 左上角（拖拽句柄）：固定 `x: 8, y: 8` 的胶囊标签，与点击组彻底分开——
-    ///   用户一眼能看到「左上拖出 · 右上点按」两个区域，而不是一排四颗同形状圆钮。
+    ///   用户一眼能看到「左上拖出 · 右上点按」两个区域，而不是一排同形状圆钮。
     private func layoutHoverButtons() {
         let btnSide: CGFloat = 20
         let inset: CGFloat = 8
@@ -141,6 +152,13 @@ final class PinContentView: NSView {
         // 实况文本钮在关闭钮左侧 6pt（同高同宽，同一套发丝边/TactilePress 语言）
         liveTextButton.frame = NSRect(
             x: closeButton.frame.minX - btnSide - gap,
+            y: inset,
+            width: btnSide,
+            height: btnSide
+        )
+        let editAnchor = liveTextButton.isHidden ? closeButton.frame.minX : liveTextButton.frame.minX
+        editButton.frame = NSRect(
+            x: editAnchor - btnSide - gap,
             y: inset,
             width: btnSide,
             height: btnSide
@@ -174,6 +192,7 @@ final class PinContentView: NSView {
             }
         }
         refreshLiveTextButtonVisibility(animated: true)
+        refreshEditButtonVisibility(animated: true)
         refreshDragHandleVisibility(animated: true)
     }
 
@@ -189,8 +208,9 @@ final class PinContentView: NSView {
                 self.closeButton.isHidden = true
             }
         })
-        // 划词态下实况文本钮常驻（mouseExited 只淡出关闭钮）
+        // 划词态下实况文本钮常驻（mouseExited 只淡出关闭钮/标注钮）
         refreshLiveTextButtonVisibility(animated: true)
+        refreshEditButtonVisibility(animated: true)
         refreshDragHandleVisibility(animated: true)
     }
 
@@ -265,16 +285,54 @@ final class PinContentView: NSView {
                     guard let self, self.liveTextButton.alphaValue < 0.05 else { return }
                     guard !self.isLiveTextActive, !self.isHovering else { return }
                     self.liveTextButton.isHidden = true
+                    // 隐藏后要让标注钮回贴关闭钮（第 2 格不再占位）
+                    self.layoutHoverButtons()
                 }
             })
         }
     }
 
-    /// 拖出句柄显隐：贴图太小（宽 < 116 / 高 < 44）时胶囊会遮掉画面 ⇒ 整个不出现。
-    /// 116 是硬门槛而非手感值：胶囊占 8…60，右上角两颗钮最左伸到 `width - 54`
-    /// （关闭钮 + 间距 + 实况文本钮），`width ≥ 116` 才保证两区永不重叠。
+    /// 标注钮显隐：与关闭钮完全同步（贴图过小则不出现，避免压住画面）。
+    /// 由 hover 与 layout 驱动，划词态下同样可见——用户随时可以一键去标注。
+    private func refreshEditButtonVisibility(animated: Bool) {
+        let shouldShow = bounds.width >= 56 && bounds.height >= 44 && isHovering
+        defer { layoutHoverButtons() }
+        if shouldShow {
+            editButton.isHidden = false
+            guard animated, !DesignTokens.Motion.reduceMotion else {
+                editButton.alphaValue = 1
+                return
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                editButton.animator().alphaValue = 1
+            }
+        } else {
+            guard !editButton.isHidden else { return }
+            guard animated, !DesignTokens.Motion.reduceMotion else {
+                editButton.alphaValue = 0
+                editButton.isHidden = true
+                return
+            }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                editButton.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.editButton.alphaValue < 0.05, !self.isHovering else { return }
+                    self.editButton.isHidden = true
+                }
+            })
+        }
+    }
+
+    /// 拖出句柄显隐：贴图太小（宽 < 148 / 高 < 44）时胶囊会遮掉画面 ⇒ 整个不出现。
+    /// 148 是硬门槛而非手感值：胶囊占 8…60，右上角三颗钮（关闭 · 实况文本 · 标注）
+    /// 最左伸到 `width - 80`，`width ≥ 148` 才保证两区（含 8pt 呼吸）永不重叠。
     /// 划词态让位（划词时图上是文本选择区）；其余情况随鼠标悬停与关闭钮同步柔显。
-    private var dragHandleAvailable: Bool { bounds.width >= 116 && bounds.height >= 44 }
+    private var dragHandleAvailable: Bool { bounds.width >= 148 && bounds.height >= 44 }
 
     private func refreshDragHandleVisibility(animated: Bool) {
         let shouldShow = dragHandleAvailable && isHovering && !isLiveTextActive
@@ -514,6 +572,17 @@ final class PinContentView: NSView {
             case kVK_ANSI_0:
                 controller?.resetOpacity()
                 return
+            case kVK_ANSI_E:
+                // 划词态下让位给划词（用户此刻在选字）
+                guard !isLiveTextActive else { break }
+                controller?.requestInPlaceEdit()
+                return
+            case kVK_ANSI_LeftBracket:
+                controller?.nudgeOpacity(by: -PinWindowController.opacityNudgeStep)
+                return
+            case kVK_ANSI_RightBracket:
+                controller?.nudgeOpacity(by: PinWindowController.opacityNudgeStep)
+                return
             default:
                 break
             }
@@ -540,10 +609,12 @@ final class PinContentView: NSView {
         liveTextItem.isEnabled = hasLiveText || isLiveTextActive
         var items: [NSMenuItem] = [
             NSMenuItem(title: "复制图像", action: #selector(menuCopyImage), keyEquivalent: ""),
+            NSMenuItem(title: "标注 / 编辑贴图 (E)", action: #selector(menuEditPin), keyEquivalent: ""),
             liveTextItem,
             NSMenuItem(title: "结构化取字…", action: #selector(menuStructuredOCR), keyEquivalent: ""),
             NSMenuItem(title: "缩放 100%", action: #selector(menuResetZoom), keyEquivalent: ""),
             compareItem,
+            buildOpacityMenuItem(),
         ]
         if controller?.inGroup == true {
             items.append(NSMenuItem.separator())
@@ -559,6 +630,43 @@ final class PinContentView: NSView {
         return menu
     }
 
+    /// 「透明度」子菜单：5 个勾选档位（最接近当前值打勾，零学习成本地看到可调范围）
+    /// + 底部一条禁用提示（把手势 / 快捷键一次性教给用户）。
+    private func buildOpacityMenuItem() -> NSMenuItem {
+        let levels: [(value: CGFloat, title: String)] = [
+            (1.00, "100%（不透明）"),
+            (0.80, "80%"),
+            (0.60, "60%"),
+            (0.40, "40%"),
+            (0.25, "25%"),
+        ]
+        let current = controller?.alpha ?? 1
+        let nearest = levels.min { abs($0.value - current) < abs($1.value - current) }?.value ?? 1
+
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for level in levels {
+            let item = NSMenuItem(title: level.title, action: #selector(menuSetOpacity(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = NSNumber(value: Double(level.value))
+            item.state = abs(level.value - nearest) < 0.001 ? .on : .off
+            submenu.addItem(item)
+        }
+        submenu.addItem(.separator())
+        let hint = NSMenuItem(title: "提示：⌥/⇧ + 滚轮 或 [ ] 微调", action: nil, keyEquivalent: "")
+        hint.isEnabled = false
+        submenu.addItem(hint)
+
+        let root = NSMenuItem(title: "透明度", action: nil, keyEquivalent: "")
+        root.submenu = submenu
+        return root
+    }
+
+    @objc private func menuEditPin() { controller?.requestInPlaceEdit() }
+    @objc private func menuSetOpacity(_ sender: NSMenuItem) {
+        let level = (sender.representedObject as? NSNumber)?.doubleValue ?? 1
+        controller?.setOpacityLevel(CGFloat(level), label: PinWindowController.opacityHUDText(CGFloat(level)))
+    }
     @objc private func menuCopyImage() { controller?.copyImageToPasteboard() }
     @objc private func menuToggleLiveText() { controller?.toggleLiveText() }
     @objc private func menuStructuredOCR() { controller?.openStructuredOCRPanel() }
@@ -815,6 +923,75 @@ private final class PinHoverLiveTextButton: NSButton {
             contentTintColor = NSColor.white.withAlphaComponent(0.92)
             toolTip = "实况文本划词 (T)"
         }
+    }
+}
+
+/// 贴图右上角悬停「标注 / 编辑贴图」圆钮（与关闭钮 / 实况文本钮同规范：20×20 圆底
+/// + 0.5pt 白发丝边 + 轻按缩放 + 悬停 accent 底 + pointingHand）。
+///
+/// 语义：把这张贴图丢回完整编辑器（气泡标注/马赛克/文字全都有），完成后原地换图，
+/// 之前的标注还能接着改——所以图标用 `pencil`（写上去）而不是 `square.and.pencil`（新建）。
+@MainActor
+private final class PinHoverEditButton: NSButton {
+    private var isHot = false
+    private var trackingArea: NSTrackingArea?
+
+    init() {
+        super.init(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        isBordered = false
+        bezelStyle = .regularSquare
+        title = ""
+        imagePosition = .imageOnly
+        image = TBIcon.symbolImage(named: "pencil", pointSize: 10, weight: .semibold, hierarchical: false)
+        contentTintColor = NSColor.white.withAlphaComponent(0.92)
+        toolTip = "标注 / 编辑贴图 (E)"
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.borderWidth = 0.5
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        applyStyle()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHot = true
+        applyStyle()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHot = false
+        applyStyle()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        TactilePress.animate(view: self, pressed: true, scale: 0.90)
+        super.mouseDown(with: event)
+        TactilePress.animate(view: self, pressed: false)
+    }
+
+    private func applyStyle() {
+        layer?.backgroundColor = (isHot
+            ? DesignTokens.accent.withAlphaComponent(0.88)
+            : NSColor(srgbRed: 24/255.0, green: 24/255.0, blue: 28/255.0, alpha: 0.72)).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(isHot ? 0.30 : 0.20).cgColor
     }
 }
 

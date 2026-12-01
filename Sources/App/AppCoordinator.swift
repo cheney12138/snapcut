@@ -939,6 +939,64 @@ final class AppCoordinator {
         })
     }
 
+    /// 贴图原地无损标注（v0.6）：复用完整编辑器，完成后把贴图原地换图并复制。
+    ///
+    /// - 贴图窗先临时下屏（不从 live 移除、不拆拼贴组、不动缩放/透明度），取消则原样回来；
+    /// - 传入 `editableBaseImage` + 上一轮的标注层 ⇒ 之前画上去的箭头/矩形/文字还能继续改；
+    /// - 复制 / 保存成功后把新图 + 新快照回写给贴图，支持反复无损再编辑。
+    func editPin(_ pin: PinWindowController) {
+        guard state == .idle else {
+            Log.event(.app, "pin.edit.ignored", ["state": state.rawValue])
+            return
+        }
+        // 划词态先退出：编辑器里不需要贴图的实况文本覆盖层
+        if pin.isLiveTextActive { pin.setLiveTextActive(false) }
+        state = .confirm
+        if overlayController == nil {
+            overlayController = OverlayController()
+        }
+        let baseImage = pin.editableBaseImage ?? pin.image
+        pin.setHiddenForEditing(true)
+        Log.event(.app, "pin.edit.begin", [
+            "pxW": "\(baseImage.width)",
+            "pxH": "\(baseImage.height)",
+            "reused": "\(!(pin.editableAnnotations?.isEmpty ?? true))",
+        ])
+        overlayController?.openEditor(
+            image: baseImage,
+            initialAnnotations: pin.editableAnnotations,
+            savedCanvasSize: pin.editableCanvasSize,
+            preferredScreen: pin.currentScreen,
+            preferredRect: pin.currentFrameGlobal,
+            completion: { [weak self, weak pin] result in
+                guard let self else { return }
+                // 取消 / 贴图已被关掉：都只把贴图还回屏幕，内容一动不动
+                defer { self.state = .idle }
+                guard let pin else { return }
+                let snapshot = self.overlayController?.lastExportSnapshot
+                let outcome: String
+                switch result {
+                case .copy(let image):
+                    outcome = "copy"
+                    self.state = .exporting
+                    pin.applyEditedImage(image, snapshot: snapshot, hudText: "已更新并复制")
+                    pin.setHiddenForEditing(false)
+                    self.exporter.copyToClipboard(image)
+                case .save(let image):
+                    outcome = "save"
+                    self.state = .exporting
+                    pin.applyEditedImage(image, snapshot: snapshot, hudText: "已更新并保存")
+                    pin.setHiddenForEditing(false)
+                    self.exporter.savePanel(image)
+                case .cancelled:
+                    outcome = "cancelled"
+                    pin.setHiddenForEditing(false)
+                }
+                Log.event(.app, "pin.edit.finish", ["result": outcome])
+            }
+        )
+    }
+
     /// 快速保存（编辑器内 ⌘⌥S）：按设置的目录与文件名规则直接落盘
     func quickSave(image: CGImage) {
         _ = exporter.quickSave(image, settings: settings)

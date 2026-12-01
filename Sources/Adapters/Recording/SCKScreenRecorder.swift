@@ -642,7 +642,12 @@ private final class ActiveSession: @unchecked Sendable {
 
     private func setupMP4Writer(width: Int, height: Int, fps: Int) throws {
         let writer = try AVAssetWriter(outputURL: request.outputURL, fileType: .mp4)
-        let bitRate = min(24_000_000, max(4_000_000, width * height * fps / 10))
+        let bitRate = RecordingGeometry.targetMP4BitRate(
+            width: width,
+            height: height,
+            fps: fps,
+            quality: request.options.quality
+        )
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: width,
@@ -714,6 +719,7 @@ private final class ActiveSession: @unchecked Sendable {
             "px": "\(width)x\(height)",
             "fps": "\(fps)",
             "kbps": "\(bitRate / 1000)",
+            "quality": request.options.quality.rawValue,
             "sysAudio": "\(request.options.captureSystemAudio)",
             "mic": "\(request.options.captureMicrophone)",
             "audioMode": audioModeName,
