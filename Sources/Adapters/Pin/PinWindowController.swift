@@ -34,7 +34,8 @@ final class PinWindowController {
 
     // MARK: - 状态
 
-    let image: CGImage
+    /// 当前贴图位图。原地标注完成后整体替换为「原底图 + 标注」合成图（对外仍只读）。
+    private(set) var image: CGImage
     /// 100% 时的全局 frame（points，AppKit 全局坐标 Y-up，严格保持原图宽高比）
     private let baseRect: CGRect
     /// 原生 1:1 像素清晰度对应的 scale（普通截图 ≈ 1.0；长图初始缩放到屏高时 > 1.0）
@@ -44,7 +45,8 @@ final class PinWindowController {
     private let window: PinWindow
     let contentView: PinContentView
     private(set) var scale: CGFloat = 1
-    private var alpha: CGFloat = 1
+    /// 当前透明度（0.20…1.00）。对外只读，右键菜单据此打勾
+    private(set) var alpha: CGFloat = 1
     private var hudHideTask: Task<Void, Never>?
 
     /// 是否处于某个拼贴组内（视觉归属由底层统一磨砂玻璃托盘承担，本窗尺寸零跳变）
@@ -64,6 +66,106 @@ final class PinWindowController {
     private var pendingLiveTextActivation = false
 
     var windowFrame: CGRect { window.frame }
+
+    // MARK: - 原地无损标注（v0.6：直接在贴图上二次编辑）
+
+    /// 首次标注时存下的原始底图：之后的「标注 / 编辑贴图」都从「底图 + 已有标注层」重开，
+    /// 所以上一轮画上去的箭头/矩形/文字还能继续移动、删除、改样式（无损且可逆）。
+    private(set) var editableBaseImage: CGImage?
+    /// 上一轮编辑器导出的标注层（矢量模型，可再次编辑）
+    private(set) var editableAnnotations: [AnnotationModel]?
+    /// 标注画布尺寸（编辑器恢复标注时的坐标系基准）
+    private(set) var editableCanvasSize: CGSize?
+    /// 是否因为进了编辑器而临时下屏（拼贴组关系、缩放、透明度全程不动）
+    private(set) var isHiddenForEditing = false
+
+    /// 编辑器落位参考：当前所在屏 / 当前全局 frame
+    var currentScreen: NSScreen? { window.screen ?? NSScreen.main }
+    var currentFrameGlobal: CGRect { window.frame }
+
+    /// 进入原地标注（右上角铅笔钮 / E 键 / 右键「标注 / 编辑贴图」共用的唯一入口）
+    func requestInPlaceEdit() {
+        guard drag == nil else { return }
+        guard let coordinator = AppCoordinatorShared.coordinator else {
+            showHUD("暂时无法进入标注")
+            Log.error(Self.logCategory, "pin.edit.noCoordinator", [:])
+            return
+        }
+        coordinator.editPin(self)
+    }
+
+    /// 进入/退出原地标注：只把这一张贴图窗临时下屏——
+    /// 不从 `live` 移除、不拆拼贴组、不改缩放与透明度，退出时原样回来。
+    func setHiddenForEditing(_ hidden: Bool) {
+        guard isHiddenForEditing != hidden else { return }
+        isHiddenForEditing = hidden
+        if hidden {
+            hudHideTask?.cancel()
+            hudHideTask = nil
+            window.orderOut(nil)
+        } else {
+            window.alphaValue = alpha
+            // Boss Key 收起全部贴图时不要抢回前台（用户的隐藏意图优先）
+            if !Self.areAllPinsHidden {
+                window.orderFrontRegardless()
+            }
+        }
+        Log.event(Self.logCategory, "pin.edit.hidden", ["hidden": "\(hidden)"])
+    }
+
+    /// 编辑器返回新图：贴图原位换图（底图 + 标注），并把标注快照存起来供下一轮无损编辑。
+    /// - Parameters:
+    ///   - snapshot: 编辑器导出快照（底图 / 矢量标注 / 画布尺寸）；nil 时保留旧的可编辑层
+    ///   - hudText: 贴图上的完成提示（复制 / 保存语义不同）
+    func applyEditedImage(
+        _ newImage: CGImage,
+        snapshot: EditableExportSnapshot?,
+        hudText: String = "已标注并复制"
+    ) {
+        image = newImage
+        if let snapshot {
+            editableBaseImage = snapshot.baseImage
+            editableAnnotations = snapshot.annotations
+            editableCanvasSize = snapshot.canvasSize
+        }
+        normalizeFrameIfAspectChanged(for: newImage)
+        contentView.needsDisplay = true
+        // 图上内容已变：先退出划词态，再重跑后台分析（可划词文字随标注一起刷新）
+        if isLiveTextActive { setLiveTextActive(false) }
+        liveTextAnalysis = nil
+        liveTextAnalysisFinished = false
+        contentView.setLiveTextAvailable(false)
+        startLiveTextAnalysis()
+        showHUD(hudText)
+        Log.event(Self.logCategory, "pin.edit.apply", [
+            "pxW": "\(newImage.width)",
+            "pxH": "\(newImage.height)",
+            "shapes": "\(snapshot?.annotations.count ?? 0)",
+        ])
+    }
+
+    /// 编辑器按可视区适配重排过画布时，导出图宽高比可能与贴图窗体不完全一致：
+    /// 按当前显示面积重排窗体（中心不动），避免图像被拉伸变形。
+    private func normalizeFrameIfAspectChanged(for newImage: CGImage) {
+        let frame = window.frame
+        guard frame.width > 0, frame.height > 0 else { return }
+        let newAspect = CGFloat(newImage.width) / CGFloat(max(1, newImage.height))
+        let currentAspect = frame.width / frame.height
+        guard abs(newAspect - currentAspect) > 0.01 else { return }
+        let area = frame.width * frame.height
+        let width = (area * newAspect).squareRoot().rounded()
+        let height = (width / newAspect).rounded()
+        window.setFrame(
+            CGRect(
+                x: (frame.midX - width / 2).rounded(),
+                y: (frame.midY - height / 2).rounded(),
+                width: width,
+                height: height
+            ),
+            display: true
+        )
+        PinMagnetRegistry.shared.notifyLayoutChanged(self)
+    }
 
     // MARK: - 手动拖动状态
 
@@ -144,7 +246,8 @@ final class PinWindowController {
         } else {
             areAllPinsHidden = false
             PinMagnetRegistry.shared.setAllGroupPanelsHidden(false)
-            for controller in live {
+            for controller in live where !controller.isHiddenForEditing {
+                // 正在编辑器里标注的贴图不收复（退出编辑器时它自己会回来）
                 controller.window.orderFrontRegardless()
             }
             PinMagnetRegistry.shared.bringBorderPanelsToFront()
@@ -356,6 +459,20 @@ final class PinWindowController {
         if mods.isEmpty, keyCode == kVK_ANSI_T {
             // 贴图窗内没有文本框，T 不会被文字输入占用
             toggleLiveText()
+            return true
+        }
+        if mods.isEmpty, keyCode == kVK_ANSI_E {
+            // 划词态下让位（用户此刻在选字），其余情况直接进原地标注
+            guard !isLiveTextActive else { return false }
+            requestInPlaceEdit()
+            return true
+        }
+        if mods.isEmpty, keyCode == kVK_ANSI_LeftBracket {
+            nudgeOpacity(by: -Self.opacityNudgeStep)
+            return true
+        }
+        if mods.isEmpty, keyCode == kVK_ANSI_RightBracket {
+            nudgeOpacity(by: Self.opacityNudgeStep)
             return true
         }
         guard mods == .command else { return false }
@@ -661,13 +778,14 @@ final class PinWindowController {
         guard event.momentumPhase.isEmpty else { return }
         let deltaY = event.scrollingDeltaY
         guard deltaY != 0 else { return }
-        if event.modifierFlags.contains(.option) {
+        // ⌥ 或 ⇧ + 滚轮：平滑调透明度（两种修饰键都给，兼容不同习惯；触控板更细）
+        if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.shift) {
             let step = event.hasPreciseScrollingDeltas ? deltaY * 0.004 : deltaY * Self.alphaSensitivity
             let newAlpha = min(max(alpha + step, Self.minAlpha), Self.maxAlpha)
             guard newAlpha != alpha else { return }
             alpha = newAlpha
             window.alphaValue = alpha
-            showHUD("α \(Int(round(alpha * 100)))%")
+            showHUD(Self.opacityHUDText(newAlpha))
             Log.event(Self.logCategory, "pin.alpha", ["alpha": "\(Int(round(alpha * 100)))"])
         } else {
             let factor: CGFloat
@@ -764,6 +882,31 @@ final class PinWindowController {
         if needsChange {
             Log.event(Self.logCategory, "pin.compareOpacity", ["alpha": String(format: "%.2f", alpha)])
         }
+    }
+
+    /// 键盘 `[` / `]` 微调档：每档 10%（0.14s 柔和过渡，贴图上实时显示百分比）
+    static let opacityNudgeStep: CGFloat = 0.1
+
+    /// 透明度 HUD 文案：一眼看懂的「透明度 XX%」（弃用 α 记号）
+    static func opacityHUDText(_ value: CGFloat) -> String {
+        "透明度 \(Int(round(value * 100)))%"
+    }
+
+    /// 按步长增减透明度（到边界时仍然给一次 HUD 反馈，避免「按了没反应」）
+    func nudgeOpacity(by step: CGFloat) {
+        let target = min(max(alpha + step, Self.minAlpha), Self.maxAlpha)
+        if abs(target - alpha) < 0.0001 {
+            showHUD(Self.opacityHUDText(alpha))
+            return
+        }
+        setOpacity(target, hudText: Self.opacityHUDText(target), animated: true)
+        Log.event(Self.logCategory, "pin.alpha", ["alpha": "\(Int(round(target * 100)))"])
+    }
+
+    /// 透明度跨档平滑：把当前 alpha 柔和送到指定档（右键菜单 5 档用）
+    func setOpacityLevel(_ level: CGFloat, label: String) {
+        setOpacity(level, hudText: label, animated: true)
+        Log.event(Self.logCategory, "pin.alpha", ["alpha": "\(Int(round(alpha * 100)))"])
     }
 
     private func setOpacity(_ targetAlpha: CGFloat, hudText: String, animated: Bool) {

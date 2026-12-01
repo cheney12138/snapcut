@@ -16,6 +16,29 @@ public enum RecordingFormat: String, Codable, Sendable, CaseIterable {
     }
 }
 
+/// 录屏压缩画质档位（影响 MP4 编码码率与轻量档像素上限，纯领域模型）
+public enum RecordingQuality: String, Codable, Sendable, CaseIterable {
+    case high      // 高清：高码率原始分辨率，适合精修/设计演示
+    case standard  // 标准：清晰度与体积平衡（默认）
+    case compact   // 轻量：大幅控体积（最长边 ≤ 1440px + 紧凑码率），适合发聊天工具
+
+    public var displayName: String {
+        switch self {
+        case .high: return "高清"
+        case .standard: return "标准"
+        case .compact: return "轻量"
+        }
+    }
+
+    public var next: RecordingQuality {
+        switch self {
+        case .high: return .standard
+        case .standard: return .compact
+        case .compact: return .high
+        }
+    }
+}
+
 /// 录制会话偏好与运行参数（纯领域模型，支持持久化记忆）
 public struct RecordingOptions: Equatable, Codable, Sendable {
     public var format: RecordingFormat
@@ -32,6 +55,10 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
     public var showClickRipple: Bool = false
     /// 演示增强 · 按键浮标（Keystroke HUD，仅回显快捷键与功能键，不回显普通打字）
     public var showKeystrokeHUD: Bool = false
+    /// 压缩画质档位（MP4 码率 / 轻量档像素上限）。旧版 JSON 缺字段时回落 `.standard`
+    public var quality: RecordingQuality = .standard
+    /// 录前倒计时秒数（`0` = 立即开录，`3` = 3 秒倒计时）。旧版 JSON 缺字段时回落 `0`
+    public var countdownSeconds: Int = 0
 
     public var effectiveFPS: Int {
         switch format {
@@ -49,7 +76,9 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         gifFPS: Int = 15,
         gifScale1x: Bool = true,
         showClickRipple: Bool = false,
-        showKeystrokeHUD: Bool = false
+        showKeystrokeHUD: Bool = false,
+        quality: RecordingQuality = .standard,
+        countdownSeconds: Int = 0
     ) {
         self.format = format
         self.mp4FPS = mp4FPS
@@ -60,6 +89,8 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         self.gifScale1x = gifScale1x
         self.showClickRipple = showClickRipple
         self.showKeystrokeHUD = showKeystrokeHUD
+        self.quality = quality
+        self.countdownSeconds = max(0, countdownSeconds)
     }
 
     public init(from decoder: Decoder) throws {
@@ -74,6 +105,9 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         // 旧版存档没有这两个键：解码一律回落 false（保持旧行为的「什么都没开」）
         showClickRipple = (try? c.decodeIfPresent(Bool.self, forKey: .showClickRipple)) ?? false
         showKeystrokeHUD = (try? c.decodeIfPresent(Bool.self, forKey: .showKeystrokeHUD)) ?? false
+        // 旧版存档同样没有画质与倒计时键：回落「标准画质 + 立即开录」
+        quality = (try? c.decodeIfPresent(RecordingQuality.self, forKey: .quality)) ?? .standard
+        countdownSeconds = max(0, (try? c.decodeIfPresent(Int.self, forKey: .countdownSeconds)) ?? 0)
     }
 }
 
@@ -268,6 +302,17 @@ public enum RecordingGeometry {
         let rawH = max(16, Int((regionPoints.height * scale).rounded()))
         switch options.format {
         case .mp4:
+            // 轻量档：最长边压到 1440px 等比缩放（大选区体积直降）；
+            // 高清 / 标准档保持原始物理分辨率，既有像素口径完全不变
+            if options.quality == .compact {
+                let longest = max(rawW, rawH)
+                if longest > Self.compactMaxLongEdge {
+                    let ratio = Double(Self.compactMaxLongEdge) / Double(longest)
+                    let scaledW = max(16, Int((Double(rawW) * ratio).rounded()))
+                    let scaledH = max(16, Int((Double(rawH) * ratio).rounded()))
+                    return (evenDown(scaledW, min: 16), evenDown(scaledH, min: 16))
+                }
+            }
             return (evenDown(rawW, min: 16), evenDown(rawH, min: 16))
         case .gif:
             if options.gifScale1x {
@@ -276,6 +321,32 @@ public enum RecordingGeometry {
                 return (evenDown(w, min: 16), evenDown(h, min: 16))
             }
             return (evenDown(rawW, min: 16), evenDown(rawH, min: 16))
+        }
+    }
+
+    /// 轻量档最长边像素上限（SCK 的 `scalesToFit` 负责硬件高质量等比缩放，无黑边）
+    public static let compactMaxLongEdge = 1440
+
+    /// 按画质档位计算 MP4 H.264 目标平均码率（bps）
+    ///
+    /// 三档共用同一个「像素 × 帧率」基数，只是系数不同：
+    /// - `.high` 沿用历史高码率口径（`/10`，上限 24Mbps）
+    /// - `.standard` 约降 45% 体积，界面文字依然锐利
+    /// - `.compact` 极限控体积，适合聊天工具直发
+    public static func targetMP4BitRate(
+        width: Int,
+        height: Int,
+        fps: Int,
+        quality: RecordingQuality
+    ) -> Int {
+        let pixelsPerSecond = Double(max(1, width) * max(1, height) * max(1, fps))
+        switch quality {
+        case .high:
+            return min(24_000_000, max(4_000_000, Int(pixelsPerSecond / 10)))
+        case .standard:
+            return min(12_000_000, max(2_000_000, Int(pixelsPerSecond * 0.055)))
+        case .compact:
+            return min(5_000_000, max(1_000_000, Int(pixelsPerSecond * 0.028)))
         }
     }
 

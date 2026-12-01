@@ -52,6 +52,8 @@ final class RecordingControlBar: NSPanel {
     private let sizeBadgeLabel = NSTextField(labelWithString: "")
     private var sizeBadgeContainer: NSView!
     private var fpsButton: BarChipButton!
+    /// 压缩画质档位（高清 / 标准 / 轻量）：MP4 专属，点击循环切换
+    private var qualityButton: BarChipButton!
     private var fpsSlider: BarFPSSlider!
     private let fpsReadoutLabel = NSTextField(labelWithString: "15 fps")
     private var fpsSliderGroup: NSStackView!
@@ -62,6 +64,8 @@ final class RecordingControlBar: NSPanel {
     /// 演示增强：鼠标点击涟漪（0 额外权限）/ 按键浮标（需辅助功能）
     private var clickRippleButton: BarToggleIconButton!
     private var keystrokeHUDButton: BarToggleIconButton!
+    /// 录前 3 秒倒计时开关（MP4 / GIF 共用）
+    private var countdownButton: BarToggleIconButton!
     private var startButton: BarPrimaryActionButton!
     private var prepCancelButton: BarIconButton!
 
@@ -469,6 +473,24 @@ final class RecordingControlBar: NSPanel {
             self?.handleHover(inside, target: self?.fpsButton, text: "切换录制帧率")
         }
 
+        // 画质档位：高清 → 标准 → 轻量循环；轻量档会把大选区缩到最长边 1440px，
+        // 尺寸徽章会当场变小（用户能看到「目标像素」实时下降）
+        qualityButton = BarChipButton(title: options.quality.displayName, geom: geom, fixedWidth: 48) { [weak self] in
+            guard let self else { return }
+            self.options.quality = self.options.quality.next
+            self.syncOptionButtons(animated: true)
+            self.refreshSizeBadge(animated: true)
+            self.relayoutToFitCurrentContent(animated: true)
+            if self.tooltipVisible {
+                self.handleHover(true, target: self.qualityButton, text: self.qualityTooltipText)
+            }
+            self.callbacks.onOptionsChanged(self.options)
+        }
+        qualityButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            self.handleHover(inside, target: self.qualityButton, text: self.qualityTooltipText)
+        }
+
         fpsSlider = BarFPSSlider(minFPS: 10, maxFPS: 24, initialFPS: options.effectiveFPS, height: geom.pillHeight)
         fpsSlider.onChange = { [weak self] fps in
             guard let self else { return }
@@ -615,6 +637,26 @@ final class RecordingControlBar: NSPanel {
             self.handleHover(inside, target: self.keystrokeHUDButton, text: self.keystrokeHUDTooltipText)
         }
 
+        // 录前倒计时开关：0 ⇄ 3 秒（点开始录制后先倒数，期间可点击底层窗口做好准备）
+        countdownButton = BarToggleIconButton(
+            onSymbol: "timer",
+            offSymbol: "timer",
+            geom: geom,
+            onTap: { [weak self] in
+                guard let self else { return }
+                self.options.countdownSeconds = self.options.countdownSeconds > 0 ? 0 : 3
+                self.syncOptionButtons(animated: true)
+                if self.tooltipVisible {
+                    self.handleHover(true, target: self.countdownButton, text: self.countdownTooltipText)
+                }
+                self.callbacks.onOptionsChanged(self.options)
+            }
+        )
+        countdownButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            self.handleHover(inside, target: self.countdownButton, text: self.countdownTooltipText)
+        }
+
         startButton = BarPrimaryActionButton(
             symbol: "record.circle.fill",
             title: "开始录制",
@@ -735,6 +777,7 @@ final class RecordingControlBar: NSPanel {
             add(makeSeparator())
             // MP4 专属：系统声与麦克风完全独立，可自由组合（无声 / 仅系统声 / 仅麦克风 / 两者）
             add(fpsButton)
+            add(qualityButton)
             add(systemAudioButton)
             add(micButton)
             // GIF 专属：帧率滑杆 + 缩放画质
@@ -744,6 +787,7 @@ final class RecordingControlBar: NSPanel {
             // 演示增强（MP4 / GIF 同源支持）：点击涟漪 + 按键浮标，紧跟在指针开关之后
             add(clickRippleButton)
             add(keystrokeHUDButton)
+            add(countdownButton)
             add(makeSeparator())
             add(startButton)
             add(prepCancelButton)
@@ -790,7 +834,7 @@ final class RecordingControlBar: NSPanel {
     /// - 新出现的那组控件播 0.18s 轻浮入，宽度形变交给 `relayoutToFitCurrentContent(animated:)`。
     private func applyPreparingFormat(animated: Bool) {
         let isVideo = options.format == .mp4
-        let videoOnly: [NSView] = [fpsButton, systemAudioButton, micButton]
+        let videoOnly: [NSView] = [fpsButton, qualityButton, systemAudioButton, micButton]
         let gifOnly: [NSView] = [fpsSliderGroup, gifScaleButton]
         let appearing = isVideo ? videoOnly : gifOnly
         let disappearing = isVideo ? gifOnly : videoOnly
@@ -814,6 +858,8 @@ final class RecordingControlBar: NSPanel {
         systemAudioButton.setOn(options.captureSystemAudio, animated: animated)
         micButton.setOn(options.captureMicrophone, animated: animated)
         gifScaleButton.setTitle(options.gifScale1x ? "1x 轻量" : "原画质", animated: animated)
+        qualityButton.setTitle(options.quality.displayName, animated: animated)
+        countdownButton.setOn(options.countdownSeconds > 0, animated: animated)
         cursorButton.setOn(options.showCursor, animated: animated)
         clickRippleButton.setOn(options.showClickRipple, animated: animated)
         keystrokeHUDButton.setOn(options.showKeystrokeHUD, animated: animated)
@@ -821,6 +867,18 @@ final class RecordingControlBar: NSPanel {
 
     private var clickRippleTooltipText: String {
         options.showClickRipple ? "鼠标点击涟漪：开" : "鼠标点击涟漪：关"
+    }
+
+    private var qualityTooltipText: String {
+        switch options.quality {
+        case .high: return "画质：高清（原画质高码率）"
+        case .standard: return "画质：标准（清晰与体积平衡）"
+        case .compact: return "画质：轻量（≤1440px 小体积）"
+        }
+    }
+
+    private var countdownTooltipText: String {
+        options.countdownSeconds > 0 ? "录前倒计时 3 秒：开" : "录前倒计时 3 秒：关"
     }
 
     private var keystrokeHUDTooltipText: String {
@@ -1154,7 +1212,8 @@ final class RecordingControlBar: NSPanel {
         }
     }
 
-    private func hideTooltip() {
+    /// 收起悬停 tooltip（录前倒计时开始时由 OverlayController 调用，避免浮窗残留）
+    func hideTooltip() {
         tooltipVisible = false
         tooltipWindow?.hideNow()
     }
