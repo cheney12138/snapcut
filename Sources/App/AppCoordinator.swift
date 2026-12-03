@@ -909,9 +909,13 @@ final class AppCoordinator {
         )
     }
 
-    private func showCopyToast(image: CGImage, snapshot: EditableExportSnapshot?) {
+    func showCopyToast(
+        image: CGImage,
+        snapshot: EditableExportSnapshot?,
+        message: String = "已复制到剪贴板"
+    ) {
         guard settings.showCopyNotification else { return }
-        CaptureToast.show(image: image, onClick: { [weak self] in
+        CaptureToast.show(image: image, message: message, onClick: { [weak self] in
             if let snapshot, !snapshot.annotations.isEmpty {
                 self?.reopenEditor(
                     image: snapshot.baseImage,

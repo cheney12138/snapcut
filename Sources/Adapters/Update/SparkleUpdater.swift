@@ -27,12 +27,16 @@ import Sparkle
 final class SparkleUpdater: AppUpdating {
     static let shared = SparkleUpdater()
 
-    /// `startingUpdater: true` = 启动就开始每日后台检查（`SUEnableAutomaticChecks`）。
-    private lazy var controller = SPUStandardUpdaterController(
-        startingUpdater: true,
-        updaterDelegate: nil,
-        userDriverDelegate: gentleReminders
-    )
+    private lazy var controller: SPUStandardUpdaterController = {
+        let ctrl = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: nil,
+            userDriverDelegate: gentleReminders
+        )
+        // 强制关闭后台静默下载安装（即使旧版 UserDefaults 曾被勾过也复位），确保每次都弹窗由用户确认
+        ctrl.updater.automaticallyDownloadsUpdates = false
+        return ctrl
+    }()
 
     /// 后台 App（LSUIElement / 菜单栏）必须显式声明「支持温和提醒」，否则 Sparkle
     /// 会在控制台警告一句 *"Background app automatically schedules for update checks
@@ -46,7 +50,19 @@ final class SparkleUpdater: AppUpdating {
     func checkForUpdates() {
         let current = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
         Log.event(.app, "update.check", ["trigger": "manual", "version": current])
+        NSApp.activate(ignoringOtherApps: true)
         controller.checkForUpdates(nil)
+    }
+
+    /// 将 Sparkle 已弹出的更新确认窗提到最前（解决 LSUIElement 后台查到新版时弹窗被压在其他 App 背后的问题）
+    fileprivate func bringUpdateWindowToFrontWhenIdle() {
+        let coord = AppCoordinatorShared.coordinator
+        let busy = (coord?.state != nil && coord?.state != .idle) || (coord?.isRecordingActive == true)
+        guard !busy else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows where window.isVisible && !(window is PinWindow) && window.canBecomeKey {
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     var automaticallyChecksForUpdates: Bool {
@@ -104,6 +120,13 @@ private final class GentleReminderDelegate: NSObject, SPUStandardUserDriverDeleg
                 "handledByUs": "\(handleShowingUpdate)",
                 "userInitiated": "\(state.userInitiated)",
             ])
+            // Sparkle 标准驱动对后台运行已久的 LSUIElement App 默认会把更新窗开在底层应用背后（immediateFocus=NO）；
+            // 这里在非截图/非录屏空闲态主动提至前台，让用户第一时间看到更新说明并自行确认是否升级。
+            if handleShowingUpdate {
+                DispatchQueue.main.async {
+                    SparkleUpdater.shared.bringUpdateWindowToFrontWhenIdle()
+                }
+            }
         }
     }
 

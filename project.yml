@@ -65,3 +65,6 @@ targets:
         SUPublicEDKey: HPUWkxnBC8OSpRsBmjfnRLPgRrcswiAJvHEzOguw9oQ=
         # 每日后台自动检查（Sparkle 默认 24h）；手动入口在「关于」页与菜单栏。
         SUEnableAutomaticChecks: true
+        # 严禁后台静默自动下载/替换：每次更新必须弹窗由用户亲自确认安装。
+        SUAllowsAutomaticUpdates: false
+        SUAutomaticallyUpdate: false

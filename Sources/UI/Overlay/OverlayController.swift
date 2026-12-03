@@ -1894,8 +1894,8 @@ final class OverlayController {
         // 导致 scrollFrameInFlight/scrollFrameQueue 永远非空——此前硬要求 queueDrained 导致触底永远不触发！
         // 现改为：只要蓄力 ≥ 0.36s 且画布零增长，并且满足「已连续处理 ≥ 3 帧无增长（确认队列里没有滞后的滚动帧）」
         // 或「队列已排空（静止 0 推帧场景）」，即可立刻确认触底/触顶。
-        let confirmedStalled = boundaryWallStaticFrames >= 3 || (queueDrained && elapsed >= 0.42)
-        if elapsed >= 0.36,
+        let confirmedStalled = boundaryWallStaticFrames >= 2 || (queueDrained && elapsed >= 0.26)
+        if elapsed >= 0.22,
            lastScrollGrowthTime == boundaryWallArmedGrowthTime,
            confirmedStalled {
             resetBoundaryWall()
@@ -1903,7 +1903,7 @@ final class OverlayController {
             return
         }
         guard boundaryWallCheckWork == nil else { return }
-        scheduleBoundaryWallCheck(expectedEdge: edge, delay: max(0.05, 0.36 - elapsed))
+        scheduleBoundaryWallCheck(expectedEdge: edge, delay: max(0.04, 0.22 - elapsed))
     }
 
     private func scheduleBoundaryWallCheck(expectedEdge: ScrollBoundaryEdge, delay: TimeInterval) {
@@ -1928,10 +1928,10 @@ final class OverlayController {
             }
             let queueDrained = !self.scrollFrameInFlight && self.scrollFrameQueue.isEmpty
             let elapsed = self.boundaryWallStartTime.map { now - $0 } ?? 0
-            // 若尚未观测到足够多的静止确认帧且队列仍在处理中，继续每 80ms 复核（上限等待队列排空或 ≥3 静止帧）
-            if self.boundaryWallStaticFrames < 3 && !queueDrained {
+            // 若尚未观测到足够多的静止确认帧且队列仍在处理中，继续每 60ms 复核（上限等待队列排空或 ≥2 静止帧）
+            if self.boundaryWallStaticFrames < 2 && !queueDrained {
                 if elapsed < 1.8 {
-                    self.scheduleBoundaryWallCheck(expectedEdge: expectedEdge, delay: 0.08)
+                    self.scheduleBoundaryWallCheck(expectedEdge: expectedEdge, delay: 0.06)
                 } else {
                     self.resetBoundaryWall()
                 }
@@ -2142,10 +2142,10 @@ final class OverlayController {
 
     private enum ScrollFinishMode {
         case manual        // 再按 S / Enter
-        case autoBottom    // 到底 0.6s 自动
+        case autoBottom    // 到底 0.15s 自动
     }
 
-    /// 收尾：停采样 → 增量管线毫秒级出图 → 按 afterCapture 单次导出完成
+    /// 收尾：0ms 立即撤除前景遮罩并释放焦点，后台静默完成尾帧拼接、历史落盘与剪贴板编码导出
     private func finishScrollCapture(mode: ScrollFinishMode) {
         guard let controller = scrollController, let pipeline = scrollPipeline else { return }
         scrollBottomWork?.cancel()
@@ -2156,37 +2156,52 @@ final class OverlayController {
         scrollDroppedHintWork = nil
         removeScrollWheelMonitor()
         scrollSessionToken += 1
+
         let trailingFrames = scrollFrameQueue
         scrollFrameQueue.removeAll()
         scrollFrameInFlight = false
+
+        let recordedFrames = scrollAcceptedCount
+        let selection = scrollSelectionRect
+        let screen = scrollScreen
+        let pinRect = sessionPinRect() ?? selection ?? .zero
+        let settings = AppCoordinatorShared.coordinator?.settings ?? .defaultSettings
+        let savedPrevApp = previousApp
+        let savedCompletion = self.completion
+
         controller.stop()
         scrollController = nil
         scrollPipeline = nil
         scrollHUD?.hide()
         scrollHUD = nil
-
-        let selection = scrollSelectionRect
-        let screen = scrollScreen
-        let recordedFrames = scrollAcceptedCount
+        unregisterScrollHotKeys()
+        scrollSelectionRect = nil
+        scrollScreen = nil
+        scrollInitialSelection = nil
         scrollBottomDetected = false
-        let focal = scrollScreen
-        for window in windows where focal == nil || window.owningScreen == focal {
-            window.exitScrollMode(restoreFrozenBackdrop: false)
-        }
+        isScrollComposing = false
+        scrollEscForceCount = 0
 
-        guard let selection, let screen else {
+        guard selection != nil, screen != nil else {
             Log.error(.scroll, "scroll.compose.fail", ["err": "no session geometry"])
             cancelScrollCapture()
             return
         }
+
+        if settings.afterCapture == .pin {
+            PinWindowController.recordExternalFrontmostApp(savedPrevApp)
+        }
+        // 绝不先调用 window.exitScrollMode 重绘编辑态「快照框」：直接关闭全部前景覆盖窗并归还焦点，
+        // 让屏幕在 0ms 内彻底恢复，随后在后台完成尾帧拼接与编码导出。
+        end(restorePreviousApp: settings.afterCapture != .pin)
+        self.completion = nil
+        savedCompletion?(.cancelled)
+
         Log.event(.scroll, "scroll.compose.begin", [
             "frames": "\(recordedFrames)", "mode": mode == .autoBottom ? "auto" : "manual",
         ])
-        isScrollComposing = true
-        scrollEscForceCount = 0
         let timeoutNs = UInt64(DesignTokens.Scroll.composeTimeout * 1_000_000_000)
         let composeStart = DispatchTime.now()
-        let epoch = overlaySessionEpoch
 
         Task { @MainActor in
             enum ComposeOutcome {
@@ -2222,138 +2237,68 @@ final class OverlayController {
                 Double(DispatchTime.now().uptimeNanoseconds - composeStart.uptimeNanoseconds)
                     / 1_000_000
             )
-            guard epoch == self.overlaySessionEpoch else {
-                self.isScrollComposing = false
-                Log.event(.scroll, "scroll.compose.stale", ["ms": "\(elapsedMs)"])
-                return
-            }
+
+            let finalImage: CGImage?
+            let fallbackMessage: String?
             switch outcome {
             case .done(let result):
                 Log.event(.scroll, "scroll.compose.done", [
                     "pxW": "\(result.image.width)", "pxH": "\(result.image.height)",
                     "seams": "\(result.seams.count)", "ms": "\(elapsedMs)",
                 ])
-                self.finishScrollWithResult(image: result.image)
+                finalImage = result.image
+                fallbackMessage = nil
             case .timeout:
                 Log.error(.scroll, "scroll.compose.fail", [
                     "err": "compose.timeout", "timeoutMs": "\(Int(DesignTokens.Scroll.composeTimeout * 1000))",
                     "ms": "\(elapsedMs)",
                 ])
-                if let fallback = await pipeline.fallbackFirstFrame() {
-                    CaptureToast.show(message: "拼接超时，已回退为单帧", status: .warn)
-                    self.enterEditorAfterScroll(
-                        image: fallback, selection: self.scrollInitialSelection ?? selection, screen: screen)
-                } else {
-                    self.cancelScrollCapture()
-                }
+                finalImage = await pipeline.fallbackFirstFrame()
+                fallbackMessage = "拼接超时，已回退为单帧"
             case .failed(let fallback):
                 Log.error(.scroll, "scroll.compose.fail", [
                     "err": "stitch.noFrames", "ms": "\(elapsedMs)",
                 ])
-                if let fallback {
-                    CaptureToast.show(message: "滚动拼接未找到重叠内容，已回退为单帧", status: .warn)
-                    self.enterEditorAfterScroll(
-                        image: fallback, selection: self.scrollInitialSelection ?? selection, screen: screen)
-                } else {
-                    self.cancelScrollCapture()
-                }
+                finalImage = fallback
+                fallbackMessage = "滚动拼接未找到重叠内容，已回退为单帧"
             }
-        }
-    }
 
-    /// 滚动合成结果单次完成流（统一交由 completion / 单处收口，杜绝双次导出与双弹窗）
-    private func finishScrollWithResult(image: CGImage) {
-        isScrollComposing = false
-        unregisterScrollHotKeys()
-        scrollSelectionRect = nil
-        scrollScreen = nil
-        scrollInitialSelection = nil
-        Log.event(.scroll, "scroll.compose.autoFinish", [
-            "pxW": "\(image.width)", "pxH": "\(image.height)",
-        ])
-        AppCoordinatorShared.deps?.history.record(image)
-        let settings = AppCoordinatorShared.coordinator?.settings ?? .defaultSettings
-        let pinRect = sessionPinRect() ?? .zero
-        let completion = self.completion
-        let shouldPin = settings.afterCapture == .pin
-        if shouldPin {
-            PinWindowController.recordExternalFrontmostApp(previousApp)
-        }
-        end(restorePreviousApp: !shouldPin)
-        self.completion = nil
-        switch settings.afterCapture {
-        case .copy:
-            if let completion {
-                completion(.copy(image))
-            } else {
-                AppCoordinatorShared.deps?.clipboard.writeImage(image)
+            guard let finalImage else { return }
+            AppCoordinatorShared.deps?.history.record(finalImage)
+            switch settings.afterCapture {
+            case .copy:
+                _ = await ClipboardWriter.writeImageAsync(finalImage)
                 CaptureSoundPlayer.play()
-                if settings.showCopyNotification {
-                    CaptureToast.show(image: image, message: "长图已复制")
+                if let fallbackMessage {
+                    CaptureToast.show(message: fallbackMessage, status: .warn)
+                } else {
+                    AppCoordinatorShared.coordinator?.showCopyToast(
+                        image: finalImage,
+                        snapshot: nil,
+                        message: "长图已复制"
+                    )
+                }
+            case .save:
+                if let fallbackMessage {
+                    CaptureToast.show(message: fallbackMessage, status: .warn)
+                }
+                AppCoordinatorShared.coordinator?.quickSaveScroll(image: finalImage)
+            case .pin:
+                if let fallbackMessage {
+                    CaptureToast.show(message: fallbackMessage, status: .warn)
+                }
+                if let targetScreen = screen ?? DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens.first {
+                    let pinned = PinWindowController.pin(finalImage, atGlobalRect: pinRect, on: targetScreen)
+                    CaptureSoundPlayer.play()
+                    pinned.focusWindow()
                 }
             }
-        case .save:
-            if let completion {
-                completion(.save(image))
-            } else {
-                AppCoordinatorShared.coordinator?.quickSaveScroll(image: image)
-            }
-        case .pin:
-            AppCoordinatorShared.deps?.pinning.pin(image, atGlobalRect: pinRect)
-            CaptureSoundPlayer.play()
-            completion?(.cancelled)
-            PinWindowController.livePins.last?.focusWindow()
         }
     }
 
     /// 滚动前编辑会话的选区（贴图落位用）
     private func sessionPinRect() -> CGRect? {
         editorSession?.selectionGlobal
-    }
-
-    private func enterEditorAfterScroll(image: CGImage, selection: CGRect, screen: NSScreen) {
-        isScrollComposing = false
-        // 收尾热键活到 compose 完/失败为止：现在会话已定型，撤掉
-        unregisterScrollHotKeys()
-        scrollSelectionRect = nil
-        scrollScreen = nil
-        scrollInitialSelection = nil
-        guard let session = editorSession else {
-            Log.error(.scroll, "scroll.compose.noSession")
-            // 会话已被外部销毁（如拼接窗口期用户开了新截图会话）：拼接结果不能丢，
-            // 落剪贴板兜底 + toast 告知
-            let deps = AppCoordinatorShared.deps
-            if deps?.clipboard.writeImage(image) == true {
-                deps?.history.record(image)
-                CaptureToast.show(message: "编辑会话已关闭，长图已复制到剪贴板", status: .warn)
-            }
-            return
-        }
-        session.applySelectionChange(
-            newSelection: selection, newBase: image, annotationOffset: .zero
-        )
-        selectionRectGlobal = selection
-        for window in windows where window.owningScreen == screen {
-            window.enterEditorMode(session: session)   // 重算 editorRectLocal（生长后的画布）
-        }
-        toolbar?.place(below: toolbarAnchorRectGlobal(for: session))
-        toolbar?.orderFrontRegardless()
-        restoreEditorFocus(reason: "scroll.compose")
-        Log.event(.editor, "editor.enter.fromScroll", [
-            "pxW": "\(image.width)", "pxH": "\(image.height)",
-        ])
-    }
-
-    /// 编辑器焦点夺回（ToolbarPanel orderFront 会偷 key 态；同 enterEditor 收尾）
-    private func restoreEditorFocus(reason: String) {
-        ensureActivation(reason: reason)
-        guard let win = editorWindow() else { return }
-        win.makeKeyAndOrderFront(nil)
-        _ = win.makeFirstResponder(win.overlayView)
-        toolbar?.orderFrontRegardless()
-        Log.event(.editor, "editor.focus.restored", [
-            "keyWin": "\(win.isKeyWindow)", "from": reason,
-        ])
     }
 
     /// OverlayView 滚动 HUD 读取（选区全局矩形 / 已抓帧数）

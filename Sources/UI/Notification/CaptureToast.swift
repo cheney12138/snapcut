@@ -499,7 +499,7 @@ enum CaptureToast {
             cornerWidth: 7, cornerHeight: 7, transform: nil
         )
         let thumbView = NSImageView(frame: NSRect(origin: .zero, size: NSSize(width: thumbSide, height: thumbSide)))
-        thumbView.image = NSImage(cgImage: image, size: NSSize(width: thumbSide, height: thumbSide))
+        thumbView.image = makeDownsampledThumbnailImage(image)
         thumbView.imageScaling = .scaleProportionallyUpOrDown
         thumbView.wantsLayer = true
         thumbView.layer?.cornerRadius = 7
@@ -603,6 +603,41 @@ enum CaptureToast {
             "pxW": "\(image.width)", "pxH": "\(image.height)",
             "clickable": "\(onClick != nil)",
         ])
+    }
+
+    private static func makeDownsampledThumbnailImage(_ image: CGImage, maxPixelSide: Int = 160) -> NSImage {
+        let thumbSide = DesignTokens.Toast.thumbSide
+        let targetSize = NSSize(width: thumbSide, height: thumbSide)
+        let maxDim = max(image.width, image.height)
+        guard maxDim > maxPixelSide, maxDim > 0 else {
+            return NSImage(cgImage: image, size: targetSize)
+        }
+        let scale = CGFloat(maxPixelSide) / CGFloat(maxDim)
+        let dstW = max(1, Int((CGFloat(image.width) * scale).rounded()))
+        let dstH = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        let colorSpace: CGColorSpace = {
+            if let src = image.colorSpace, src.model == .rgb {
+                return src
+            }
+            return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        }()
+        guard let ctx = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return NSImage(cgImage: image, size: targetSize)
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        guard let scaled = ctx.makeImage() else {
+            return NSImage(cgImage: image, size: targetSize)
+        }
+        return NSImage(cgImage: scaled, size: targetSize)
     }
 
     /// 外部剪贴板检测到图片（CLIP-B）：轻提示 + 一步直达「贴图划词 / 提取排版」

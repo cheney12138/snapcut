@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import UniformTypeIdentifiers
 
 /// 剪贴板写入（docs/03 §9：PNG + TIFF 双表示）
@@ -57,9 +58,6 @@ enum ClipboardWriter {
     @MainActor
     @discardableResult
     static func writeImage(_ image: CGImage, scale: CGFloat? = nil) -> Bool {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-
         let rep = NSBitmapImageRep(cgImage: image)
         let safeScale = max(1, scale ?? defaultRetinaScale())
         rep.size = NSSize(
@@ -68,23 +66,94 @@ enum ClipboardWriter {
         )
         let pngData = rep.representation(using: .png, properties: [:])
         let tiffData = rep.tiffRepresentation
+        return commitImageDataToPasteboard(
+            pngData: pngData,
+            tiffData: tiffData,
+            pixelWidth: image.width,
+            pixelHeight: image.height
+        )
+    }
+
+    /// 后台异步编码并写入系统剪贴板（主线程仅做 <2ms 的 pasteboard 句柄提交，彻底消除长图编码卡顿）
+    @MainActor
+    @discardableResult
+    static func writeImageAsync(_ image: CGImage, scale: CGFloat? = nil) async -> Bool {
+        let safeScale = max(1, scale ?? defaultRetinaScale())
+        let encoded = await Task.detached(priority: .userInitiated) { () -> (png: Data?, tiff: Data?) in
+            let pngData: Data? = {
+                if let mutable = CFDataCreateMutable(kCFAllocatorDefault, 0),
+                   let dest = CGImageDestinationCreateWithData(
+                       mutable,
+                       UTType.png.identifier as CFString,
+                       1,
+                       nil
+                   ) {
+                    let dpi = 72.0 * Double(safeScale)
+                    let props: [CFString: Any] = [
+                        kCGImagePropertyDPIWidth: dpi,
+                        kCGImagePropertyDPIHeight: dpi,
+                    ]
+                    CGImageDestinationAddImage(dest, image, props as CFDictionary)
+                    if CGImageDestinationFinalize(dest) {
+                        return mutable as Data
+                    }
+                }
+                let rep = NSBitmapImageRep(cgImage: image)
+                rep.size = NSSize(
+                    width: CGFloat(image.width) / safeScale,
+                    height: CGFloat(image.height) / safeScale
+                )
+                return rep.representation(using: .png, properties: [:])
+            }()
+
+            let pixelCount = Int64(image.width) * Int64(image.height)
+            let tiffData: Data?
+            if pixelCount <= 8_000_000 {
+                let rep = NSBitmapImageRep(cgImage: image)
+                rep.size = NSSize(
+                    width: CGFloat(image.width) / safeScale,
+                    height: CGFloat(image.height) / safeScale
+                )
+                tiffData = rep.representation(
+                    using: .tiff,
+                    properties: [.compressionMethod: NSBitmapImageRep.TIFFCompression.lzw.rawValue]
+                )
+            } else {
+                tiffData = nil
+            }
+            return (pngData, tiffData)
+        }.value
+
+        return commitImageDataToPasteboard(
+            pngData: encoded.png,
+            tiffData: encoded.tiff,
+            pixelWidth: image.width,
+            pixelHeight: image.height
+        )
+    }
+
+    @MainActor
+    private static func commitImageDataToPasteboard(
+        pngData: Data?,
+        tiffData: Data?,
+        pixelWidth: Int,
+        pixelHeight: Int
+    ) -> Bool {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
 
         var writtenTypes: [String] = []
-        if let pngData {
-            if pasteboard.setData(pngData, forType: .png) {
-                writtenTypes.append("png")
-            }
+        if let pngData, pasteboard.setData(pngData, forType: .png) {
+            writtenTypes.append("png")
         }
-        if let tiffData {
-            if pasteboard.setData(tiffData, forType: .tiff) {
-                writtenTypes.append("tiff")
-            }
+        if let tiffData, pasteboard.setData(tiffData, forType: .tiff) {
+            writtenTypes.append("tiff")
         }
         let ok = !writtenTypes.isEmpty
         if ok {
             // 同一轮内容里附加私有自写标记（不额外 clearContents，只是多挂一个 type）
             _ = pasteboard.setData(Data([1]), forType: Self.ownWriteMarkerType)
-            lastOwnImagePixelSize = CGSize(width: image.width, height: image.height)
+            lastOwnImagePixelSize = CGSize(width: pixelWidth, height: pixelHeight)
         }
         Log.event(.clipboard, "clipboard.write", [
             "fmts": writtenTypes.joined(separator: "+"),

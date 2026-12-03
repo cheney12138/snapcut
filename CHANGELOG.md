@@ -5,6 +5,17 @@
 
 ---
 
+## [0.6.1.1] — 2026-12-03（滚动截屏 0ms 零闪框后台收尾、自动更新强制前台弹窗确认）
+
+### 视觉与交互优化 & 缺陷修复（Changed / Fixed）
+- **滚动截屏收尾 0ms 前景退场 + 后台异步编码导出**：
+  - 重构 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) `finishScrollCapture`：收尾瞬间直接撤除前景遮罩与采集 HUD（不再先退回静态编辑态重绘首帧「快照框」），并将触底确认与绿条停留总等待从 `~1.0s` 收紧至 `~0.37s`（[DesignTokens.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/DesignTokens.swift)）。
+  - 升级 [ClipboardWriter.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Clipboard/ClipboardWriter.swift) 新增 `writeImageAsync`（后台线程 `ImageIO` PNG 编码，超 800 万像素长图省去上百 MB 未压缩 TIFF 拷贝，主线程仅 `< 2ms` 提交句柄），并为 [CaptureToast.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Notification/CaptureToast.swift) 缩略图补齐超长图轻量降采样（拖出文件仍保持无损原图）。
+- **软件更新锁定「前台弹窗由用户确认」，严禁静默升级**：
+  - [project.yml](file:///Users/qianyuchen/work/screenshot/snapcut/project.yml) 与 [SparkleUpdater.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Update/SparkleUpdater.swift) 显式写入 `SUAllowsAutomaticUpdates = false` / `SUAutomaticallyUpdate = false` 并强制 `automaticallyDownloadsUpdates = false`，隐藏「今后自动下载并安装」复选框；同时在后台定时查到新版本且处于空闲态时主动前置更新确认窗，避免 `LSUIElement` 菜单栏应用将更新弹窗压在其他软件背后。
+
+---
+
 ## [0.6.1] — 2026-12-03（选区态跨屏光标跟随、贴图 `⌘W` 关闭闭环、右下角通知右滑移除与 `×` 按钮优化）
 
 ### 视觉与交互优化 & 缺陷修复（Changed / Fixed）

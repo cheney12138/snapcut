@@ -619,7 +619,7 @@ enum DesignTokens {
         static let outlineWidth: CGFloat = 1.5                   // 选区 outline
         static let outlineSoftRing: CGFloat = 3.5                // 3.5pt soft 外圈
         static let outlineSoftAlpha: CGFloat = 0.14
-        static let bottomAutoComposeDelay: TimeInterval = 0.6    // 到底 0.6s 自动合成
+        static let bottomAutoComposeDelay: TimeInterval = 0.15   // 到底 0.15s 自动合成
         // ⚠️ 2 样本 @0.4s = 静止 0.8s 就判到底（病例：用户进采集态后先读屏定位，
         // 还没开滚就自动合成单帧）——提到 4（静止 1.6s）才敢说「停止滚动」
         // 10（病例 2026-11-16「还是没拼接好」：0.12s 采样下 4 样本=0.48s 停顿
