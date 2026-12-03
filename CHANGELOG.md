@@ -5,6 +5,20 @@
 
 ---
 
+## [0.6.1] — 2026-12-03（选区态跨屏光标跟随、贴图 `⌘W` 关闭闭环、右下角通知右滑移除与 `×` 按钮优化）
+
+### 视觉与交互优化 & 缺陷修复（Changed / Fixed）
+- **选区等待态跨屏幕光标实时跟随与邻屏静默预热**：
+  - 新增纯 Core 多屏命中解析器 [ScreenFollowResolver.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/ScreenFollowResolver.swift) 与 7 组双口径单测 [test-screen-follow.sh](file:///Users/qianyuchen/work/screenshot/snapcut/scripts/test-screen-follow.sh)，扩展 [DisplayRegistry.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Platform/DisplayRegistry.swift) 采用「半开区间命中 → 外沿闭区间命中（共享角点防抖）→ 最近欧氏距离兜底」，根治副屏最底缘/最右缘 1px 落空误回退主屏。
+  - 升级 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) 与 [OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift)：首屏保持单屏优先 0ms 上屏，后台静默预捕其余屏幕冻结帧、放大镜采样缓冲与智能框选缓存；选区等待态移动鼠标跨屏时 0ms 同步切换覆盖窗（先上新窗接管 `keyWindow` 再挂起旧窗，起拖/进编辑/退场即刻卸载监听）。
+- **桌面贴图与拼贴组 `⌘W` / `⇧⌘W` 关闭快捷键及焦点顺延闭环**：
+  - 升级 [PinWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinWindow.swift)、[PinWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinWindowController.swift)、[PinContentView.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinContentView.swift)、[GroupBorderPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/GroupBorderPanel.swift) 与 [AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift)：支持 `⌘W` 关闭当前贴图（含实况文本划词态）、`⇧⌘W`（或聚焦拼贴组托盘/顶栏按 `⌘W`）关闭整组，右键菜单同步展示快捷键提示；截图按 `P` 贴出或原地标注退出后保持贴图聚焦，多张贴图支持连续按 `⌘W` 逐张关闭，末张关闭后自动归还外部前台应用焦点。
+- **右下角通知卡片移除歧义 `>` 箭头，新增右上角 `×` 与原生右滑移除**：
+  - 重构 [CaptureToast.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Notification/CaptureToast.swift)：移除截图与录屏通知右侧易被误解为收起的 `chevron.right`（`>`），为截图、录屏、取色等通知统一补齐右上角 `ToastCloseButton`（`×`），并引入 `ToastSwipeController` 支持触控板双指右滑（自动兼容自然滚动开关）与鼠标右拖 120Hz 跟手渐隐移除，同时与左侧缩略图拖出 PNG 文件零冲突。
+- **视觉记忆库搜索框可读性微调**：[HistorySpotlightPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/History/HistorySpotlightPanel.swift) 提升通透液态玻璃下搜索图标与占位文字对比度并增加柔白光学背晕。
+
+---
+
 ## [0.6.0] — 2026-12-01（贴图原地无损标注与透明度闭环、录前 3 秒倒计时与三档压缩画质、120Hz 灵动玻璃形变动效）
 
 ### 新增功能（Added）

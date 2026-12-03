@@ -15,10 +15,38 @@ final class PinWindow: NSWindow {
     /// 而 Esc 又会被系统当作 cancel 手势先吃掉（误关窗口）。窗口级
     /// performKeyEquivalent 是唯一能稳定先于焦点链拿到这些组合键的地方。
     var onKeyEquivalent: ((NSEvent) -> Bool)?
+    var onClose: (() -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
+            if !NSApp.isActive {
+                NSApp.activate()
+            }
+            if !isKeyWindow {
+                makeKeyAndOrderFront(nil)
+            }
+        }
+        super.sendEvent(event)
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onKeyEquivalent?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func performClose(_ sender: Any?) {
+        if let onClose {
+            onClose()
+        } else {
+            super.performClose(sender)
+        }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSWindow.performClose(_:)) {
+            return onClose != nil
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {

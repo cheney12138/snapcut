@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 import QuartzCore
 
@@ -60,6 +61,32 @@ final class GroupBackdropPanel: NSPanel {
         setFrame(panelFrame, display: true)
         backdropView.layoutMat(shadowMargin: Self.shadowMargin)
         orderFrontRegardless()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isW = Int(event.keyCode) == kVK_ANSI_W
+            || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if (mods == .command || mods == [.command, .shift]), isW {
+            onCloseGroup?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func performClose(_ sender: Any?) {
+        if let onCloseGroup {
+            onCloseGroup()
+        } else {
+            super.performClose(sender)
+        }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSWindow.performClose(_:)) {
+            return onCloseGroup != nil
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     func playEntranceIfNeeded() {
@@ -268,6 +295,32 @@ final class GroupBorderPanel: NSPanel {
         setFrame(panelFrame, display: true)
         borderView.layoutPill(width: pillW, height: pillH, margin: m)
         orderFrontRegardless()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isW = Int(event.keyCode) == kVK_ANSI_W
+            || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if (mods == .command || mods == [.command, .shift]), isW {
+            onCloseGroup?()
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func performClose(_ sender: Any?) {
+        if let onCloseGroup {
+            onCloseGroup()
+        } else {
+            super.performClose(sender)
+        }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSWindow.performClose(_:)) {
+            return onCloseGroup != nil
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     /// 成组诞生动效（幂等）：顶部玻璃胶囊轻浮入场

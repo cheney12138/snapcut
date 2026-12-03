@@ -16,11 +16,25 @@ enum DisplayRegistry {
         screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
     }
 
-    /// 鼠标指针当前所在的显示器（多屏场景统一按光标所在屏唤起浮窗/面板）
+    /// 鼠标指针当前所在的显示器（多屏场景统一按光标所在屏唤起浮窗/面板；支持优先保留当前屏防共享角点抖动）
     @MainActor
-    static func screenAtMouse() -> NSScreen? {
+    static func screenAtMouse(preferring current: NSScreen? = nil) -> NSScreen? {
         let mouse = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        let descriptors: [ScreenFrameDescriptor] = screens.compactMap { screen in
+            guard let id = displayID(of: screen) else { return nil }
+            return ScreenFrameDescriptor(displayID: id, frame: screen.frame)
+        }
+        let preferredID = current.flatMap { displayID(of: $0) }
+        if let resolvedID = ScreenFollowResolver.resolveDisplayID(
+            at: mouse,
+            screens: descriptors,
+            preferredDisplayID: preferredID
+        ), let matched = screen(forDisplayID: resolvedID) {
+            return matched
+        }
         return NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+            ?? current
             ?? NSScreen.main
             ?? NSScreen.screens.first
     }

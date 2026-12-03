@@ -99,8 +99,15 @@ final class OverlayController {
     private var scrollEscForceCount = 0
     /// overlay 会话代际（begin/end 各 +1）：compose 异步回填必须同代才有效
     private var overlaySessionEpoch = 0
-    /// 智能框选：冻结帧异步视觉探测（先文本行 20-40ms 就绪，再识别区域）
-    private var smartVisionTask: Task<Void, Never>?
+    /// 选区等待态跨屏光标跟随与按显示器去重的冻结帧/视觉探测任务
+    private var isCursorScreenFollowEnabled = false
+    private var cursorMoveGlobalMonitor: Any?
+    private var cursorMoveLocalMonitor: Any?
+    private var cursorFollowTimer: Timer?
+    private var displayCaptureTasks: [CGDirectDisplayID: Task<CGImage?, Never>] = [:]
+    private var smartVisionTasks: [CGDirectDisplayID: Task<Void, Never>] = [:]
+    private var startedSmartVisionDisplays: Set<CGDirectDisplayID> = []
+    private var switchingTargetDisplayID: CGDirectDisplayID?
     /// 智能框选：AX 探测会话租约是否已持有（begin/end 成对，编辑态/录屏态提前释放）
     private var smartSessionActive = false
     /// 本次采集是否观测到过真实滚动（净贡献 > 0）：到底自动合成的前置条件——
@@ -143,8 +150,7 @@ final class OverlayController {
         if toolbar == nil {
             toolbar = ToolbarPanel()
         }
-        if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
-            ?? NSScreen.main ?? NSScreen.screens.first {
+        if let screen = DisplayRegistry.screenAtMouse() {
             _ = acquireOverlayWindow(for: screen)
         }
         // 轻量触发输入源元数据加载（不激活 App、不抢焦点），缓解重启首次 key 窗时的 IMK 冷加载阻塞
@@ -155,6 +161,21 @@ final class OverlayController {
         if let displayID = DisplayRegistry.displayID(of: screen) {
             if let pooled = windowPool[displayID] {
                 pooled.prepareForReuse(screen: screen)
+                return pooled
+            }
+            let win = OverlayWindow(screen: screen, controller: self)
+            windowPool[displayID] = win
+            return win
+        }
+        return OverlayWindow(screen: screen, controller: self)
+    }
+
+    /// 会话内复用或创建覆盖层窗口：不调用 prepareForReuse，保留本轮后台预热好的冻结帧、采样器与智能框选缓存
+    private func sessionOverlayWindow(for screen: NSScreen) -> OverlayWindow {
+        if let displayID = DisplayRegistry.displayID(of: screen) {
+            if let pooled = windowPool[displayID] {
+                pooled.syncScreenGeometry(screen)
+                _ = pooled.makeFirstResponder(pooled.overlayView)
                 return pooled
             }
             let win = OverlayWindow(screen: screen, controller: self)
@@ -238,6 +259,7 @@ final class OverlayController {
         self.completion = completion
         lastExportSnapshot = nil
         overlaySessionEpoch += 1
+        stopCursorScreenFollow()
         teardownScrollSession()
         editorSession = nil
         toolbar?.hideTooltip()
@@ -249,9 +271,7 @@ final class OverlayController {
         registerOverlayEscapeHotKey()
         ensureActivation(reason: "toast.reopen")
 
-        let screen = preferredScreen
-            ?? NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-            ?? NSScreen.main ?? NSScreen.screens.first
+        let screen = preferredScreen ?? DisplayRegistry.screenAtMouse()
         guard let screen else { return }
 
         // 按屏幕原生点尺寸适配可视区（留出下方工具栏空间），若传入 preferredRect 则优先原位无缝衔接
@@ -314,6 +334,7 @@ final class OverlayController {
 
     func begin(
         recordingFormat: RecordingFormat? = nil,
+        followMouseAcrossScreens: Bool = true,
         completion: @escaping (Result) -> Void,
         onShown: (() -> Void)? = nil
     ) {
@@ -347,48 +368,55 @@ final class OverlayController {
         toolbar?.orderOut(nil)
         dismissAll()
         frozenImages.removeAll()
-        // 智能框选：清掉上一轮视觉探测任务，重新租用 AX 探测会话
-        smartVisionTask?.cancel()
-        smartVisionTask = nil
+        // 智能框选：重新租用 AX 探测会话
         beginSmartSessionIfNeeded()
         // 立刻注册会话级 Carbon Esc 热键：即使 macOS 14+ 暂未授予激活态，Esc 也能 0ms 可靠退出
         registerOverlayEscapeHotKey()
 
+        if followMouseAcrossScreens {
+            isCursorScreenFollowEnabled = true
+            installCursorScreenFollowMonitor()
+        }
+
         // 仅锁定鼠标当前所在屏幕（不覆盖另一块外接/内建屏，冻结耗时也减半）
         // 注意：不再在 captureDisplay 之前同步调用 NSApp.activate()，消除首次冷启动 ViewBridgeAuxiliary 35ms 抢跑阻塞
-        let targetScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
+        let targetScreen = DisplayRegistry.screenAtMouse()
 
         // 冻结优先：窗口先不上屏（此刻若有窗口会被自己拍进去），拍完立刻上屏（零 sleep 门闩）
         let epoch = overlaySessionEpoch
         Task { [weak self] in
             guard let self else { return }
             let start = DispatchTime.now()
-            var frames: [CGDirectDisplayID: CGImage] = [:]
-            if let screen = targetScreen, let displayID = DisplayRegistry.displayID(of: screen) {
-                do {
-                    let image = try await SCKCapture.shared.captureDisplay(displayID: displayID)
-                    frames[displayID] = image
-                } catch {
-                    Log.error(.capture, "freeze.fail", [
-                        "display": "\(displayID)", "err": "\(error)",
-                    ])
-                }
+            if let screen = targetScreen {
+                _ = await self.ensureFrozenImage(for: screen, epoch: epoch)
             }
             // 若用户在冻结几十毫秒内已按 Esc 取消，直接丢弃，绝不迟到弹窗
             guard epoch == self.overlaySessionEpoch else { return }
-            self.frozenImages = frames
+            if SettingsWindowController.shared.isVisible,
+               let settingsScreen = SettingsWindowController.shared.window?.screen,
+               let settingsID = DisplayRegistry.displayID(of: settingsScreen),
+               settingsID != targetScreen.flatMap({ DisplayRegistry.displayID(of: $0) }) {
+                _ = await self.ensureFrozenImage(for: settingsScreen, epoch: epoch)
+                guard epoch == self.overlaySessionEpoch else { return }
+            }
             // 冻结已完成：设置窗（若开着）已被拍进冻结图。现在让它退场，
             // 避免 live 窗口浮在即将上屏的覆盖层上（见 begin 顶部用户裁定）。
             if SettingsWindowController.shared.isVisible {
                 SettingsWindowController.shared.orderOutForCapture()
             }
+            let presentScreen = (followMouseAcrossScreens
+                ? DisplayRegistry.screenAtMouse(preferring: targetScreen)
+                : targetScreen) ?? targetScreen
+            if let presentScreen,
+               DisplayRegistry.displayID(of: presentScreen) != targetScreen.flatMap({ DisplayRegistry.displayID(of: $0) }) {
+                _ = await self.ensureFrozenImage(for: presentScreen, epoch: epoch)
+                guard epoch == self.overlaySessionEpoch else { return }
+            }
             let freezeMs = Int(
                 Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
             )
-            if let screen = targetScreen {
-                self.showOverlayWindow(on: screen)
+            if let presentScreen {
+                self.activateOverlayWindow(on: presentScreen, replacing: self.windows)
             }
             let elapsedMs = Int(
                 Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
@@ -397,25 +425,50 @@ final class OverlayController {
                 "screens": "1/\(NSScreen.screens.count)",
                 "ms": "\(elapsedMs)",
                 "freezeMs": "\(freezeMs)",
-                "frozen": "\(frames.count)",
+                "frozen": "\(self.frozenImages.count)",
             ])
             onShown?()
+
+            guard followMouseAcrossScreens else { return }
+            let presentID = presentScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+            for sibling in NSScreen.screens {
+                guard epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else { break }
+                guard let siblingID = DisplayRegistry.displayID(of: sibling), siblingID != presentID else {
+                    continue
+                }
+                guard let frozen = await self.ensureFrozenImage(for: sibling, epoch: epoch) else {
+                    continue
+                }
+                guard epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else { break }
+                let warmWin = self.sessionOverlayWindow(for: sibling)
+                warmWin.installFrozenImage(frozen)
+                self.startSmartVisionDetectionIfNeeded(frozen: frozen, screen: sibling, window: warmWin)
+            }
         }
     }
 
     /// 已处于选区态时再次按下区域截图热键：
-    /// - 若光标已移至另一台显示器，自动切到光标当前屏重冻并展示；
+    /// - 若光标已移至另一台显示器，优先走跨屏跟随秒切，否则自动切到光标当前屏重冻并展示；
     /// - 若仍在当前屏，立刻把覆盖层提到最前并刷新光标位置、十字准星与放大镜。
     func refocusOrSwitchScreenForCapture() {
-        guard editorSession == nil, scrollController == nil else { return }
-        let targetScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-        if let targetScreen, let existing = windows.first, existing.owningScreen != targetScreen,
-           let savedCompletion = completion {
-            Log.event(.overlay, "overlay.switchScreen")
-            begin(completion: savedCompletion)
+        guard editorSession == nil,
+              scrollController == nil,
+              recordingPhase == nil,
+              !isRecordingCountdownActive else {
             return
+        }
+        let targetScreen = DisplayRegistry.screenAtMouse(preferring: windows.first?.owningScreen)
+        if let targetScreen, let existing = windows.first,
+           DisplayRegistry.displayID(of: existing.owningScreen) != DisplayRegistry.displayID(of: targetScreen) {
+            if canFollowCursorAcrossScreens {
+                syncOverlayToMouseScreenIfNeeded()
+                return
+            }
+            if let savedCompletion = completion {
+                Log.event(.overlay, "overlay.switchScreen")
+                begin(recordingFormat: pendingRecordingFormat, completion: savedCompletion)
+                return
+            }
         }
         for win in windows {
             win.orderFrontRegardless()
@@ -425,25 +478,184 @@ final class OverlayController {
         Log.event(.overlay, "overlay.refocus")
     }
 
-    /// 上屏：仅在鼠标所在屏复用覆盖窗并挂载 GPU 冻结帧（其余屏幕完全不打扰）
-    ///
-    /// 智能框选纪律：**视觉探测绝不阻塞上屏**——冻结帧挂载后立刻 orderFront（0ms 可用），
-    /// 文本行/识别区域由 startSmartVisionDetection 异步回填（先文本行再区域，各带代际校验）。
-    private func showOverlayWindow(on targetScreen: NSScreen) {
-        let window = acquireOverlayWindow(for: targetScreen)
+    /// 按显示器去重采集冻结帧（防快速甩鼠重复屏捕）
+    private func ensureFrozenImage(for screen: NSScreen, epoch: Int) async -> CGImage? {
+        guard epoch == overlaySessionEpoch,
+              let displayID = DisplayRegistry.displayID(of: screen) else {
+            return nil
+        }
+        if let cached = frozenImages[displayID] {
+            return cached
+        }
+        if let inflight = displayCaptureTasks[displayID] {
+            return await inflight.value
+        }
+        let task = Task<CGImage?, Never> {
+            do {
+                return try await SCKCapture.shared.captureDisplay(displayID: displayID)
+            } catch {
+                Log.error(.capture, "freeze.fail", [
+                    "display": "\(displayID)", "err": "\(error)",
+                ])
+                return nil
+            }
+        }
+        displayCaptureTasks[displayID] = task
+        let image = await task.value
+        if epoch == overlaySessionEpoch {
+            displayCaptureTasks[displayID] = nil
+        }
+        guard epoch == overlaySessionEpoch, let image else {
+            return nil
+        }
+        frozenImages[displayID] = image
+        return image
+    }
+
+    private var canFollowCursorAcrossScreens: Bool {
+        guard isCursorScreenFollowEnabled,
+              editorSession == nil,
+              scrollController == nil,
+              !isScrollComposing,
+              recordingPhase == nil,
+              !isRecordingCountdownActive,
+              NSEvent.pressedMouseButtons == 0 else {
+            return false
+        }
+        return windows.allSatisfy { $0.overlayView.isWaitingForDrag }
+    }
+
+    private func installCursorScreenFollowMonitor() {
+        removeCursorScreenFollowMonitors()
+        let mask: NSEvent.EventTypeMask = [.mouseMoved, .mouseEntered, .mouseExited]
+        cursorMoveGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncOverlayToMouseScreenIfNeeded()
+            }
+        }
+        cursorMoveLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            MainActor.assumeIsolated {
+                self?.syncOverlayToMouseScreenIfNeeded()
+            }
+            return event
+        }
+        // 60Hz 零权限坐标心跳兜底（仅在选区等待态存活 1~3 秒，起拖/进编辑/Esc 即刻销毁）：
+        // 覆盖副屏空桌面或未订阅 mouseMoved 的窗口在无「输入监控」权限时不派发全局 mouseMoved 的盲区。
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncOverlayToMouseScreenIfNeeded()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cursorFollowTimer = timer
+    }
+
+    private func stopCursorScreenFollow() {
+        isCursorScreenFollowEnabled = false
+        switchingTargetDisplayID = nil
+        removeCursorScreenFollowMonitors()
+    }
+
+    private func removeCursorScreenFollowMonitors() {
+        cursorFollowTimer?.invalidate()
+        cursorFollowTimer = nil
+        if let monitor = cursorMoveGlobalMonitor {
+            NSEvent.removeMonitor(monitor)
+            cursorMoveGlobalMonitor = nil
+        }
+        if let local = cursorMoveLocalMonitor {
+            NSEvent.removeMonitor(local)
+            cursorMoveLocalMonitor = nil
+        }
+    }
+
+    func handleOverlayMouseExited() {
+        syncOverlayToMouseScreenIfNeeded()
+        DispatchQueue.main.async { [weak self] in
+            self?.syncOverlayToMouseScreenIfNeeded()
+        }
+    }
+
+    private func syncOverlayToMouseScreenIfNeeded() {
+        guard canFollowCursorAcrossScreens, let currentWin = windows.first else { return }
+        let currentScreen = currentWin.owningScreen
+        // 屏内高频移动零分配快路径（4 次浮点比较即返，不触碰 NSScreen.screens）
+        let mouse = NSEvent.mouseLocation
+        let curFrame = currentScreen.frame
+        if mouse.x >= curFrame.minX, mouse.x < curFrame.maxX,
+           mouse.y > curFrame.minY, mouse.y <= curFrame.maxY {
+            switchingTargetDisplayID = nil
+            return
+        }
+        guard let targetScreen = DisplayRegistry.screenAtMouse(preferring: currentScreen),
+              let targetID = DisplayRegistry.displayID(of: targetScreen) else {
+            return
+        }
+        let currentID = DisplayRegistry.displayID(of: currentScreen)
+        guard targetID != currentID else {
+            switchingTargetDisplayID = nil
+            return
+        }
+
+        if frozenImages[targetID] != nil {
+            switchingTargetDisplayID = nil
+            activateOverlayWindow(on: targetScreen, replacing: windows)
+            Log.event(.overlay, "overlay.followScreen", [
+                "from": "\(currentID ?? 0)",
+                "to": "\(targetID)",
+                "mode": "cached",
+            ])
+            return
+        }
+
+        guard switchingTargetDisplayID != targetID else { return }
+        switchingTargetDisplayID = targetID
+        let epoch = overlaySessionEpoch
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.ensureFrozenImage(for: targetScreen, epoch: epoch)
+            if self.switchingTargetDisplayID == targetID {
+                self.switchingTargetDisplayID = nil
+            }
+            guard epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else { return }
+            let latestScreen = DisplayRegistry.screenAtMouse()
+            let latestID = latestScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+            if latestID == targetID {
+                self.activateOverlayWindow(on: targetScreen, replacing: self.windows)
+                Log.event(.overlay, "overlay.followScreen", [
+                    "from": "\(currentID ?? 0)",
+                    "to": "\(targetID)",
+                    "mode": "async",
+                ])
+            } else {
+                self.syncOverlayToMouseScreenIfNeeded()
+            }
+        }
+    }
+
+    /// 激活目标屏覆盖窗并挂起旧屏覆盖窗：先让新窗上屏接管 key 焦点，再撤旧窗，保证 accessory App 焦点不断流
+    private func activateOverlayWindow(on targetScreen: NSScreen, replacing oldWindows: [OverlayWindow]) {
+        let newWin = sessionOverlayWindow(for: targetScreen)
         var frozenForVision: CGImage?
         if let displayID = DisplayRegistry.displayID(of: targetScreen),
            let frozen = frozenImages[displayID] {
-            window.installFrozenImage(frozen)
+            newWin.installFrozenImage(frozen)
             frozenForVision = frozen
         }
-        window.orderFrontRegardless()
-        windows.append(window)
+        newWin.orderFrontRegardless()
         ensureActivation(reason: "overlay.show")
-        window.makeKey()
-        window.syncInitialCursor()
+        newWin.makeKey()
+        _ = newWin.makeFirstResponder(newWin.overlayView)
+        newWin.syncInitialCursor()
+
+        for old in oldWindows where old !== newWin {
+            old.parkForScreenSwitch()
+            old.orderOut(nil)
+        }
+        windows = [newWin]
+
         if let frozen = frozenForVision {
-            startSmartVisionDetection(frozen: frozen, screen: targetScreen, window: window)
+            startSmartVisionDetectionIfNeeded(frozen: frozen, screen: targetScreen, window: newWin)
         }
     }
 
@@ -467,13 +679,17 @@ final class OverlayController {
     /// ② 再识别区域（控件/区域/视觉块）
     /// ③ 最后表格结构（单元格/行/列；有识别区域才有意义，故仅在非空时触发）
     /// 每次回调都要过 `epoch == overlaySessionEpoch` 与取消校验，杜绝上一会话的迟到结果污染新会话。
-    private func startSmartVisionDetection(frozen: CGImage, screen: NSScreen, window: OverlayWindow) {
-        smartVisionTask?.cancel()
-        smartVisionTask = nil
-        guard let detector = AppCoordinatorShared.deps?.smartVisionDetector else { return }
+    private func startSmartVisionDetectionIfNeeded(frozen: CGImage, screen: NSScreen, window: OverlayWindow) {
+        guard let displayID = DisplayRegistry.displayID(of: screen),
+              !startedSmartVisionDisplays.contains(displayID),
+              let detector = AppCoordinatorShared.deps?.smartVisionDetector else {
+            return
+        }
+        startedSmartVisionDisplays.insert(displayID)
+        smartVisionTasks[displayID]?.cancel()
         let epoch = overlaySessionEpoch
         let screenFrame = screen.frame
-        smartVisionTask = Task { [weak self, weak window] in
+        smartVisionTasks[displayID] = Task { [weak self, weak window] in
             let textLines = await detector.detectTextLines(in: frozen, screenFrame: screenFrame)
             guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
             window?.updateSmartVisionTextLines(textLines)
@@ -510,9 +726,8 @@ final class OverlayController {
 
     /// 全屏截图入口（⌘⇧S / 托盘「截取全屏」）：覆盖层一出现就命中鼠标所在显示器整屏
     func beginFullScreen(completion: @escaping (Result) -> Void) {
-        let mouse = NSEvent.mouseLocation
-        let target = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
-        begin(completion: completion) { [weak self] in
+        let target = DisplayRegistry.screenAtMouse()
+        begin(followMouseAcrossScreens: false, completion: completion) { [weak self] in
             guard let self, let target else { return }
             for window in self.windows where window.owningScreen == target {
                 window.pickFullDisplay()
@@ -537,10 +752,9 @@ final class OverlayController {
         overlaySessionEpoch += 1
         let endEpoch = overlaySessionEpoch
         unregisterOverlayEscapeHotKey()
-        smartVisionTask?.cancel()
-        smartVisionTask = nil
         endSmartSessionIfNeeded()
         dismissAll()
+        frozenImages.removeAll()
         editorSession = nil
         pendingRecordingFormat = nil
         // 保留 toolbar 实例供下次 0ms 复用（仅执行退场隐藏，不再 nil 销毁重建）
@@ -573,6 +787,7 @@ final class OverlayController {
     private func restoreFocusRobust() {
         // 延后窗口内若用户已手动切换 App，不打扰（frontmost 已不是自己）
         guard NSApp.isActive else { return }
+        if NSApp.keyWindow is PinWindow { return }
         // 病例（hadPrev=true prevAlive=false 二报）：记录的前台 App 引用已失效
         // （TUI 重启/pid 复用）——失效时回落「当前」frontmost（Snapcut 退激活
         // 后它就是正主），而不是直接 deactivate 吞掉焦点
@@ -730,19 +945,36 @@ final class OverlayController {
     }
 
     private func dismissAll() {
-        smartVisionTask?.cancel()
-        smartVisionTask = nil
+        stopCursorScreenFollow()
+        for (_, task) in displayCaptureTasks {
+            task.cancel()
+        }
+        displayCaptureTasks.removeAll()
+        for (_, task) in smartVisionTasks {
+            task.cancel()
+        }
+        smartVisionTasks.removeAll()
+        startedSmartVisionDisplays.removeAll()
         endSmartSessionIfNeeded()
         for window in windows {
             window.orderOut(nil)
             let isPooled = windowPool.values.contains { $0 === window }
-            if isPooled {
-                window.prepareForReuse(screen: window.owningScreen)
-            } else {
+            if !isPooled {
                 window.close()
             }
         }
         windows.removeAll()
+        let activeIDs = Set(NSScreen.screens.compactMap { DisplayRegistry.displayID(of: $0) })
+        for displayID in Array(windowPool.keys) {
+            guard let pooled = windowPool[displayID] else { continue }
+            pooled.orderOut(nil)
+            if activeIDs.contains(displayID), let currentScreen = DisplayRegistry.screen(forDisplayID: displayID) {
+                pooled.prepareForReuse(screen: currentScreen)
+            } else {
+                pooled.close()
+                windowPool.removeValue(forKey: displayID)
+            }
+        }
         selectionScreen = nil
         selectionRectGlobal = nil
     }
@@ -766,6 +998,7 @@ final class OverlayController {
 
     /// 松手确认：冻结底图并进入编辑态（若从录屏/GIF 入口触发则直接进入录制准备态）
     func didSelect(rect: CGRect, on screen: NSScreen, windowID: CGWindowID? = nil) {
+        stopCursorScreenFollow()
         selectionScreen = screen
         selectionRectGlobal = rect
         let px = CoordinateConverter.pixelRect(selection: rect, onScreen: screen)
@@ -893,6 +1126,7 @@ final class OverlayController {
     // MARK: - 编辑态
 
     private func enterEditor(base: CGImage, selection: CGRect, screen: NSScreen) {
+        stopCursorScreenFollow()
         // 进编辑态后不再需要 AX 探测：立刻释放会话租约（不让目标 App 一直挂 AX 激活状态）
         endSmartSessionIfNeeded()
         // 幂等清理（病例 2026-11-16：enter.fromScroll 在 compose 回退链被调两次
@@ -1235,10 +1469,15 @@ final class OverlayController {
         let image = session.renderFinalImage()
         let rect = toolbarAnchorRectGlobal(for: session)
         AppCoordinatorShared.deps?.history.record(image, metadata: makeHistoryMetadata(for: session))
-        AppCoordinatorShared.deps?.pinning.pin(image, atGlobalRect: rect)
+        PinWindowController.recordExternalFrontmostApp(previousApp)
+        let pinned = PinWindowController.pin(image, atGlobalRect: rect, on: session.screen)
         CaptureSoundPlayer.play()
         Log.event(.pin, "pin.wire", ["pxW": "\(image.width)", "pxH": "\(image.height)"])
-        perform(action: .cancel)   // 贴图后结束截图会话（图像已经在屏幕上）
+        let completion = self.completion
+        end(restorePreviousApp: false)
+        self.completion = nil
+        completion?(.cancelled)
+        pinned.focusWindow()
     }
 
     // MARK: - 智能框选 · 悬停直达（O 取字 / P 贴图，不进编辑态）
@@ -1278,6 +1517,7 @@ final class OverlayController {
 
     /// 悬停智能框按贴图键：0ms 裁冻结帧 → 立刻收起遮罩 → 贴图上屏（不进编辑态、不闪工具栏）
     func performSmartDirectPin(rect: CGRect, on screen: NSScreen, windowID: CGWindowID?) {
+        stopCursorScreenFollow()
         Log.event(.overlay, "overlay.smart.directPin", [
             "rect": "\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))",
             "windowID": windowID.map(String.init) ?? "none",
@@ -1301,10 +1541,11 @@ final class OverlayController {
     }
 
     private func finishSmartDirectPin(image: CGImage, rect: CGRect, on screen: NSScreen) {
+        PinWindowController.recordExternalFrontmostApp(previousApp)
         let completion = self.completion
         // 先裁图已完成，这里放心收遮罩；焦点暂不切走（贴图要立刻上屏，且避免闪切）
         end(restorePreviousApp: false)
-        PinWindowController.pin(image, atGlobalRect: rect, on: screen)
+        let pinned = PinWindowController.pin(image, atGlobalRect: rect, on: screen)
         CaptureSoundPlayer.play()
         AppCoordinatorShared.deps?.history.record(
             image, metadata: makeSmartDirectHistoryMetadata(for: image, rect: rect)
@@ -1314,13 +1555,14 @@ final class OverlayController {
         ])
         self.completion = nil
         completion?(.cancelled)   // 唯一出口：AppCoordinator 靠它回到 .idle
-        // 贴图窗口（borderless）不接键盘：把焦点还给原 App，用户不必手动点回去
-        restoreFocusRobust()
+        // 贴图上屏后直接持有 key 焦点以即时响应 ⌘W / Esc / T / E / ⌘C，关闭贴图后再自动归还给 lastExternalApp
+        pinned.focusWindow()
     }
 
     /// 悬停智能框按取字键：0ms 裁冻结帧 → 立刻收遮罩（用户立刻看到原画面）
     /// → 异步结构化识别 → 浮层锚在候选旁；浮层关闭后再把焦点还给原 App
     func performSmartDirectOCR(rect: CGRect, on screen: NSScreen, windowID: CGWindowID?) {
+        stopCursorScreenFollow()
         Log.event(.overlay, "overlay.smart.directOCR", [
             "rect": "\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))",
             "windowID": windowID.map(String.init) ?? "none",
@@ -2033,7 +2275,11 @@ final class OverlayController {
         let settings = AppCoordinatorShared.coordinator?.settings ?? .defaultSettings
         let pinRect = sessionPinRect() ?? .zero
         let completion = self.completion
-        end()
+        let shouldPin = settings.afterCapture == .pin
+        if shouldPin {
+            PinWindowController.recordExternalFrontmostApp(previousApp)
+        }
+        end(restorePreviousApp: !shouldPin)
         self.completion = nil
         switch settings.afterCapture {
         case .copy:
@@ -2056,6 +2302,7 @@ final class OverlayController {
             AppCoordinatorShared.deps?.pinning.pin(image, atGlobalRect: pinRect)
             CaptureSoundPlayer.play()
             completion?(.cancelled)
+            PinWindowController.livePins.last?.focusWindow()
         }
     }
 
@@ -2236,6 +2483,7 @@ final class OverlayController {
     }
 
     private func enterRecordingPreparing(format: RecordingFormat, rect: CGRect, screen: NSScreen) {
+        stopCursorScreenFollow()
         // 录屏准备态不再需要智能框选：释放 AX 会话租约
         endSmartSessionIfNeeded()
         teardownRecordingSession()

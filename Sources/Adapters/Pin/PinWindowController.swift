@@ -31,6 +31,15 @@ final class PinWindowController {
     static var livePins: [PinWindowController] { live }
     private(set) static var areAllPinsHidden = false
     static var hasLivePins: Bool { !live.isEmpty }
+    private static weak var lastExternalApp: NSRunningApplication?
+
+    static func recordExternalFrontmostApp(_ app: NSRunningApplication?) {
+        guard let app, !app.isTerminated,
+              app.processIdentifier != NSRunningApplication.current.processIdentifier else {
+            return
+        }
+        lastExternalApp = app
+    }
 
     // MARK: - 状态
 
@@ -324,11 +333,24 @@ final class PinWindowController {
         win.initialFirstResponder = content
     }
 
+    func focusWindow() {
+        guard !Self.areAllPinsHidden, !isHiddenForEditing else { return }
+        if let front = NSWorkspace.shared.frontmostApplication {
+            Self.recordExternalFrontmostApp(front)
+        }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(contentView)
+    }
+
     private func showWindow() {
         window.onKeyEquivalent = { [weak self] event in
             self?.handleKeyEquivalent(event) ?? false
         }
-        window.makeKeyAndOrderFront(nil)
+        window.onClose = { [weak self] in
+            self?.close()
+        }
+        focusWindow()
         // 后台静默分析：用户还没想划词时就把结果备好，按 T 秒开（不抢焦点、不弹 HUD）。
         // 已从剪贴板感知里拿到分析结果的贴图不需要再跑一遍。
         if !liveTextAnalysisFinished {
@@ -475,7 +497,16 @@ final class PinWindowController {
             nudgeOpacity(by: Self.opacityNudgeStep)
             return true
         }
+        let isW = keyCode == kVK_ANSI_W || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if mods == [.command, .shift], isW {
+            closeCurrentGroup()
+            return true
+        }
         guard mods == .command else { return false }
+        if isW {
+            close()
+            return true
+        }
         switch keyCode {
         case kVK_ANSI_C:
             if isLiveTextActive, contentView.copySelectedLiveText() {
@@ -976,7 +1007,36 @@ final class PinWindowController {
 
     // MARK: - 关闭
 
+    @discardableResult
+    static func handleActiveCloseShortcut(closeGroup: Bool) -> Bool {
+        guard NSApp.isActive, !areAllPinsHidden else { return false }
+        if let keyPin = live.first(where: { $0.window === NSApp.keyWindow && !$0.isHiddenForEditing }) {
+            if closeGroup { keyPin.closeCurrentGroup() } else { keyPin.close() }
+            return true
+        }
+        // 当 Snapcut 处于激活态但 keyWindow 为空（或为不可见保活窗/拼贴组壳层）时，优先关闭光标所在贴图，否则关闭最上层可见贴图
+        let hasOtherVisibleKeyWindow = NSApp.windows.contains {
+            $0.isVisible && $0.canBecomeKey && $0 === NSApp.keyWindow
+                && !($0 is PinWindow) && !($0 is GroupBorderPanel) && !($0 is GroupBackdropPanel)
+        }
+        guard !hasOtherVisibleKeyWindow else { return false }
+        let mouse = NSEvent.mouseLocation
+        let target = live.last(where: { !$0.isHiddenForEditing && $0.window.isVisible && NSMouseInRect(mouse, $0.window.frame, false) })
+            ?? live.last(where: { !$0.isHiddenForEditing && $0.window.isVisible })
+        guard let target else { return false }
+        if closeGroup { target.closeCurrentGroup() } else { target.close() }
+        return true
+    }
+
     func close() {
+        let currentKey = NSApp.keyWindow
+        let shouldManageFocusAfterClose = NSApp.isActive && (
+            window.isKeyWindow
+                || currentKey == nil
+                || !(currentKey?.isVisible ?? false)
+                || currentKey is GroupBorderPanel
+                || currentKey is GroupBackdropPanel
+        )
         if drag != nil {
             SnapPreviewOverlay.shared.hide(immediate: true)
             drag?.snapPartner?.contentView.setSnapGlow(false)
@@ -995,6 +1055,22 @@ final class PinWindowController {
         window.orderOut(nil)
         PinMagnetRegistry.shared.remove(self)
         Self.remove(self)
+        if shouldManageFocusAfterClose {
+            if !Self.areAllPinsHidden,
+               let next = Self.live.last(where: { !$0.isHiddenForEditing && $0.window.isVisible }) {
+                next.window.makeKeyAndOrderFront(nil)
+                next.window.makeFirstResponder(next.contentView)
+            } else if !NSApp.windows.contains(where: {
+                $0.isVisible && $0.canBecomeKey
+                    && !($0 is GroupBorderPanel) && !($0 is GroupBackdropPanel)
+            }) {
+                if let prev = Self.lastExternalApp, !prev.isTerminated {
+                    _ = prev.activate()
+                } else {
+                    NSApp.deactivate()
+                }
+            }
+        }
         Log.event(Self.logCategory, "pin.close", ["count": "\(Self.live.count)"])
     }
 

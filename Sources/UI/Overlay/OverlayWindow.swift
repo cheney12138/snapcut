@@ -68,6 +68,20 @@ final class OverlayWindow: NSWindow {
         makeFirstResponder(overlayView)
     }
 
+    /// 同一会话内切屏激活时同步窗口几何（保留已预热的冻结底图与智能框选缓存）
+    func syncScreenGeometry(_ screen: NSScreen) {
+        owningScreen = screen
+        if frame != screen.frame {
+            setFrame(screen.frame, display: false)
+        }
+        ignoresMouseEvents = false
+    }
+
+    /// 同一截图会话内光标移去其他屏时挂起本屏窗口：保留冻结底图、采样器与视觉框选缓存，仅清理瞬态悬停与起拖状态
+    func parkForScreenSwitch() {
+        overlayView.parkForScreenSwitch()
+    }
+
     /// 窗口层事件总闸 + 起拖兜底（用户病例 2026-11-16 三报「唤起后没立马框选」）
     /// 根因（日志钉死）：mouseDown 落在 keyWin=false 的窗上（key 尚未稳定/
     /// 光标屏判定竞速）——AppKit 丢弃非 key 窗的 down 到 responder，但拖拽
@@ -153,8 +167,13 @@ final class OverlayWindow: NSWindow {
         overlayView.clearScrollBottomReached()
     }
 
-    /// 安装冻结帧（GPU CALayer 托管，零每帧 CPU 重绘）
+    /// 安装冻结帧（GPU CALayer 托管，零每帧 CPU 重绘；同一张图且底层已挂载时幂等跳过，避免冲掉已解码的放大镜采样器）
     func installFrozenImage(_ image: CGImage) {
+        if overlayView.hasInstalledFrozenImage(image),
+           frozenBackdropView.layer?.contents != nil,
+           !frozenBackdropView.isHidden {
+            return
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         frozenBackdropView.layer?.contents = image
@@ -333,11 +352,24 @@ final class OverlayView: NSView {
     /// 只有「唤起截图那一屏」显示轻提示（多屏时不在每块屏都糊一条）
     private var axHintHostFrame: CGRect?
 
+    /// 是否处于纯选区等待态（未开始拖选、非滚动/录制态）
+    var isWaitingForDrag: Bool {
+        phase == .waitingForDrag && !scrollMode && recordingMode == .none
+    }
+
+    func hasInstalledFrozenImage(_ image: CGImage) -> Bool {
+        frozenImage === image
+    }
+
+    private var hostScreen: NSScreen? {
+        (window as? OverlayWindow)?.owningScreen ?? window?.screen
+    }
+
     /// 未授权 + 用户没关过 + 选区悬停态（不打扰滚动/录制）才显示
     private var shouldShowAXHint: Bool {
         guard phase == .waitingForDrag, !scrollMode, recordingMode == .none else { return false }
         guard !axHintDismissed else { return false }
-        guard let host = axHintHostFrame, window?.screen?.frame == host else { return false }
+        guard let host = axHintHostFrame, hostScreen?.frame == host else { return false }
         return !axTrusted
     }
 
@@ -358,9 +390,7 @@ final class OverlayView: NSView {
         axTrusted = AccessibilityPermission.isTrusted()
         axHintDismissed = UserDefaults.standard.bool(forKey: Self.axHintDismissedKey)
         // 新建窗（非池化路径）也要能显示提示条：按当前光标所在屏定屏
-        axHintHostFrame = NSScreen.screens
-            .first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }?
-            .frame
+        axHintHostFrame = DisplayRegistry.screenAtMouse()?.frame
     }
 
     @available(*, unavailable)
@@ -418,9 +448,7 @@ final class OverlayView: NSView {
         axTrusted = AccessibilityPermission.isTrusted()
         axHintDismissed = UserDefaults.standard.bool(forKey: Self.axHintDismissedKey)
         // 只在这一屏显示：按唤起时的光标位置定屏（与 OverlayController 选屏口径一致）
-        axHintHostFrame = NSScreen.screens
-            .first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }?
-            .frame
+        axHintHostFrame = DisplayRegistry.screenAtMouse()?.frame
         axHintBannerRect = nil
         axHintCloseRect = nil
         axHintHovered = false
@@ -619,16 +647,26 @@ final class OverlayView: NSView {
     /// 上屏首帧即按当前全局鼠标位置对齐 cursorLocal、悬停高亮与十字准星，避免首帧放大镜停在 (0,0) 且光标仍是箭头
     func syncInitialCursor() {
         guard let win = window, phase == .waitingForDrag else { return }
+        let screenFrame = hostScreen?.frame ?? win.frame
+        axHintHostFrame = screenFrame
         let mouse = NSEvent.mouseLocation
         let local = CGPoint(
-            x: min(max(mouse.x - win.frame.minX, 0), bounds.width),
-            y: min(max(win.frame.maxY - mouse.y, 0), bounds.height)
+            x: min(max(mouse.x - screenFrame.minX, 0), bounds.width),
+            y: min(max(screenFrame.maxY - mouse.y, 0), bounds.height)
         )
         cursorLocal = local
         updateHover(at: local, force: true)
         win.invalidateCursorRects(for: self)
         NSCursor.crosshair.set()
         needsDisplay = true
+    }
+
+    /// 跨屏切换挂起本屏视图：保留冻结帧、采样器与视觉检测缓存，只清理瞬态悬停与起拖状态
+    func parkForScreenSwitch() {
+        phase = .waitingForDrag
+        selectionLocal = .zero
+        axHintHovered = false
+        clearHover()
     }
 
     // MARK: - 悬停跟踪（窗口高亮）
@@ -1133,8 +1171,12 @@ final class OverlayView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        guard hoveredLocalRect != nil || !smartStack.isEmpty else { return }
-        clearHover()
+        if hoveredLocalRect != nil || !smartStack.isEmpty || edgeFullScreenHover {
+            clearHover()
+        }
+        if isWaitingForDrag {
+            controller.handleOverlayMouseExited()
+        }
     }
 
     // MARK: - 智能框选（实时候选栈 / 滚轮切层）

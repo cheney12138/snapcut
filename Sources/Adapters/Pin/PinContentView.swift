@@ -561,6 +561,15 @@ final class PinContentView: NSView {
             return
         }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isW = keyCode == kVK_ANSI_W || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if mods == .command, isW {
+            controller?.close()
+            return
+        }
+        if mods == [.command, .shift], isW {
+            controller?.closeCurrentGroup()
+            return
+        }
         if mods.isEmpty {
             switch keyCode {
             case kVK_ANSI_T:
@@ -619,10 +628,14 @@ final class PinContentView: NSView {
         if controller?.inGroup == true {
             items.append(NSMenuItem.separator())
             items.append(NSMenuItem(title: "拆分拼贴组", action: #selector(menuUngroup), keyEquivalent: ""))
-            items.append(NSMenuItem(title: "关闭整组", action: #selector(menuCloseGroup), keyEquivalent: ""))
+            let closeGroupItem = NSMenuItem(title: "关闭整组", action: #selector(menuCloseGroup), keyEquivalent: "w")
+            closeGroupItem.keyEquivalentModifierMask = [.command, .shift]
+            items.append(closeGroupItem)
         }
         items.append(NSMenuItem.separator())
-        items.append(NSMenuItem(title: "关闭此贴图", action: #selector(menuClose), keyEquivalent: ""))
+        let closeItem = NSMenuItem(title: "关闭此贴图", action: #selector(menuClose), keyEquivalent: "w")
+        closeItem.keyEquivalentModifierMask = [.command]
+        items.append(closeItem)
         for item in items {
             if !item.isSeparatorItem { item.target = self }
             menu.addItem(item)

@@ -28,6 +28,7 @@ final class AppCoordinator {
     private let hotkeyCenter = CarbonHotKeyCenter.shared
     private let exporter = ExportCoordinator()
     private var overlayController: OverlayController?
+    private var pinKeyLocalMonitor: Any?
 
     /// 用户设置（设置面板写入 UserDefaults，启动时读取；改动需重启生效）
     /// 设置（启动加载 + 面板保存后回写；引导窗/托盘读它显示实际快捷键）
@@ -101,6 +102,7 @@ final class AppCoordinator {
         scheduleSelfTestIfRequested()
         tray.setup(coordinator: self)
         registerCaptureHotkeys()
+        installPinShortcutMonitor()
         presentOnboardingIfNeeded()
         ensureKeepAlive()
         // 坑 33 终极形态：AppKit「StatusBar 0 terminating on removal」——MenuBarExtra
@@ -306,6 +308,38 @@ final class AppCoordinator {
 
     func teardown() {
         hotkeyCenter.teardown()
+        if let monitor = pinKeyLocalMonitor {
+            NSEvent.removeMonitor(monitor)
+            pinKeyLocalMonitor = nil
+        }
+    }
+
+    private func installPinShortcutMonitor() {
+        if let existing = pinKeyLocalMonitor {
+            NSEvent.removeMonitor(existing)
+            pinKeyLocalMonitor = nil
+        }
+        pinKeyLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard mods == .command || mods == [.command, .shift] else { return event }
+            let isW = Int(event.keyCode) == kVK_ANSI_W
+                || event.charactersIgnoringModifiers?.lowercased() == "w"
+            guard isW else { return event }
+            let closeGroup = mods.contains(.shift)
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.state == .idle, NSApp.isActive else { return false }
+                if let border = NSApp.keyWindow as? GroupBorderPanel {
+                    border.onCloseGroup?()
+                    return true
+                }
+                if let backdrop = NSApp.keyWindow as? GroupBackdropPanel {
+                    backdrop.onCloseGroup?()
+                    return true
+                }
+                return PinWindowController.handleActiveCloseShortcut(closeGroup: closeGroup)
+            }
+            return handled ? nil : event
+        }
     }
 
     // MARK: - 截图入口（热键 / 托盘菜单共用）
@@ -981,6 +1015,7 @@ final class AppCoordinator {
                     self.state = .exporting
                     pin.applyEditedImage(image, snapshot: snapshot, hudText: "已更新并复制")
                     pin.setHiddenForEditing(false)
+                    pin.focusWindow()
                     self.exporter.copyToClipboard(image)
                 case .save(let image):
                     outcome = "save"
@@ -991,6 +1026,7 @@ final class AppCoordinator {
                 case .cancelled:
                     outcome = "cancelled"
                     pin.setHiddenForEditing(false)
+                    pin.focusWindow()
                 }
                 Log.event(.app, "pin.edit.finish", ["result": outcome])
             }

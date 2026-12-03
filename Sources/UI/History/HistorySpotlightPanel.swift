@@ -361,7 +361,7 @@ final class HistorySpotlightPanel: NSObject {
 
         let searchIcon = NSImageView()
         searchIcon.image = TBIcon.symbolImage(named: "magnifyingglass", pointSize: 16, weight: .medium, hierarchical: false)
-        searchIcon.contentTintColor = DesignTokens.label2
+        searchIcon.contentTintColor = DesignTokens.hudForeground(0.64)
         searchIcon.translatesAutoresizingMaskIntoConstraints = false
         searchBar.addSubview(searchIcon)
 
@@ -382,11 +382,18 @@ final class HistorySpotlightPanel: NSObject {
         field.cell?.isScrollable = true
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        // 通透 .clear 液态玻璃直接覆盖高密度文字页面时，label3(0.36) 会与底层折射字融在一起；
+        // 提亮至 0.60 中深灰并加一层极柔白色光学背晕（无实体底框），保持玻璃通透同时字迹清晰锐利。
+        let placeholderHalo = NSShadow()
+        placeholderHalo.shadowColor = NSColor.white.withAlphaComponent(0.88)
+        placeholderHalo.shadowBlurRadius = 4.0
+        placeholderHalo.shadowOffset = .zero
         field.placeholderAttributedString = NSAttributedString(
             string: "搜索历史截图文字、应用名或时间…",
             attributes: [
                 .font: NSFont.systemFont(ofSize: 16, weight: .regular),
-                .foregroundColor: DesignTokens.label3,
+                .foregroundColor: DesignTokens.hudForeground(0.60),
+                .shadow: placeholderHalo,
             ]
         )
         field.delegate = self
