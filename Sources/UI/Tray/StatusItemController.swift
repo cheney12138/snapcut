@@ -47,20 +47,22 @@ final class StatusItemController: NSObject {
         let settings = coordinator?.settings ?? AppSettings.defaultSettings
 
         let stopRecItem = NSMenuItem(
-            title: "■ 停止录制",
+            title: "停止录制",
             action: #selector(stopRecording(_:)),
             keyEquivalent: ""
         )
+        stopRecItem.image = Self.symbolIcon("stop.fill", accessibilityDescription: "停止录制")
         stopRecItem.target = self
         stopRecItem.isHidden = true
         self.stopRecordingItem = stopRecItem
         menu.addItem(stopRecItem)
 
         let cancelRecItem = NSMenuItem(
-            title: "✕ 放弃录制",
+            title: "放弃录制",
             action: #selector(cancelRecording(_:)),
             keyEquivalent: ""
         )
+        cancelRecItem.image = Self.symbolIcon("xmark.circle", accessibilityDescription: "放弃录制")
         cancelRecItem.target = self
         cancelRecItem.isHidden = true
         self.cancelRecordingItem = cancelRecItem
@@ -77,6 +79,7 @@ final class StatusItemController: NSObject {
             action: #selector(pinClipboardImage(_:)),
             keyEquivalent: ""
         )
+        clipPinItem.image = Self.symbolIcon("doc.on.clipboard", accessibilityDescription: "贴图剪贴板图片")
         clipPinItem.target = self
         clipPinItem.isHidden = true
         self.clipboardPinItem = clipPinItem
@@ -87,6 +90,7 @@ final class StatusItemController: NSObject {
             action: #selector(ocrClipboardImage(_:)),
             keyEquivalent: ""
         )
+        clipOCRItem.image = Self.symbolIcon("text.viewfinder", accessibilityDescription: "识别剪贴板图片文字")
         clipOCRItem.target = self
         clipOCRItem.isHidden = true
         self.clipboardOCRItem = clipOCRItem
@@ -102,6 +106,7 @@ final class StatusItemController: NSObject {
             action: #selector(captureRegion(_:)),
             keyEquivalent: ""
         )
+        captureItem.image = Self.symbolIcon("viewfinder", accessibilityDescription: "截取区域")
         captureItem.target = self
         self.captureItem = captureItem
         menu.addItem(captureItem)
@@ -111,6 +116,7 @@ final class StatusItemController: NSObject {
             action: #selector(captureFullScreen(_:)),
             keyEquivalent: ""
         )
+        fullScreenItem.image = Self.symbolIcon("rectangle.inset.filled", accessibilityDescription: "截取全屏")
         fullScreenItem.target = self
         self.fullScreenItem = fullScreenItem
         menu.addItem(fullScreenItem)
@@ -120,6 +126,7 @@ final class StatusItemController: NSObject {
             action: #selector(recordVideo(_:)),
             keyEquivalent: ""
         )
+        recordVideoItem.image = Self.symbolIcon("video", accessibilityDescription: "录制视频")
         recordVideoItem.target = self
         self.recordVideoItem = recordVideoItem
         menu.addItem(recordVideoItem)
@@ -129,18 +136,10 @@ final class StatusItemController: NSObject {
             action: #selector(recordGIF(_:)),
             keyEquivalent: ""
         )
+        recordGIFItem.image = Self.symbolIcon("play.square.stack", accessibilityDescription: "录制 GIF")
         recordGIFItem.target = self
         self.recordGIFItem = recordGIFItem
         menu.addItem(recordGIFItem)
-
-        let historySpotlightItem = NSMenuItem(
-            title: "搜索视觉记忆  \(HotkeySpec.display(settings.hotkeyHistorySpotlight))",
-            action: #selector(openHistorySpotlight(_:)),
-            keyEquivalent: ""
-        )
-        historySpotlightItem.target = self
-        self.historySpotlightItem = historySpotlightItem
-        menu.addItem(historySpotlightItem)
 
         menu.addItem(.separator())
 
@@ -149,19 +148,32 @@ final class StatusItemController: NSObject {
             action: #selector(captureDelayed(_:)),
             keyEquivalent: ""
         )
+        delayItem.image = Self.symbolIcon("timer", accessibilityDescription: "延时 3 秒截图")
         delayItem.target = self
         menu.addItem(delayItem)
+
+        let historySpotlightItem = NSMenuItem(
+            title: "搜索视觉记忆  \(HotkeySpec.display(settings.hotkeyHistorySpotlight))",
+            action: #selector(openHistorySpotlight(_:)),
+            keyEquivalent: ""
+        )
+        historySpotlightItem.image = Self.symbolIcon("clock.arrow.circlepath", accessibilityDescription: "搜索视觉记忆")
+        historySpotlightItem.target = self
+        self.historySpotlightItem = historySpotlightItem
+        menu.addItem(historySpotlightItem)
+
+        menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(
             title: "设置…",
             action: #selector(openSettings(_:)),
             keyEquivalent: ","
         )
+        settingsItem.image = Self.symbolIcon("gearshape", accessibilityDescription: "设置")
         settingsItem.keyEquivalentModifierMask = [.command]
         settingsItem.target = self
         menu.addItem(settingsItem)
 
-        menu.addItem(.separator())
         // 与 SwiftUI 菜单栏版本保持同一语义（两处动作必须一致，否则 ⌥⌘H 兜底菜单
         // 会少一项功能）
         let updateItem = NSMenuItem(
@@ -169,6 +181,7 @@ final class StatusItemController: NSObject {
             action: #selector(checkForUpdates(_:)),
             keyEquivalent: ""
         )
+        updateItem.image = Self.symbolIcon("arrow.triangle.2.circlepath", accessibilityDescription: "检查更新")
         updateItem.target = self
         menu.addItem(updateItem)
 
@@ -178,10 +191,17 @@ final class StatusItemController: NSObject {
             action: #selector(quit(_:)),
             keyEquivalent: "q"
         )
+        quitItem.image = Self.symbolIcon("power", accessibilityDescription: "退出 Snapcut")
         quitItem.target = self
         menu.addItem(quitItem)
         self.rootMenu = menu
         return menu
+    }
+
+    private static func symbolIcon(_ name: String, accessibilityDescription: String?) -> NSImage? {
+        let image = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)
+        image?.isTemplate = true
+        return image
     }
 
     /// 图标被系统隐藏时的替代入口：在光标处弹出同一个菜单（⌥⌘H 触发）

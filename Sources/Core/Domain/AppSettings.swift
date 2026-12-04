@@ -89,7 +89,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
     public var historyAutoCleanDays: HistoryAutoCleanDays
     /// 录屏与 GIF 录制偏好参数（记住上次选择）
     public var recordingOptions: RecordingOptions
-    /// 外部剪贴板图片智能感知（默认 true）
+    /// 外部剪贴板图片智能感知（默认 false）
     ///
     /// 开着时：任何 App 里复制一张「带文字/带二维码」的图片 → Snapcut 主动提示
     /// 「要不要贴图 / 取字」；纯表情包与照片静默跳过（0 打扰）。
@@ -167,7 +167,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         autoIndexHistoryOCR: Bool = true,
         spotlightHotkeys: [String: String] = AppSettings.defaultSpotlightHotkeys,
         recordingOptions: RecordingOptions = RecordingOptions(),
-        smartClipboardImagePrompt: Bool = true,
+        smartClipboardImagePrompt: Bool = false,
         historyAutoCleanDays: HistoryAutoCleanDays = .never
     ) {
         self.afterCapture = afterCapture
@@ -246,8 +246,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
         }
         spotlightHotkeys = mergedSpotlight
         recordingOptions = (try? container.decodeIfPresent(RecordingOptions.self, forKey: .recordingOptions)) ?? RecordingOptions()
-        // 2026-11-28 新增：剪贴板图片智能感知。老存档没有这个 key → 回落 true（新功能默认开）
-        smartClipboardImagePrompt = (try? container.decodeIfPresent(Bool.self, forKey: .smartClipboardImagePrompt)) ?? true
+        // 剪贴板图片智能感知默认关闭（缺失 key 时回落 false）
+        smartClipboardImagePrompt = (try? container.decodeIfPresent(Bool.self, forKey: .smartClipboardImagePrompt)) ?? false
         // 2026-11-28 新增：历史按时间自动清理。老存档没有这个 key → 回落 .never（绝不偷删老用户的历史）
         historyAutoCleanDays = (try? container.decodeIfPresent(HistoryAutoCleanDays.self, forKey: .historyAutoCleanDays)) ?? .never
     }

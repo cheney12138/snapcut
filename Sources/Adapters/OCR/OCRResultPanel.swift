@@ -621,6 +621,12 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
                 self.close()
                 return nil
             }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if mods == .command,
+               (event.keyCode == 13 || event.charactersIgnoringModifiers?.lowercased() == "w") {
+                self.close()
+                return nil
+            }
             if event.modifierFlags.contains(.command),
                event.charactersIgnoringModifiers?.lowercased() == "c" {
                 self.copyCurrentSelectionOrAll(closeAfter: false)

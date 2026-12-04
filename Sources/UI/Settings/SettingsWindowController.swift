@@ -443,10 +443,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         autoIndexOCRSwitch.target = self
         autoIndexOCRSwitch.action = #selector(autoIndexOCRToggled(_:))
 
-        smartClipboardSwitch = GlassSwitch()
-        smartClipboardSwitch.target = self
-        smartClipboardSwitch.action = #selector(smartClipboardToggled(_:))
-
         let historySection = makeSection(
             title: "视觉记忆历史",
             symbol: "clock.arrow.circlepath",
@@ -456,12 +452,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 autoCleanHistoryRow(),
                 manualCleanHistoryRow(),
                 settingRow("后台自动识别文字", subtitle: "为截图建立本地 OCR 索引以便快速搜索", trailing: [autoIndexOCRSwitch]),
-                settingRow(
-                    "外部复制含文字图片时轻提示",
-                    subtitle: "在微信、飞书等软件复制图片后，仅检测到文字或二维码时浮现贴图划词与提取入口",
-                    subtitleLines: 2,
-                    trailing: [smartClipboardSwitch]
-                ),
             ]
         )
 
@@ -469,6 +459,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         notifySwitch = GlassSwitch()
         notifySwitch.target = self
         notifySwitch.action = #selector(notifyToggled(_:))
+        smartClipboardSwitch = GlassSwitch()
+        smartClipboardSwitch.target = self
+        smartClipboardSwitch.action = #selector(smartClipboardToggled(_:))
         soundSwitch = GlassSwitch()
         soundSwitch.target = self
         soundSwitch.action = #selector(soundToggled(_:))
@@ -479,6 +472,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             tint: NSColor(srgbRed: 0.92, green: 0.55, blue: 0.04, alpha: 1),
             rows: [
                 settingRow("复制后显示通知", trailing: [notifySwitch]),
+                settingRow(
+                    "剪贴板复制图片自动识图提示",
+                    subtitle: "在其他 App 复制含文字或二维码的图片时，右下角轻提示贴图划词与取字（默认关闭）",
+                    subtitleLines: 2,
+                    trailing: [smartClipboardSwitch]
+                ),
                 settingRow("截图音效", trailing: [soundSwitch]),
             ]
         )
@@ -1060,6 +1059,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             rows: [permRow, axRow]
         )
 
+        // 问题反馈卡
+        let issueButton = GlassMiniButton(title: "一键 Issue")
+        issueButton.target = self
+        issueButton.action = #selector(openIssueClicked)
+
+        let feedbackSection = makeSection(
+            title: "问题反馈",
+            symbol: "exclamationmark.bubble.fill",
+            tint: DesignTokens.statusWarn,
+            rows: [
+                settingRow(
+                    "一键提交 Issue",
+                    subtitle: "遇到问题或有建议？自动附带版本与系统信息前往 GitHub 反馈",
+                    subtitleLines: 2,
+                    trailing: [issueButton]
+                ),
+            ]
+        )
+
         // 更新卡
         let checkButton = GlassMiniButton(title: "检查更新…")
         checkButton.target = self
@@ -1091,6 +1109,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         installFixedHeaderPage(header: header, sections: [
             heroCard,
             permSection,
+            feedbackSection,
             updateSection,
         ], into: aboutPane)
         refreshPermissionStatus()
@@ -1219,6 +1238,40 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// 用户主动点击「去授权…」才请求（全局纪律：绝不在启动/悬停路径弹系统模态框）
     @objc private func openAccessibilityPermissionSettings() {
         AccessibilityPermission.requestAndOpenSettings()
+    }
+
+    /// 打开 GitHub New Issue 页面并预填环境信息
+    @objc private func openIssueClicked() {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
+        let build = (info?["CFBundleVersion"] as? String) ?? "?"
+        let macOSVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+
+        let body = """
+        ### 问题描述
+
+        ### 复现步骤
+        1. 
+        2. 
+        3. 
+
+        ### 环境信息
+        - Snapcut 版本：v\(version) (\(build))
+        - macOS 版本：\(macOSVersion)
+        - 芯片架构：\(arch)
+        """
+
+        var components = URLComponents(string: "https://github.com/cheney12138/snapcut/issues/new")
+        components?.queryItems = [URLQueryItem(name: "body", value: body)]
+        if let url = components?.url {
+            NSWorkspace.shared.open(url)
+            Log.event(.app, "settings.openIssue", ["ver": version])
+        }
     }
 
     /// 状态胶囊（7pt 圆点 + 11.5pt 文案，22pt 高）。圆点/文案由调用方持引用动态刷新。

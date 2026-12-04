@@ -205,7 +205,13 @@ final class ClipboardImageWatcher {
     static let tickTolerance: TimeInterval = 0.2
 
     /// 总开关（设置页 smartClipboardImagePrompt 的运行时镜像）
-    var isEnabled: Bool = true
+    var isEnabled: Bool = false {
+        didSet {
+            if !isEnabled {
+                cancelProbe()
+            }
+        }
+    }
     /// 忙态来源（截图/录屏/取色等独占交互期间不该弹提示）
     var isBusyProvider: (() -> Bool)?
     /// 检测到「值得打扰」的图片时回调（每次复制最多一次，纯 emoji/照片不回调）

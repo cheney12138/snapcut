@@ -8,6 +8,19 @@ final class OverlayWindow: NSWindow {
     // 无边框窗口默认 canBecomeKey=false，必须显式允许才能接收键盘事件
     override var canBecomeKey: Bool { true }
 
+    override func performClose(_ sender: Any?) {
+        if !overlayView.handleCloseShortcut() {
+            super.performClose(sender)
+        }
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(NSWindow.performClose(_:)) {
+            return true
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
     private(set) var owningScreen: NSScreen
     /// GPU 冻结帧底层视图（CALayer.contents 直接托管 4K CGImage，消除每帧 mouseMoved 33MB CPU 重绘）
     private let frozenBackdropView: NSView
@@ -573,6 +586,10 @@ final class OverlayView: NSView {
         recordingBorderView?.removeFromSuperview()
         recordingBorderView = nil
         needsDisplay = true
+    }
+
+    func handleCloseShortcut() -> Bool {
+        controller.handleSessionCloseShortcut()
     }
 
     /// 退出编辑模式（enterEditor 幂等重入用）：phase 回蒙层态
@@ -2638,11 +2655,17 @@ final class OverlayView: NSView {
 
     // MARK: - 键盘
 
-    /// 优先拦截 ⌘ 组合快捷键（如 ⌘Z 撤销 / ⌘⇧Z 重做 / ⌘S 保存 / ⌘⌥S 快存）：
+    /// 优先拦截 ⌘ 组合快捷键（如 ⌘W 关闭 / ⌘Z 撤销 / ⌘⇧Z 重做 / ⌘S 保存 / ⌘⌥S 快存）：
     /// 使用文字工具触发过 NSTextField 后，macOS 的系统菜单 Edit → Undo 与窗口残留 UndoManager
     /// 会在 keyDown 之前于 performKeyEquivalent 阶段吞掉 ⌘Z；在这里先一步接管，彻底解决回车后 ⌘Z 失效。
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if controller.isScrollComposing { return true }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isW = Int(event.keyCode) == kVK_ANSI_W
+            || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if mods == .command, isW, controller.handleSessionCloseShortcut() {
+            return true
+        }
         // 正在打字时把 ⌘A/⌘C/⌘V/⌘Z 留给文字输入框自己处理
         if textField != nil { return super.performKeyEquivalent(with: event) }
         guard event.modifierFlags.contains(.command) else {

@@ -245,6 +245,44 @@ final class OverlayController {
         perform(action: .cancel)
     }
 
+    /// 会话级 `⌘W` 关闭（标准 macOS 关窗语义：优先关顶层 OCR 浮层，否则直接退出当前选区/编辑/录屏准备/滚动会话）。
+    /// 返回 `true` 表示已接管并消费；返回 `false` 表示当前无活跃可关闭会话（或正在录屏中不误拦）。
+    @discardableResult
+    func handleSessionCloseShortcut() -> Bool {
+        guard !windows.isEmpty || editorSession != nil || scrollController != nil || recordingPhase != nil else {
+            return false
+        }
+        if isScrollComposing {
+            return true
+        }
+        if isRecordingCountdownActive {
+            cancelRecordingSession()
+            return true
+        }
+        if let recordingPhase {
+            switch recordingPhase {
+            case .preparing:
+                cancelRecordingSession()
+                return true
+            case .recording, .paused, .finalizing:
+                return false
+            }
+        }
+        if OCRResultPanel.isPresented {
+            OCRResultPanel.dismissIfPresented()
+            return true
+        }
+        if scrollController != nil {
+            cancelScrollCapture()
+            return true
+        }
+        for window in windows {
+            _ = window.overlayView.cancelActiveTextEditingIfNeeded()
+        }
+        perform(action: .cancel)
+        return true
+    }
+
     /// 从外源图片重开编辑器（toast 点击重开 / 拼贴合并后直接编辑共用）：
     /// 不拍屏（图已有）——若传入原位 `preferredRect` 且完整落在可视区内，直接原位无缝切换为无边框 Apple 标注画布；
     /// 否则按屏幕 backingScale 与可视区居中适配，并弹出一体化 Liquid Glass 工具栏（彻底告别笨重黑标题栏窗）。

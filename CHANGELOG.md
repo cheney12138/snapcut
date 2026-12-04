@@ -5,6 +5,21 @@
 
 ---
 
+## [0.6.1.3] — 2026-12-04（菜单栏控制中心快捷面板、编辑态 `⌘W` 关闭、设置一键 Issue、剪贴板识图默认关闭与静态交互演示页）
+
+### 新增功能 & 体验优化（Added / Changed / Fixed）
+- **菜单栏快捷菜单重设计为 macOS 控制中心风格 `.window` 面板**：
+  - 升级 [SnapcutApp.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/SnapcutApp.swift) 与 [TrayMenu.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/TrayMenu.swift)：采用对齐 [DesignTokens.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/DesignTokens.swift) 的 `300pt` 快捷弹窗，含品牌顶栏（图标 + 版本胶囊 + 「更新」按钮）、场景动态条（录制中 / 未授权 / 剪贴板图片按需浮现）、2×2 高频操作磁贴（截取区域 / 全屏 / 录制视频 / 录制 GIF，带 SF Symbols 与等宽键帽徽章）、次级快捷行与底栏，点击截屏前自动关闭面板防止穿帮；同步为 [StatusItemController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/StatusItemController.swift) `⌥⌘H` 光标兜底菜单补齐 SF Symbols 图标。
+- **编辑态全路径支持 `⌘W` 一键关闭**：
+  - 升级 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift)、[OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift)、[AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift)、[CollageEditorWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/CollageEditor/CollageEditorWindowController.swift) 与 [OCRResultPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/OCR/OCRResultPanel.swift)：截图选区、截图编辑态、贴图原地标注、文字输入中、拼贴编辑器、OCR 浮层以及焦点落在工具栏/浮条时按 `⌘W` 均可立即干净关闭退出。
+- **设置面板新增「一键 Issue」反馈入口 & 剪贴板复制图片自动识图改为默认关闭**：
+  - [SettingsWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Settings/SettingsWindowController.swift) 在「关于 → 系统权限」下方新增「问题反馈 / 一键提交 Issue」卡片，点击自动携带 Snapcut 版本、macOS 版本与芯片架构打开 GitHub Issue 页面。
+  - [AppSettings.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/AppSettings.swift)、[ClipboardImageWatcher.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Clipboard/ClipboardImageWatcher.swift) 与 [UserDefaultsSettingsStore.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Settings/UserDefaultsSettingsStore.swift) 将「剪贴板复制图片自动识图提示」默认改为关闭（老用户升级一次性迁至默认关闭，后续手动开启永久保留），并将开关移至「通用 → 反馈」分组下方便查找。
+- **零构建高仿真静态交互演示网页**：
+  - 新增 [docs/index.html](file:///Users/qianyuchen/work/screenshot/snapcut/docs/index.html)（可直接用于 GitHub Pages）：完整模拟 macOS 桌面与 5 大可上手试玩场景（智能框选与外侧防遮挡标注画布、桌面贴图与逐字精准划词、滚动长截图自动拼接与右滑通知、视觉记忆库实时 OCR 检索、控制中心菜单栏面板与录屏控制条）。
+
+---
+
 ## [0.6.1.2] — 2026-12-04（贴图逐字精准划词、细长贴图比例修复、标注浮条外侧防遮挡与 Esc 退场零闪烁）
 
 ### 视觉与交互优化 & 缺陷修复（Changed / Fixed）

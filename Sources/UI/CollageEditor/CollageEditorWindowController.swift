@@ -684,6 +684,17 @@ final class CollageEditorContentView: NSView {
 
     // MARK: - 键盘（共享 EditorKeyRouter + 本宿主内置键序）
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isW = Int(event.keyCode) == kVK_ANSI_W
+            || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if mods == .command, isW {
+            controller?.toolbarAction(.cancel)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         // 编辑器自定义热键（⌘Z/H/O/P…）：共享分发逻辑（OverlayWindow 同源）。
         // 滚动截图是截图编辑器专属语义：这里忽略 scroll 键，S 仍当普通键。

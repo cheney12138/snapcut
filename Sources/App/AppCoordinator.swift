@@ -327,7 +327,20 @@ final class AppCoordinator {
             guard isW else { return event }
             let closeGroup = mods.contains(.shift)
             let handled = MainActor.assumeIsolated { () -> Bool in
-                guard let self, self.state == .idle, NSApp.isActive else { return false }
+                guard let self, NSApp.isActive else { return false }
+                if !closeGroup, OCRResultPanel.isPresented {
+                    OCRResultPanel.dismissIfPresented()
+                    return true
+                }
+                if !closeGroup, self.overlayController?.handleSessionCloseShortcut() == true {
+                    return true
+                }
+                if !closeGroup,
+                   let collage = NSApp.keyWindow?.windowController as? CollageEditorWindowController {
+                    collage.toolbarAction(.cancel)
+                    return true
+                }
+                guard self.state == .idle else { return false }
                 if let border = NSApp.keyWindow as? GroupBorderPanel {
                     border.onCloseGroup?()
                     return true

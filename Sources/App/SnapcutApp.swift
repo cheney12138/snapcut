@@ -26,7 +26,7 @@ struct SnapcutApp: App {
             // 15pt = 比系统默认 18 略小一圈，视觉与相邻系统图标更协调）
             Image(nsImage: IconFactory.statusIcon(pointSize: 15))
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
 
         // 坑 33（启动即退·第四形态实锤）：MenuBarExtra-only + LSUIElement 的
         // SwiftUI App 无窗口场景时 run loop 自动结束（对照：mb2 demo 与本 App
