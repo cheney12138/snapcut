@@ -753,12 +753,13 @@ final class OverlayController {
         let endEpoch = overlaySessionEpoch
         unregisterOverlayEscapeHotKey()
         endSmartSessionIfNeeded()
+        // 保留 toolbar 实例供下次 0ms 复用；先于蒙层同步撤场，与截图蒙层在同一帧干净消失、杜绝闪白
+        toolbar?.setCanvasDrawingActive(false)
+        toolbar?.dismiss(immediate: true)
         dismissAll()
         frozenImages.removeAll()
         editorSession = nil
         pendingRecordingFormat = nil
-        // 保留 toolbar 实例供下次 0ms 复用（仅执行退场隐藏，不再 nil 销毁重建）
-        toolbar?.dismiss()
         ocrCloseObserver.map { NotificationCenter.default.removeObserver($0) }
         ocrCloseObserver = nil
         smartDirectOCRCloseObserver.map { NotificationCenter.default.removeObserver($0) }
@@ -2332,6 +2333,11 @@ final class OverlayController {
             toolbar?.selectedStyle = nil
         }
         toolbar?.refreshSelectionState()
+    }
+
+    /// 编辑画布拖拽标注 / 调整选区期间通知工具栏做碰撞淡隐穿透
+    func setEditorCanvasInteractionActive(_ active: Bool) {
+        toolbar?.setCanvasDrawingActive(active)
     }
 
     // MARK: - 导出

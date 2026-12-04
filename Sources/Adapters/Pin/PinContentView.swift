@@ -2,7 +2,6 @@ import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
 import QuartzCore
-import VisionKit
 
 /// 贴图内容视图：1:1 像素精确绘制（不重采样）+ 6pt 圆角 + 1px 白描边 + 交互转发。
 /// isFlipped 场景：CGContext.draw 假设 Y-up，本视图 Y-down ⇒ 局部镜像一次再 draw
@@ -79,6 +78,12 @@ final class PinContentView: NSView {
                 factor: factor,
                 anchor: self.convert(event.locationInWindow, from: nil)
             )
+        }
+        liveTextHost.onCopyCompleted = { [weak self] in
+            self?.controller?.showHUD("已复制文字")
+        }
+        liveTextHost.onRequestExit = { [weak self] in
+            self?.controller?.setLiveTextActive(false)
         }
 
         hud.isHidden = true
@@ -227,7 +232,7 @@ final class PinContentView: NSView {
     }
 
     /// 进入/退出划词态（analysis 仅在进入时传入）
-    func setLiveTextActive(_ active: Bool, analysis: ImageAnalysis?) {
+    func setLiveTextActive(_ active: Bool, analysis: PinLiveTextResult?) {
         if active, let analysis {
             liveTextHost.activate(with: analysis)
         } else {

@@ -1,155 +1,314 @@
 import AppKit
 import CoreGraphics
-import VisionKit
+import NaturalLanguage
+import Vision
 
-/// 实况文本（Live Text）分析器：进程内复用同一个 `ImageAnalyzer`（Apple 明确建议：
-/// 每次分析新建 analyzer 会在首次调用时反复做模型加载，贴图批量拖出来会明显卡顿）。
-///
-/// 纪律：系统不支持（`ImageAnalyzer.isSupported` = false，如 Intel Mac / 关闭实况文本）
-/// 时一律返回 nil，调用方按「无文字」降级，绝不崩、绝不弹系统错误。
+/// 实况文本（Live Text）分析器：基于 Apple Vision `VNRecognizeTextRequest`（关闭语言纠错）
+/// 与 `VNDetectBarcodesRequest`（QR），提供逐字符精确包围盒（误差 1~2px）与二维码检测。
 enum PinLiveTextAnalyzer {
-    /// 当前机器是否支持实况文本（贴图悬停按钮与右键项据此显隐）
-    static var isSupported: Bool { ImageAnalyzer.isSupported }
+    /// Vision 在 macOS 15+ 全机型可用，不依赖系统实况文本开关
+    static var isSupported: Bool { true }
 
-    /// 共享分析器：ImageAnalyzer 本身线程安全（VisionKit 内部串行化），进程内一个足够
-    private static let sharedAnalyzer = ImageAnalyzer()
+    /// 静默分析一张图（文字 + 二维码）。失败只记日志，返回 nil。
+    static func analyze(_ cgImage: CGImage) async -> PinLiveTextResult? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let textRequest = VNRecognizeTextRequest()
+                    textRequest.recognitionLevel = .accurate
+                    textRequest.recognitionLanguages = ["zh-Hans", "en-US"]
+                    textRequest.automaticallyDetectsLanguage = false
+                    textRequest.usesLanguageCorrection = false
+                    textRequest.minimumTextHeight = 0
 
-    /// 静默分析一张图（文字 + 机器可读码）。失败只记日志，返回 nil。
-    static func analyze(_ cgImage: CGImage) async -> ImageAnalysis? {
-        guard ImageAnalyzer.isSupported else { return nil }
-        let configuration = ImageAnalyzer.Configuration([.text, .machineReadableCode])
-        do {
-            return try await sharedAnalyzer.analyze(
-                cgImage,
-                orientation: .up,
-                configuration: configuration
-            )
-        } catch {
-            Log.error(.pin, "pin.livetext.fail", ["err": "\(error.localizedDescription)"])
-            return nil
+                    let barcodeRequest = VNDetectBarcodesRequest()
+                    barcodeRequest.symbologies = [.qr]
+
+                    let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                    try handler.perform([textRequest, barcodeRequest])
+
+                    let lines = extractLines(from: textRequest.results ?? [])
+                    let qrPayloads = extractQRPayloads(from: barcodeRequest.results ?? [])
+                    continuation.resume(returning: PinLiveTextResult(lines: lines, qrPayloads: qrPayloads))
+                } catch {
+                    Log.error(.pin, "pin.livetext.fail", ["err": "\(error.localizedDescription)"])
+                    continuation.resume(returning: nil)
+                }
+            }
         }
+    }
+
+    // MARK: - Vision 结果解析与逐字坐标提取
+
+    private static func extractLines(from observations: [VNRecognizedTextObservation]) -> [LiveTextLine] {
+        var lines: [LiveTextLine] = []
+        lines.reserveCapacity(observations.count)
+
+        for observation in observations {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            let rawText = candidate.string
+            guard !rawText.isEmpty else { continue }
+
+            let lineRect = topLeftRect(from: observation.boundingBox)
+            guard lineRect.width > 0.0005, lineRect.height > 0.0005 else { continue }
+
+            let normalizedText = LiveTextSelectionEngine.normalizeCodeLinePunctuationIfNoCJK(rawText)
+            let glyphs = extractGlyphs(for: candidate, displayText: normalizedText, lineRect: lineRect)
+            guard glyphs.count == normalizedText.count else { continue }
+
+            lines.append(LiveTextLine(
+                text: normalizedText,
+                normalizedRect: lineRect,
+                glyphs: glyphs
+            ))
+        }
+
+        return LiveTextSelectionEngine.sortLines(lines)
+    }
+
+    private static func extractGlyphs(
+        for candidate: VNRecognizedText,
+        displayText: String,
+        lineRect: CGRect
+    ) -> [LiveTextGlyph] {
+        let text = candidate.string
+        let indices = Array(text.indices)
+        let displayChars = Array(displayText)
+        let count = indices.count
+        guard count > 0, displayChars.count == count else { return [] }
+
+        var rawRects = [CGRect?](repeating: nil, count: count)
+        for (i, idx) in indices.enumerated() {
+            let next = text.index(after: idx)
+            if let box = try? candidate.boundingBox(for: idx..<next)?.boundingBox,
+               box.width > 0.0005, box.height > 0.0005 {
+                rawRects[i] = topLeftRect(from: box)
+            }
+        }
+
+        let subdividedRects = LiveTextSelectionEngine.subdivideSharedWordBoxes(rawRects, characters: displayChars)
+        let resolvedRects = interpolateMissingRects(subdividedRects, lineRect: lineRect)
+        var glyphs: [LiveTextGlyph] = []
+        glyphs.reserveCapacity(count)
+        for i in 0..<count {
+            glyphs.append(LiveTextGlyph(character: displayChars[i], normalizedRect: resolvedRects[i]))
+        }
+        return glyphs
+    }
+
+    /// 对未能返回字框的字符（空格或极窄标点），在相邻已命中字框（或行框边缘）间做线性插值，
+    /// 保证 `glyphs.count == text.count` 100% 严格一一对应。
+    private static func interpolateMissingRects(
+        _ rawRects: [CGRect?],
+        lineRect: CGRect
+    ) -> [CGRect] {
+        let count = rawRects.count
+        var resolved = [CGRect](repeating: lineRect, count: count)
+
+        let validIndices = rawRects.indices.filter { rawRects[$0] != nil }
+        guard let firstValid = validIndices.first else {
+            // 整行都无字框时退化为按字符数等分行框
+            let step = lineRect.width / CGFloat(count)
+            for i in 0..<count {
+                resolved[i] = CGRect(
+                    x: lineRect.minX + step * CGFloat(i),
+                    y: lineRect.minY,
+                    width: step,
+                    height: lineRect.height
+                )
+            }
+            return resolved
+        }
+
+        for idx in validIndices {
+            resolved[idx] = rawRects[idx]!
+        }
+
+        // 首部缺失段：在行左缘与首个已命中字框之间等分
+        if firstValid > 0 {
+            let anchor = resolved[firstValid]
+            let spanStart = min(lineRect.minX, anchor.minX)
+            let spanEnd = max(spanStart, anchor.minX)
+            let step = (spanEnd - spanStart) / CGFloat(firstValid)
+            for i in 0..<firstValid {
+                resolved[i] = CGRect(
+                    x: spanStart + step * CGFloat(i),
+                    y: anchor.minY,
+                    width: step,
+                    height: anchor.height
+                )
+            }
+        }
+
+        // 中间缺失段：在左右两个已命中字框之间等分
+        for pos in 0..<(validIndices.count - 1) {
+            let leftIdx = validIndices[pos]
+            let rightIdx = validIndices[pos + 1]
+            let gap = rightIdx - leftIdx - 1
+            guard gap > 0 else { continue }
+
+            let leftRect = resolved[leftIdx]
+            let rightRect = resolved[rightIdx]
+            let spanStart = leftRect.maxX
+            let spanEnd = max(spanStart, rightRect.minX)
+            let step = (spanEnd - spanStart) / CGFloat(gap)
+            let y = min(leftRect.minY, rightRect.minY)
+            let maxY = max(leftRect.maxY, rightRect.maxY)
+            for offset in 0..<gap {
+                resolved[leftIdx + 1 + offset] = CGRect(
+                    x: spanStart + step * CGFloat(offset),
+                    y: y,
+                    width: step,
+                    height: max(0.0005, maxY - y)
+                )
+            }
+        }
+
+        // 尾部缺失段：在末个已命中字框与行右缘之间等分
+        if let lastValid = validIndices.last, lastValid < count - 1 {
+            let anchor = resolved[lastValid]
+            let tailCount = count - 1 - lastValid
+            let spanStart = anchor.maxX
+            let spanEnd = max(spanStart, lineRect.maxX)
+            let step = (spanEnd - spanStart) / CGFloat(tailCount)
+            for offset in 0..<tailCount {
+                resolved[lastValid + 1 + offset] = CGRect(
+                    x: spanStart + step * CGFloat(offset),
+                    y: anchor.minY,
+                    width: step,
+                    height: anchor.height
+                )
+            }
+        }
+
+        return resolved
+    }
+
+    private static func extractQRPayloads(from observations: [VNBarcodeObservation]) -> [String] {
+        var seen = Set<String>()
+        var payloads: [String] = []
+        for observation in observations {
+            guard let raw = observation.payloadStringValue else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            payloads.append(trimmed)
+        }
+        return payloads
+    }
+
+    /// Vision 归一化坐标（左下原点 Y-up）→ 左上原点 Y-down 归一化坐标（0...1）。
+    private static func topLeftRect(from bb: CGRect) -> CGRect {
+        let minX = min(max(0, bb.minX), 1)
+        let maxX = min(max(minX, bb.maxX), 1)
+        let minY = min(max(0, 1.0 - bb.maxY), 1)
+        let maxY = min(max(minY, 1.0 - bb.minY), 1)
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
     }
 }
 
-/// 实况文本宿主容器视图。
-///
-/// 【为什么必须是非翻转容器】`PinContentView` 是 `isFlipped == true`，而
-/// `ImageAnalysisOverlayView` 依赖所属视图坐标系做 contentsRect → 图像坐标的映射；
-/// 直接塞进翻转视图会让选区整体上下颠倒（文字框出现在相反方向）。本容器
-/// `isFlipped == false` 且铺满贴图 bounds，VisionKit 的归一化坐标（左下原点）与
-/// AppKit 非翻转坐标系天然一致 ⇒ 选区 100% 像素级贴合图像。
-///
-/// 会话生命周期：静默分析由 `PinWindowController` 负责（后台跑），本视图只负责
-/// 「装上分析结果 / 卸下 / 选中态读写」。初始 `preferredInteractionTypes = []`
-/// 确保未激活时绝不抢贴图的拖动与滚轮。
+/// 实况文本宿主容器视图：与 `PinContentView` 共用 `isFlipped == true` 左上原点坐标系，
+/// 归一化坐标直接乘以 `bounds.size` 即可像素级贴合图像，任意缩放零漂移。
 @MainActor
-final class PinLiveTextHostView: NSView, ImageAnalysisOverlayViewDelegate {
-    private let overlayView = ImageAnalysisOverlayView()
+final class PinLiveTextHostView: NSView {
+    private enum DragMode {
+        case none
+        case character(anchor: LiveTextPosition)
+        case word(anchorSelection: LiveTextSelection)
+        case line(anchorSelection: LiveTextSelection)
+    }
 
-    /// 是否处于划词态（分析结果已装上且系统交互已开启）
+    /// 是否处于划词态
     private(set) var isActive = false
 
-    /// 划词态下的滚轮/捏合透传：缩放与 ⌥ 透明度调节必须照常可用
+    /// 划词态下的滚轮/捏合透传：缩放与 ⌥ 透明度调节照常可用
     var onScrollWheel: ((NSEvent) -> Void)?
     var onMagnify: ((NSEvent) -> Void)?
+    /// 右键「复制选中文字」完成通知（复用贴图 HUD 提示）
+    var onCopyCompleted: (() -> Void)?
+    /// 右键「退出实况文本」通知
+    var onRequestExit: (() -> Void)?
 
-    /// overlay 几何尺寸变更检测：只在窗口尺寸真的变化时重排内部 overlay，避免 layout 自激
-    private var lastOverlaySize: CGSize = .zero
+    private var result: PinLiveTextResult?
+    private var selection: LiveTextSelection?
+    private var dragMode: DragMode = .none
+    private var trackingArea: NSTrackingArea?
+    private var isShowingIBeam = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        // 与贴图本体同圆角：overlay 的选中高亮在圆角内被裁切，不会溢出卡片之外
         layer?.cornerRadius = PinContentView.cornerRadius
         layer?.masksToBounds = true
         isHidden = true
-
-        overlayView.frame = bounds
-        overlayView.autoresizingMask = [.width, .height]
-        overlayView.delegate = self
-        // 系统自带的右下角「实况文本」灰按钮：隐藏，统一用贴图右上角 Snapcut 同源圆钮
-        overlayView.isSupplementaryInterfaceHidden = true
-        // 初始关闭交互：未激活态由 hitTest 直接透传，双保险
-        overlayView.preferredInteractionTypes = []
-        addSubview(overlayView)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("PinLiveTextHostView 只走代码创建") }
 
-    // MARK: - 坐标（关键：非翻转）
+    // MARK: - 坐标与首次响应
 
-    override var isFlipped: Bool { false }
-
-    /// 内容区域 = 整块 bounds（图像 1:1 铺满，无 letterbox）
-    func contentsRect(for overlayView: ImageAnalysisOverlayView) -> CGRect {
-        CGRect(x: 0, y: 0, width: 1, height: 1)
-    }
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func layout() {
         super.layout()
-        let size = bounds.size
-        guard size != lastOverlaySize else { return }
-        lastOverlaySize = size
-        overlayView.frame = bounds
-        // 贴图被滚轮/捏合缩放时几何要跟着刷新，否则文字框停在旧位置。
-        // macOS 的 NSView 没有 setNeedsLayout()（那是 UIKit），VisionKit 专用的是
-        // setContentsRectNeedsUpdate() + needsLayout 置位。
-        overlayView.needsLayout = true
-        overlayView.setContentsRectNeedsUpdate()
+        needsDisplay = true
     }
 
     // MARK: - 状态
 
-    /// 当前是否有选中的文字片段
-    var hasSelection: Bool { isActive && overlayView.hasActiveTextSelection }
+    /// 当前是否有非空选中片段
+    var hasSelection: Bool {
+        guard isActive, let selection else { return false }
+        return !selection.isEmpty
+    }
 
-    /// 当前选中的文字（未激活态恒为空）
-    var selectedText: String { isActive ? overlayView.selectedText : "" }
+    /// 当前选中的文字（未激活或无选区时恒为空）
+    var selectedText: String {
+        guard isActive, let result, let selection, !selection.isEmpty else { return "" }
+        return LiveTextSelectionEngine.selectedText(for: selection, in: result)
+    }
 
     // MARK: - 会话开关
 
-    func activate(with analysis: ImageAnalysis) {
-        overlayView.analysis = analysis
-        overlayView.preferredInteractionTypes = [.textSelection, .dataDetectors]
+    func activate(with result: PinLiveTextResult) {
+        self.result = result
+        selection = nil
+        dragMode = .none
         isActive = true
         isHidden = false
-        overlayView.frame = bounds
-        overlayView.needsLayout = true
-        overlayView.setContentsRectNeedsUpdate()
+        needsDisplay = true
     }
 
     func deactivate() {
-        overlayView.resetSelection()
-        overlayView.preferredInteractionTypes = []
+        selection = nil
+        result = nil
+        dragMode = .none
         isActive = false
         isHidden = true
+        resetCursorIfNeeded()
+        needsDisplay = true
     }
 
     func clearSelection() {
-        overlayView.resetSelection()
+        selection = nil
+        dragMode = .none
+        needsDisplay = true
     }
 
-    /// 全选：优先走 overlay 自身的 selectAll，失败则沿响应链投递标准 selectAll:
     func selectAllText() {
-        guard isActive else { return }
-        overlayView.selectAll(nil)
-        if !overlayView.hasActiveTextSelection {
-            NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: overlayView, from: nil)
-        }
+        guard isActive, let result else { return }
+        selection = LiveTextSelectionEngine.selectAll(in: result)
+        needsDisplay = true
     }
 
     /// 复制选中文字。返回 false 表示「当前没有选区」（调用方据此降级为复制图像）。
     @discardableResult
     func copySelectedText() -> Bool {
-        guard isActive, overlayView.hasActiveTextSelection else { return false }
-        let text = overlayView.selectedText
-        if text.isEmpty {
-            // 选区存在但系统没给出可读文本（极少见）：退回标准 copy: 让 overlay 自己处理
-            NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
-        } else {
-            Self.writeTextToPasteboard(text)
-        }
+        guard isActive, let result, let selection, !selection.isEmpty else { return false }
+        let text = LiveTextSelectionEngine.selectedText(for: selection, in: result)
+        guard !text.isEmpty else { return false }
+        Self.writeTextToPasteboard(text)
         return true
     }
 
@@ -164,6 +323,239 @@ final class PinLiveTextHostView: NSView, ImageAnalysisOverlayViewDelegate {
             Log.event(.clipboard, "clipboard.write", [
                 "fmts": "text", "bytes": "\(text.utf8.count)", "ok": "\(ok)",
             ])
+        }
+    }
+
+    // MARK: - 光标跟踪
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard isActive, let result else {
+            resetCursorIfNeeded()
+            return
+        }
+        // 鼠标停在右上角悬停按钮上时，让位于按钮自带的 pointingHand 光标
+        guard window?.contentView?.hitTest(event.locationInWindow) === self else {
+            isShowingIBeam = false
+            return
+        }
+        let p = clampedNormalizedPoint(from: event)
+        if LiveTextSelectionEngine.hasText(at: p, in: result) {
+            if !isShowingIBeam {
+                NSCursor.iBeam.set()
+                isShowingIBeam = true
+            }
+        } else {
+            resetCursorIfNeeded()
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        resetCursorIfNeeded()
+    }
+
+    private func resetCursorIfNeeded() {
+        if isShowingIBeam {
+            NSCursor.arrow.set()
+            isShowingIBeam = false
+        }
+    }
+
+    // MARK: - 鼠标划词
+
+    override func mouseDown(with event: NSEvent) {
+        guard isActive, let result else { return }
+        if let superview {
+            window?.makeFirstResponder(superview)
+        }
+        let p = normalizedPointForSelection(from: event)
+
+        if event.clickCount >= 3 {
+            if let lineSel = LiveTextSelectionEngine.lineSelection(at: p, in: result) {
+                selection = lineSel
+                dragMode = .line(anchorSelection: lineSel)
+            } else {
+                selection = nil
+                dragMode = .none
+            }
+        } else if event.clickCount == 2 {
+            if let wordSel = LiveTextSelectionEngine.wordSelection(
+                at: p,
+                in: result,
+                cjkWordRangeProvider: Self.cjkWordRange(in:at:)
+            ) {
+                selection = wordSel
+                dragMode = .word(anchorSelection: wordSel)
+            } else {
+                selection = nil
+                dragMode = .none
+            }
+        } else {
+            if event.modifierFlags.contains(.shift),
+               let existing = selection,
+               let pos = LiveTextSelectionEngine.caretPosition(at: p, in: result) {
+                selection = LiveTextSelection(anchor: existing.anchor, extent: pos)
+                dragMode = .character(anchor: existing.anchor)
+            } else if let pos = LiveTextSelectionEngine.caretPosition(at: p, in: result) {
+                selection = LiveTextSelection(anchor: pos, extent: pos)
+                dragMode = .character(anchor: pos)
+            } else {
+                selection = nil
+                dragMode = .none
+            }
+        }
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isActive, let result else { return }
+        let p = normalizedPointForSelection(from: event)
+
+        switch dragMode {
+        case .none:
+            return
+        case .character(let anchor):
+            if let pos = LiveTextSelectionEngine.caretPosition(at: p, in: result) {
+                selection = LiveTextSelection(anchor: anchor, extent: pos)
+            }
+        case .word(let anchorSel):
+            if let currentWord = LiveTextSelectionEngine.wordSelection(
+                at: p,
+                in: result,
+                cjkWordRangeProvider: Self.cjkWordRange(in:at:)
+            ) {
+                selection = LiveTextSelectionEngine.union(anchorSel, currentWord)
+            } else if let pos = LiveTextSelectionEngine.caretPosition(at: p, in: result) {
+                if pos < anchorSel.lower {
+                    selection = LiveTextSelection(anchor: anchorSel.upper, extent: pos)
+                } else if pos > anchorSel.upper {
+                    selection = LiveTextSelection(anchor: anchorSel.lower, extent: pos)
+                } else {
+                    selection = anchorSel
+                }
+            }
+        case .line(let anchorSel):
+            if let currentLine = LiveTextSelectionEngine.lineSelection(at: p, in: result) {
+                selection = LiveTextSelectionEngine.union(anchorSel, currentLine)
+            }
+        }
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        dragMode = .none
+    }
+
+    // MARK: - 右键菜单
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard isActive, hasSelection else {
+            superview?.rightMouseDown(with: event)
+            return
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let copyItem = NSMenuItem(title: "复制选中文字 (⌘C)", action: #selector(menuCopySelectedText), keyEquivalent: "")
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        let selectAllItem = NSMenuItem(title: "全选文字 (⌘A)", action: #selector(menuSelectAllText), keyEquivalent: "")
+        selectAllItem.target = self
+        menu.addItem(selectAllItem)
+
+        menu.addItem(.separator())
+
+        let exitItem = NSMenuItem(title: "退出实况文本 (Esc)", action: #selector(menuExitLiveText), keyEquivalent: "")
+        exitItem.target = self
+        menu.addItem(exitItem)
+
+        let point = convert(event.locationInWindow, from: nil)
+        menu.popUp(positioning: nil, at: point, in: self)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        guard !(isActive && hasSelection) else { return }
+        superview?.rightMouseDragged(with: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard !(isActive && hasSelection) else { return }
+        superview?.rightMouseUp(with: event)
+    }
+
+    @objc private func menuCopySelectedText() {
+        if copySelectedText() {
+            onCopyCompleted?()
+        }
+    }
+
+    @objc private func menuSelectAllText() {
+        selectAllText()
+    }
+
+    @objc private func menuExitLiveText() {
+        onRequestExit?()
+    }
+
+    // MARK: - 绘制
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isActive, let result, let selection, !selection.isEmpty,
+              let ctx = NSGraphicsContext.current?.cgContext else {
+            return
+        }
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else { return }
+
+        let normRects = LiveTextSelectionEngine.selectionRects(for: selection, in: result)
+        guard !normRects.isEmpty else { return }
+
+        let fillColor = DesignTokens.accent.withAlphaComponent(0.30).cgColor
+        let strokeColor = DesignTokens.accent.withAlphaComponent(0.45).cgColor
+
+        for normRect in normRects {
+            let viewRect = CGRect(
+                x: normRect.minX * width,
+                y: normRect.minY * height,
+                width: normRect.width * width,
+                height: normRect.height * height
+            )
+            guard viewRect.width > 0.5, viewRect.height > 0.5 else { continue }
+
+            let radius = min(2.5, min(viewRect.width, viewRect.height) * 0.5)
+            let fillPath = CGPath(roundedRect: viewRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            ctx.setFillColor(fillColor)
+            ctx.addPath(fillPath)
+            ctx.fillPath()
+
+            let strokeRect = viewRect.insetBy(dx: 0.25, dy: 0.25)
+            if strokeRect.width > 0.5, strokeRect.height > 0.5 {
+                let strokeRadius = min(radius, min(strokeRect.width, strokeRect.height) * 0.5)
+                let strokePath = CGPath(
+                    roundedRect: strokeRect,
+                    cornerWidth: strokeRadius,
+                    cornerHeight: strokeRadius,
+                    transform: nil
+                )
+                ctx.setStrokeColor(strokeColor)
+                ctx.setLineWidth(0.5)
+                ctx.addPath(strokePath)
+                ctx.strokePath()
+            }
         }
     }
 
@@ -184,5 +576,48 @@ final class PinLiveTextHostView: NSView, ImageAnalysisOverlayViewDelegate {
 
     override func magnify(with event: NSEvent) {
         onMagnify?(event)
+    }
+
+    // MARK: - 坐标与中文分词辅助
+
+    private func clampedNormalizedPoint(from event: NSEvent) -> CGPoint {
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        return CGPoint(
+            x: min(max(local.x / bounds.width, 0), 1),
+            y: min(max(local.y / bounds.height, 0), 1)
+        )
+    }
+
+    /// 拖动时将坐标夹紧到 `[0, 1]`，同时若指针超出视图上下边缘，自动延伸到首行首字 / 末行末字。
+    private func normalizedPointForSelection(from event: NSEvent) -> CGPoint {
+        let local = convert(event.locationInWindow, from: nil)
+        guard bounds.width > 0, bounds.height > 0 else { return .zero }
+        let rawX = local.x / bounds.width
+        let rawY = local.y / bounds.height
+        if rawY < 0 {
+            return CGPoint(x: 0, y: -1)
+        }
+        if rawY > 1 {
+            return CGPoint(x: 1, y: 2)
+        }
+        return CGPoint(
+            x: min(max(rawX, 0), 1),
+            y: min(max(rawY, 0), 1)
+        )
+    }
+
+    private static func cjkWordRange(in text: String, at charOffset: Int) -> Range<Int>? {
+        guard charOffset >= 0, charOffset < text.count else { return nil }
+        let targetIndex = text.index(text.startIndex, offsetBy: charOffset)
+        let nextIndex = text.index(after: targetIndex)
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
+        let tokenRange = tokenizer.tokenRange(for: targetIndex..<nextIndex)
+        guard !tokenRange.isEmpty else { return nil }
+        let lower = text.distance(from: text.startIndex, to: tokenRange.lowerBound)
+        let upper = text.distance(from: text.startIndex, to: tokenRange.upperBound)
+        guard lower < upper else { return nil }
+        return lower..<upper
     }
 }

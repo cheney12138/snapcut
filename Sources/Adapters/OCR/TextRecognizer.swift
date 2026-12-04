@@ -17,7 +17,8 @@ enum TextRecognizer {
     /// 对图像做本地离线 OCR。
     ///
     /// - VNRecognizeTextRequest，recognitionLevel = .accurate，
-    ///   recognitionLanguages = ["zh-Hans", "en-US"]，usesLanguageCorrection = true
+    ///   recognitionLanguages = ["zh-Hans", "en-US"]，automaticallyDetectsLanguage = false，
+    ///   usesLanguageCorrection = false，minimumTextHeight = 0
     /// - 结果按视觉阅读顺序拼接：先上后下分行，行内左到右
     /// - 空结果不抛错，返回空字符串
     /// - 成功打 `ocr.done`（ms / chars），失败打 `ocr.fail` 并返回空串
@@ -184,7 +185,9 @@ enum TextRecognizer {
                     let request = VNRecognizeTextRequest()
                     request.recognitionLevel = .accurate
                     request.recognitionLanguages = ["zh-Hans", "en-US"]
-                    request.usesLanguageCorrection = true
+                    request.automaticallyDetectsLanguage = false
+                    request.usesLanguageCorrection = false
+                    request.minimumTextHeight = 0
                     let handler = VNImageRequestHandler(cgImage: image, options: [:])
                     try handler.perform([request])
 
@@ -195,7 +198,7 @@ enum TextRecognizer {
                         let bb = observation.boundingBox
                         // Vision 坐标系：原点在图像左下 → 翻转为距顶部的 minY
                         return OCRTextItem(
-                            text: candidate.string,
+                            text: LiveTextSelectionEngine.normalizeCodeLinePunctuationIfNoCJK(candidate.string),
                             minX: Double(bb.minX),
                             minY: Double(1 - bb.maxY),
                             maxY: Double(1 - bb.minY)
@@ -218,7 +221,9 @@ enum TextRecognizer {
                     let textRequest = VNRecognizeTextRequest()
                     textRequest.recognitionLevel = .accurate
                     textRequest.recognitionLanguages = ["zh-Hans", "en-US"]
-                    textRequest.usesLanguageCorrection = true
+                    textRequest.automaticallyDetectsLanguage = false
+                    textRequest.usesLanguageCorrection = false
+                    textRequest.minimumTextHeight = 0
 
                     let barcodeRequest = VNDetectBarcodesRequest()
                     barcodeRequest.symbologies = [.qr]
@@ -230,7 +235,7 @@ enum TextRecognizer {
                         guard let candidate = observation.topCandidates(1).first else { return nil }
                         let bb = observation.boundingBox
                         return OCRPositionedBlock(
-                            text: candidate.string,
+                            text: LiveTextSelectionEngine.normalizeCodeLinePunctuationIfNoCJK(candidate.string),
                             minX: Double(bb.minX),
                             maxX: Double(bb.maxX),
                             minY: Double(1 - bb.maxY),

@@ -155,6 +155,12 @@ final class ToolbarPanel: NSPanel {
     /// 复用面板的退场代际守卫：旧 dismiss 动画回调不得把新一次 place 出来的面板隐藏
     private var dismissEpoch = 0
     private var usesNativeLiquidGlass = false
+    /// 当前锚定的选区或宿主窗口全局矩形（供外侧优先判定与画布拖拽自动淡隐使用）
+    private var anchorSelectionGlobal: CGRect?
+    private var isCanvasDrawingActive = false
+    private var canvasFadedMainBar = false
+    private var canvasFadedAttrPill = false
+    private var canvasFadedBackdropPill = false
 
     init() {
         let sizeSetting = AppCoordinatorShared.coordinator?.settings.toolbarSize ?? .regular
@@ -192,6 +198,12 @@ final class ToolbarPanel: NSPanel {
         self.onToolChange = onToolChange
         self.onAction = onAction
         // 新会话默认没有选中标注（上一轮残留的样式胶囊绝不能跨会话浮着）
+        isCanvasDrawingActive = false
+        canvasFadedMainBar = false
+        canvasFadedAttrPill = false
+        canvasFadedBackdropPill = false
+        ignoresMouseEvents = false
+        alphaValue = 1
         annotationSelectionActive = false
         selectedStyle = nil
         lastSelectedTool = session.currentTool
@@ -440,6 +452,7 @@ final class ToolbarPanel: NSPanel {
     }
 
     func place(below selection: CGRect) {
+        anchorSelectionGlobal = selection
         place(panelOriginFor: { visible, panelSize in
             Self.originBelow(selection: selection, visible: visible, panelSize: panelSize)
         })
@@ -447,6 +460,7 @@ final class ToolbarPanel: NSPanel {
 
     /// 选区移动/缩放/长图滚轮缩放时平滑跟随定位（不重播入场动画，不闪烁）
     func reposition(below selection: CGRect) {
+        anchorSelectionGlobal = selection
         reposition(panelOriginFor: { visible, panelSize in
             Self.originBelow(selection: selection, visible: visible, panelSize: panelSize)
         })
@@ -454,6 +468,7 @@ final class ToolbarPanel: NSPanel {
 
     /// 宿主窗口移动/缩放时平滑跟随定位（拼贴合成编辑窗场景）
     func reposition(aboveGlobal hostRect: CGRect) {
+        anchorSelectionGlobal = hostRect
         reposition(panelOriginFor: { visible, panelSize in
             Self.originAbove(hostRect: hostRect, visible: visible, panelSize: panelSize)
         })
@@ -477,31 +492,17 @@ final class ToolbarPanel: NSPanel {
         smartMorePanel?.hide(immediate: true)
         syncSmartAttributePill(animated: false)
         syncSmartBackdropPill(animated: false)
+        if isCanvasDrawingActive {
+            refreshCanvasDrawingFade(animated: false)
+        }
     }
 
     private static func originBelow(selection: CGRect, visible: CGRect, panelSize: CGSize) -> CGPoint {
-        let clampedX = selection.intersection(visible)
-        let anchorMidX = (!clampedX.isNull && clampedX.width > 1) ? clampedX.midX : selection.midX
-        var origin = CGPoint(x: anchorMidX - panelSize.width / 2,
-                             y: selection.minY - panelSize.height - 12)
-        if origin.y < visible.minY + 8 {
-            let above = selection.maxY + 12
-            if above + panelSize.height <= visible.maxY - 8 {
-                origin.y = above
-            } else {
-                origin.y = visible.minY + 16
-            }
-        }
-        return origin
+        ToolbarPlacementPolicy.mainOriginBelow(selection: selection, visible: visible, panelSize: panelSize)
     }
 
     private static func originAbove(hostRect: CGRect, visible: CGRect, panelSize: CGSize) -> CGPoint {
-        var origin = CGPoint(x: hostRect.midX - panelSize.width / 2,
-                             y: hostRect.maxY + 12)
-        if origin.y + panelSize.height > visible.maxY - 8 {
-            origin.y = hostRect.minY - panelSize.height - 12
-        }
-        return origin
+        ToolbarPlacementPolicy.mainOriginAbove(hostRect: hostRect, visible: visible, panelSize: panelSize)
     }
 
     /// 工具栏玻璃本体的全局可视矩形（扣除四周 shadowMargin，供 OCR 浮层精准避让）
@@ -518,6 +519,8 @@ final class ToolbarPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        resetCanvasDrawingInteractionState()
+        anchorSelectionGlobal = nil
         tooltip?.hide()
         smartAttributePill?.hide(immediate: true)
         smartBackdropPill?.hide(immediate: true)
@@ -529,6 +532,7 @@ final class ToolbarPanel: NSPanel {
     /// 键盘快捷键（H）高频切换显隐：零延迟直切，不做位移弹跳（Emil Animation Standards）
     func setVisibleInstant(_ visible: Bool) {
         dismissEpoch += 1
+        resetCanvasDrawingInteractionState()
         tooltip?.hide()
         if visible {
             alphaValue = 1
@@ -550,6 +554,7 @@ final class ToolbarPanel: NSPanel {
     /// 拼贴合成编辑窗场景（设计定稿 §1.4）：工具栏贴宿主窗顶（框顶外 12pt），
     /// 顶上放不下翻到窗底
     func place(aboveGlobal hostRect: CGRect) {
+        anchorSelectionGlobal = hostRect
         place(panelOriginFor: { visible, panelSize in
             Self.originAbove(hostRect: hostRect, visible: visible, panelSize: panelSize)
         })
@@ -666,17 +671,33 @@ final class ToolbarPanel: NSPanel {
         }
     }
 
-    /// motion.exit 退场：fade + 居中 scale→.97 + 下沉 4pt，0.14s strong ease-out（带 dismissEpoch 复用守卫）
-    func dismiss() {
+    /// motion.exit 退场：fade + 居中 scale→.97 + 下沉 4pt，0.14s strong ease-out（带 dismissEpoch 复用守卫）。
+    /// 原生 Liquid Glass（macOS 26 `NSGlassEffectView`）与 `immediate == true`（如 Esc 整场退出）
+    /// 直接同步撤掉主栏与全部二级浮条，避免 1→0 透明度渐变触发 WindowServer 离屏光栅闪白，
+    /// 以及与蒙层撤场 / 80ms 焦点归还撞车导致的材质重绘闪烁。
+    func dismiss(immediate: Bool = false) {
+        let shouldHideImmediately = immediate || usesNativeLiquidGlass || DesignTokens.Motion.reduceMotion
+        resetCanvasDrawingInteractionState()
         tooltip?.hide()
-        smartAttributePill?.hide(immediate: false)
-        smartBackdropPill?.hide(immediate: false)
-        smartMorePanel?.hide(immediate: false)
+        smartAttributePill?.hide(immediate: shouldHideImmediately)
+        smartBackdropPill?.hide(immediate: shouldHideImmediately)
+        smartMorePanel?.hide(immediate: shouldHideImmediately)
         plannedBarFrameGlobal = nil
         dismissEpoch += 1
         let epoch = dismissEpoch
         guard isVisible else {
             orderOut(nil)
+            return
+        }
+        if shouldHideImmediately {
+            orderOut(nil)
+            alphaValue = 1
+            if let layer = contentView?.layer {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.transform = CATransform3DIdentity
+                CATransaction.commit()
+            }
             return
         }
         let reduce = DesignTokens.Motion.reduceMotion
@@ -933,10 +954,23 @@ final class ToolbarPanel: NSPanel {
             anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
         }
         let visible = targetScreen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
-        pill.show(anchoredTo: anchorGlobal, barRect: barGlobal, visible: visible, animated: animated)
+        let preferBelow = ToolbarPlacementPolicy.prefersSecondaryBelowBar(
+            barRect: barGlobal,
+            selection: anchorSelectionGlobal,
+            visible: visible,
+            pillHeight: SmartToolAttributePillPanel.pillHeight,
+            gap: SmartToolAttributePillPanel.gapFromBar
+        )
+        pill.show(
+            anchoredTo: anchorGlobal,
+            barRect: barGlobal,
+            visible: visible,
+            preferBelow: preferBelow,
+            animated: animated
+        )
     }
 
-    /// 仅在 `backdropStyle.enabled == true` 且工具栏可见时，在主工具栏上方（避让 SmartToolAttributePillPanel）展开微调胶囊
+    /// 仅在 `backdropStyle.enabled == true` 且工具栏可见时，在主工具栏外侧（避让 SmartToolAttributePillPanel）展开微调胶囊
     private func syncSmartBackdropPill(animated: Bool) {
         guard isVisible,
               backdropStyle.enabled,
@@ -966,8 +1000,137 @@ final class ToolbarPanel: NSPanel {
         pill.update(style: backdropStyle)
         let barGlobal = plannedBarFrameGlobal ?? visibleBarFrameGlobal
         let visible = targetScreen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
+        let preferBelow = ToolbarPlacementPolicy.prefersSecondaryBelowBar(
+            barRect: barGlobal,
+            selection: anchorSelectionGlobal,
+            visible: visible,
+            pillHeight: SmartBackdropPillPanel.pillHeight,
+            gap: SmartBackdropPillPanel.gapFromBar
+        )
         let avoidRect: CGRect? = (smartAttributePill?.isShowing == true) ? smartAttributePill?.visiblePillFrame : nil
-        pill.show(anchoredToBar: barGlobal, avoiding: avoidRect, visible: visible, animated: animated)
+        pill.show(
+            anchoredToBar: barGlobal,
+            avoiding: avoidRect,
+            visible: visible,
+            preferBelow: preferBelow,
+            animated: animated
+        )
+    }
+
+    /// 极限贴边 / 全屏画布拖拽自动淡隐穿透：仅对与选区相交的可见浮窗淡隐并关闭鼠标命中
+    func setCanvasDrawingActive(_ active: Bool) {
+        guard active != isCanvasDrawingActive else { return }
+        isCanvasDrawingActive = active
+        if active {
+            tooltip?.hide()
+            smartMorePanel?.hide(immediate: true)
+            refreshCanvasDrawingFade(animated: true)
+        } else {
+            restoreCanvasDrawingFade(animated: true)
+        }
+    }
+
+    private func refreshCanvasDrawingFade(animated: Bool) {
+        let barGlobal = plannedBarFrameGlobal ?? visibleBarFrameGlobal
+        let mainShouldFade = isVisible && ToolbarPlacementPolicy.overlapsSelection(
+            barGlobal,
+            selection: anchorSelectionGlobal
+        )
+        let attrShouldFade: Bool = {
+            guard let pill = smartAttributePill, pill.isShowing, pill.isVisible else { return false }
+            return ToolbarPlacementPolicy.overlapsSelection(pill.visiblePillFrame, selection: anchorSelectionGlobal)
+        }()
+        let backdropShouldFade: Bool = {
+            guard let pill = smartBackdropPill, pill.isShowing, pill.isVisible else { return false }
+            return ToolbarPlacementPolicy.overlapsSelection(pill.visiblePillFrame, selection: anchorSelectionGlobal)
+        }()
+
+        let prevAnyFaded = canvasFadedMainBar || canvasFadedAttrPill || canvasFadedBackdropPill
+        let nextAnyFaded = mainShouldFade || attrShouldFade || backdropShouldFade
+        canvasFadedMainBar = mainShouldFade
+        canvasFadedAttrPill = attrShouldFade
+        canvasFadedBackdropPill = backdropShouldFade
+
+        ignoresMouseEvents = mainShouldFade
+        smartAttributePill?.ignoresMouseEvents = attrShouldFade
+        smartBackdropPill?.ignoresMouseEvents = backdropShouldFade
+
+        guard prevAnyFaded || nextAnyFaded else { return }
+
+        let targetMainAlpha: CGFloat = mainShouldFade ? 0.16 : 1.0
+        let targetAttrAlpha: CGFloat = attrShouldFade ? 0.12 : 1.0
+        let targetBackdropAlpha: CGFloat = backdropShouldFade ? 0.12 : 1.0
+
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.12
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                if isVisible { self.animator().alphaValue = targetMainAlpha }
+                if let pill = smartAttributePill, pill.isShowing, pill.isVisible {
+                    pill.animator().alphaValue = targetAttrAlpha
+                }
+                if let pill = smartBackdropPill, pill.isShowing, pill.isVisible {
+                    pill.animator().alphaValue = targetBackdropAlpha
+                }
+            }
+        } else {
+            if isVisible { alphaValue = targetMainAlpha }
+            if let pill = smartAttributePill, pill.isShowing, pill.isVisible {
+                pill.alphaValue = targetAttrAlpha
+            }
+            if let pill = smartBackdropPill, pill.isShowing, pill.isVisible {
+                pill.alphaValue = targetBackdropAlpha
+            }
+        }
+    }
+
+    private func restoreCanvasDrawingFade(animated: Bool) {
+        let restoreMain = canvasFadedMainBar
+        let restoreAttr = canvasFadedAttrPill
+        let restoreBackdrop = canvasFadedBackdropPill
+        canvasFadedMainBar = false
+        canvasFadedAttrPill = false
+        canvasFadedBackdropPill = false
+
+        ignoresMouseEvents = false
+        smartAttributePill?.ignoresMouseEvents = false
+        smartBackdropPill?.ignoresMouseEvents = false
+
+        guard restoreMain || restoreAttr || restoreBackdrop else { return }
+        if animated {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                if restoreMain && isVisible { self.animator().alphaValue = 1.0 }
+                if restoreAttr, let pill = smartAttributePill, pill.isShowing && pill.isVisible {
+                    pill.animator().alphaValue = 1.0
+                }
+                if restoreBackdrop, let pill = smartBackdropPill, pill.isShowing && pill.isVisible {
+                    pill.animator().alphaValue = 1.0
+                }
+            }
+        } else {
+            if restoreMain && isVisible { alphaValue = 1.0 }
+            if restoreAttr, let pill = smartAttributePill, pill.isShowing && pill.isVisible {
+                pill.alphaValue = 1.0
+            }
+            if restoreBackdrop, let pill = smartBackdropPill, pill.isShowing && pill.isVisible {
+                pill.alphaValue = 1.0
+            }
+        }
+    }
+
+    private func resetCanvasDrawingInteractionState() {
+        isCanvasDrawingActive = false
+        canvasFadedMainBar = false
+        canvasFadedAttrPill = false
+        canvasFadedBackdropPill = false
+        ignoresMouseEvents = false
+        if isVisible { alphaValue = 1 }
+        smartAttributePill?.ignoresMouseEvents = false
+        if let pill = smartAttributePill, pill.isShowing { pill.alphaValue = 1 }
+        smartBackdropPill?.ignoresMouseEvents = false
+        if let pill = smartBackdropPill, pill.isShowing { pill.alphaValue = 1 }
     }
 
     func hideTooltip() {
@@ -988,9 +1151,11 @@ final class ToolbarPanel: NSPanel {
             if tooltip == nil { tooltip = ToolbarTooltipWindow() }
             let frameInWindow = button.convert(button.bounds, to: nil)
             var screenRect = self.convertToScreen(frameInWindow)
-            screenRect.origin.y = frame.maxY - TBStyle.shadowMargin
-            screenRect.size.height = 0
-            tooltip?.show(text: text, above: screenRect, after: 0.16)
+            let hasPillAbove = (smartAttributePill?.isShowing == true && !(smartAttributePill?.isOpenedBelowBar ?? true))
+                || (smartBackdropPill?.isShowing == true && !(smartBackdropPill?.isOpenedBelowBar ?? true))
+            screenRect.origin.y = frame.minY + TBStyle.shadowMargin
+            screenRect.size.height = max(0, frame.height - TBStyle.shadowMargin * 2)
+            tooltip?.show(text: text, above: screenRect, preferBelow: hasPillAbove, after: 0.16)
         } else {
             tooltip?.hide()
         }
@@ -1004,9 +1169,26 @@ final class ToolbarPanel: NSPanel {
         if tooltip == nil { tooltip = ToolbarTooltipWindow() }
         let frameInWindow = view.convert(view.bounds, to: nil)
         var screenRect = pillWindow.convertToScreen(frameInWindow)
-        screenRect.origin.y = pillWindow.frame.maxY - SmartBackdropPillPanel.shadowMargin
-        screenRect.size.height = 0
-        tooltip?.show(text: text, above: screenRect, after: 0.16)
+        let openedBelow: Bool
+        let shadowMargin: CGFloat
+        if pillWindow === smartAttributePill {
+            openedBelow = smartAttributePill?.isOpenedBelowBar ?? false
+            shadowMargin = SmartToolAttributePillPanel.shadowMargin
+        } else if pillWindow === smartBackdropPill {
+            openedBelow = smartBackdropPill?.isOpenedBelowBar ?? false
+            shadowMargin = SmartBackdropPillPanel.shadowMargin
+        } else {
+            openedBelow = false
+            shadowMargin = SmartBackdropPillPanel.shadowMargin
+        }
+        if openedBelow {
+            screenRect.origin.y = pillWindow.frame.minY + shadowMargin
+            screenRect.size.height = 0
+        } else {
+            screenRect.origin.y = pillWindow.frame.maxY - shadowMargin
+            screenRect.size.height = 0
+        }
+        tooltip?.show(text: text, above: screenRect, preferBelow: openedBelow, after: 0.16)
     }
 
     // MARK: - 事件
@@ -1083,14 +1265,39 @@ final class ToolbarPanel: NSPanel {
         let btnGlobal = convertToScreen(inWindow)
         let barGlobal = plannedBarFrameGlobal ?? visibleBarFrameGlobal
         let visible = targetScreen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
-        let upperAvoid = (smartAttributePill?.isShowing == true) ? smartAttributePill?.visiblePillFrame : nil
+        let preferBelow = ToolbarPlacementPolicy.prefersSecondaryBelowBar(
+            barRect: barGlobal,
+            selection: anchorSelectionGlobal,
+            visible: visible,
+            pillHeight: panel.preferredPanelHeight,
+            gap: SmartMoreMenuPanel.gapFromBar
+        )
+        let avoidRect = activePillsAvoidRect(belowBar: preferBelow)
+        let fallbackAvoidRect = activePillsAvoidRect(belowBar: !preferBelow)
         panel.show(
             anchoredTo: btnGlobal,
             barRect: barGlobal,
-            upperAvoidRect: upperAvoid,
+            avoidRect: avoidRect,
+            fallbackAvoidRect: fallbackAvoidRect,
             visible: visible,
+            preferBelow: preferBelow,
             triggerButton: moreButton
         )
+    }
+
+    private func activePillsAvoidRect(belowBar: Bool) -> CGRect? {
+        var rects: [CGRect] = []
+        if let attr = smartAttributePill, attr.isShowing, attr.isOpenedBelowBar == belowBar {
+            rects.append(attr.visiblePillFrame)
+        }
+        if let backdrop = smartBackdropPill, backdrop.isShowing, backdrop.isOpenedBelowBar == belowBar {
+            rects.append(backdrop.visiblePillFrame)
+        }
+        guard var combined = rects.first else { return nil }
+        for r in rects.dropFirst() {
+            combined = combined.union(r)
+        }
+        return combined
     }
 }
 
@@ -2163,7 +2370,7 @@ private final class ToolbarTooltipWindow: NSPanel {
         ])
     }
 
-    func show(text: String, above rect: CGRect, after delay: TimeInterval) {
+    func show(text: String, above rect: CGRect, preferBelow: Bool = false, after delay: TimeInterval) {
         work?.cancel()
         hideEpoch += 1
         let now = CFAbsoluteTimeGetCurrent()
@@ -2177,10 +2384,26 @@ private final class ToolbarTooltipWindow: NSPanel {
             let w = textW + 18
             let h: CGFloat = 23
             var x = rect.midX - w / 2
-            let y = rect.maxY + 8
-            if let screenFrame = NSScreen.screens.first(where: { $0.frame.intersects(rect) }) {
-                let visible = screenFrame.visibleFrame
+            let visible = NSScreen.screens.first(where: { $0.frame.intersects(rect) })?.visibleFrame
+            if let visible {
                 x = max(visible.minX + 6, min(x, visible.maxX - w - 6))
+            }
+            let minAllowedY = (visible?.minY ?? -CGFloat.greatestFiniteMagnitude) + 6
+            let maxAllowedY = (visible?.maxY ?? CGFloat.greatestFiniteMagnitude) - h - 6
+            let showBelow: Bool
+            var y: CGFloat
+            if preferBelow, rect.minY - 8 - h >= minAllowedY {
+                showBelow = true
+                y = rect.minY - 8 - h
+            } else {
+                showBelow = false
+                y = rect.maxY + 8
+                if visible != nil, y > maxAllowedY, rect.minY - 8 - h >= minAllowedY {
+                    y = rect.minY - 8 - h
+                }
+            }
+            if visible != nil {
+                y = min(max(y, minAllowedY), maxAllowedY)
             }
             let finalFrame = NSRect(x: x.rounded(), y: y.rounded(), width: w, height: h)
             self.contentView?.layer?.shadowPath = CGPath(
@@ -2194,14 +2417,16 @@ private final class ToolbarTooltipWindow: NSPanel {
                 self.alphaValue = 1
                 self.orderFrontRegardless()
             } else {
-                // 首次弹出：从按钮上方 3pt + scale(0.96) 向上轻浮展开（origin-aware）
-                self.setFrame(NSRect(x: finalFrame.minX, y: finalFrame.minY - 3, width: w, height: h), display: true)
+                // 首次弹出：按展开方向 3pt + scale(0.96) 轻浮展开（origin-aware）
+                let startY = showBelow ? (finalFrame.minY + 3) : (finalFrame.minY - 3)
+                let anchorY: CGFloat = showBelow ? h : 0
+                self.setFrame(NSRect(x: finalFrame.minX, y: startY, width: w, height: h), display: true)
                 self.alphaValue = 0
                 if let layer = self.contentView?.layer {
                     var t = CATransform3DIdentity
-                    t = CATransform3DTranslate(t, w / 2, 0, 0)
+                    t = CATransform3DTranslate(t, w / 2, anchorY, 0)
                     t = CATransform3DScale(t, 0.96, 0.96, 1)
-                    t = CATransform3DTranslate(t, -w / 2, 0, 0)
+                    t = CATransform3DTranslate(t, -w / 2, -anchorY, 0)
                     CATransaction.begin()
                     CATransaction.setDisableActions(true)
                     layer.transform = t
@@ -2439,9 +2664,9 @@ private final class ToolAttrOuterView: NSView {
 
 @MainActor
 private final class SmartToolAttributePillPanel: NSPanel {
-    private static let pillHeight: CGFloat = 34
-    private static let shadowMargin: CGFloat = 20
-    private static let gapFromBar: CGFloat = 8
+    static let pillHeight: CGFloat = 34
+    static let shadowMargin: CGFloat = 20
+    static let gapFromBar: CGFloat = 8
     private static let fontSizes: [Int] = [12, 14, 17, 21]
 
     private let onColorSelect: (Int) -> Void
@@ -2490,9 +2715,13 @@ private final class SmartToolAttributePillPanel: NSPanel {
     private var openedBelowBar = false
     private var hideToken = 0
     private var isShown = false
+    private var targetVisiblePillFrame: CGRect = .zero
 
     var isShowing: Bool { isShown }
-    var visiblePillFrame: CGRect { frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin) }
+    var isOpenedBelowBar: Bool { openedBelowBar }
+    var visiblePillFrame: CGRect {
+        isShown ? targetVisiblePillFrame : frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin)
+    }
 
     init(
         onColorSelect: @escaping (Int) -> Void,
@@ -2878,8 +3107,9 @@ private final class SmartToolAttributePillPanel: NSPanel {
         }
     }
 
-    func show(anchoredTo buttonRect: CGRect, barRect: CGRect, visible: CGRect, animated: Bool) {
+    func show(anchoredTo buttonRect: CGRect, barRect: CGRect, visible: CGRect, preferBelow: Bool, animated: Bool) {
         hideToken += 1
+        ignoresMouseEvents = false
         contentView?.layoutSubtreeIfNeeded()
         let m = Self.shadowMargin
         let pillW = max(120, ceil(max(pillRoot.fittingSize.width, contentStack.fittingSize.width)))
@@ -2890,16 +3120,21 @@ private final class SmartToolAttributePillPanel: NSPanel {
         if barRect.width >= pillW {
             x = max(barRect.minX, min(x, barRect.maxX - pillW))
         }
-        x = max(visible.minX + 8, min(x, visible.maxX - pillW - 8))
+        x = max(visible.minX + ToolbarPlacementPolicy.screenInset,
+                min(x, visible.maxX - pillW - ToolbarPlacementPolicy.screenInset))
 
-        var y = barRect.maxY + Self.gapFromBar
-        if y + pillH <= visible.maxY - 8 {
-            openedBelowBar = false
-        } else {
-            y = barRect.minY - Self.gapFromBar - pillH
-            openedBelowBar = true
-        }
-        y = min(max(y, visible.minY + 8), visible.maxY - pillH - 8)
+        let placement = ToolbarPlacementPolicy.secondaryVerticalPlacement(
+            barRect: barRect,
+            pillHeight: pillH,
+            gap: Self.gapFromBar,
+            preferBelow: preferBelow,
+            avoidRect: nil,
+            stackGap: 0,
+            visible: visible
+        )
+        openedBelowBar = placement.openedBelowBar
+        let y = placement.y
+        targetVisiblePillFrame = CGRect(x: x.rounded(), y: y.rounded(), width: pillW, height: pillH)
 
         let targetFrame = CGRect(
             x: (x - m).rounded(),
@@ -2962,6 +3197,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
 
     func hide(immediate: Bool) {
         onHoverTip(nil, nil)
+        ignoresMouseEvents = false
         guard isShown || isVisible else { return }
         isShown = false
         hideToken += 1
@@ -2970,6 +3206,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
             IslandMotion.reset(motionHost)
             orderOut(nil)
             alphaValue = 1
+            ignoresMouseEvents = false
             return
         }
         IslandMotion.collapse(
@@ -2982,6 +3219,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
             guard let self, self.hideToken == token, !self.isShown else { return }
             self.orderOut(nil)
             self.alphaValue = 1
+            self.ignoresMouseEvents = false
             IslandMotion.reset(self.motionHost)
         }
     }
@@ -3140,9 +3378,9 @@ private final class BackdropPillOuterView: NSView {
 @MainActor
 private final class SmartBackdropPillPanel: NSPanel {
     static let shadowMargin: CGFloat = 20
-    private static let pillHeight: CGFloat = 34
-    private static let gapAboveBar: CGFloat = 8
-    private static let stackGap: CGFloat = 6
+    static let pillHeight: CGFloat = 34
+    static let gapFromBar: CGFloat = 8
+    static let stackGap: CGFloat = 6
 
     private var currentStyle: BackdropStyle
     private let onStyleChange: (BackdropStyle) -> Void
@@ -3160,6 +3398,14 @@ private final class SmartBackdropPillPanel: NSPanel {
 
     private var hideToken = 0
     private var isShown = false
+    private var openedBelowBar = false
+    private var targetVisiblePillFrame: CGRect = .zero
+
+    var isShowing: Bool { isShown }
+    var isOpenedBelowBar: Bool { openedBelowBar }
+    var visiblePillFrame: CGRect {
+        isShown ? targetVisiblePillFrame : frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin)
+    }
 
     init(
         style: BackdropStyle,
@@ -3394,35 +3640,36 @@ private final class SmartBackdropPillPanel: NSPanel {
         onStyleChange(currentStyle)
     }
 
-    func show(anchoredToBar barRect: CGRect, avoiding avoidRect: CGRect?, visible: CGRect, animated: Bool) {
+    func show(
+        anchoredToBar barRect: CGRect,
+        avoiding avoidRect: CGRect?,
+        visible: CGRect,
+        preferBelow: Bool,
+        animated: Bool
+    ) {
         hideToken += 1
+        ignoresMouseEvents = false
         contentView?.layoutSubtreeIfNeeded()
         let m = Self.shadowMargin
         let pillW = max(240, ceil(max(pillRoot.fittingSize.width, contentStack.fittingSize.width)))
         let pillH = Self.pillHeight
 
         var x = barRect.midX - pillW / 2
-        x = max(visible.minX + 8, min(x, visible.maxX - pillW - 8))
+        x = max(visible.minX + ToolbarPlacementPolicy.screenInset,
+                min(x, visible.maxX - pillW - ToolbarPlacementPolicy.screenInset))
 
-        var y = barRect.maxY + Self.gapAboveBar
-        if let avoidRect, avoidRect.minY >= barRect.maxY - 1 {
-            // 智能打码胶囊位于主栏上方时，将画框胶囊抬升至其上方 6pt；若顶缘空间不足则翻至主栏下方
-            let stackedY = avoidRect.maxY + Self.stackGap
-            if stackedY + pillH <= visible.maxY - 8 {
-                y = stackedY
-            } else {
-                y = barRect.minY - Self.gapAboveBar - pillH
-            }
-        } else if y + pillH > visible.maxY - 8 {
-            y = barRect.minY - Self.gapAboveBar - pillH
-            if let avoidRect, avoidRect.maxY <= barRect.minY + 1 {
-                let stackedBelowY = avoidRect.minY - Self.stackGap - pillH
-                if stackedBelowY >= visible.minY + 8 {
-                    y = stackedBelowY
-                }
-            }
-        }
-        y = min(max(y, visible.minY + 8), visible.maxY - pillH - 8)
+        let placement = ToolbarPlacementPolicy.secondaryVerticalPlacement(
+            barRect: barRect,
+            pillHeight: pillH,
+            gap: Self.gapFromBar,
+            preferBelow: preferBelow,
+            avoidRect: avoidRect,
+            stackGap: Self.stackGap,
+            visible: visible
+        )
+        openedBelowBar = placement.openedBelowBar
+        let y = placement.y
+        targetVisiblePillFrame = CGRect(x: x.rounded(), y: y.rounded(), width: pillW, height: pillH)
 
         let targetFrame = CGRect(
             x: (x - m).rounded(),
@@ -3440,7 +3687,8 @@ private final class SmartBackdropPillPanel: NSPanel {
             outerShadowView.refreshGeometry()
             let reduce = DesignTokens.Motion.reduceMotion
             if animated && !reduce {
-                setFrameOrigin(CGPoint(x: targetFrame.minX, y: targetFrame.minY - 5))
+                let startY = openedBelowBar ? (targetFrame.minY + 5) : (targetFrame.minY - 5)
+                setFrameOrigin(CGPoint(x: targetFrame.minX, y: startY))
             }
             alphaValue = 0
             orderFrontRegardless()
@@ -3480,6 +3728,7 @@ private final class SmartBackdropPillPanel: NSPanel {
 
     func hide(immediate: Bool) {
         onHoverTip(nil, nil)
+        ignoresMouseEvents = false
         guard isShown || isVisible else { return }
         isShown = false
         hideToken += 1
@@ -3487,6 +3736,7 @@ private final class SmartBackdropPillPanel: NSPanel {
         if immediate || DesignTokens.Motion.reduceMotion {
             orderOut(nil)
             alphaValue = 1
+            ignoresMouseEvents = false
             return
         }
         NSAnimationContext.runAnimationGroup({ ctx in
@@ -3498,6 +3748,7 @@ private final class SmartBackdropPillPanel: NSPanel {
                 guard let self, self.hideToken == token, !self.isShown else { return }
                 self.orderOut(nil)
                 self.alphaValue = 1
+                self.ignoresMouseEvents = false
             }
         })
     }
@@ -3792,7 +4043,8 @@ private final class MoreMenuOuterView: NSView {
 @MainActor
 private final class SmartMoreMenuPanel: NSPanel {
     private static let shadowMargin: CGFloat = 20
-    private static let gapFromBar: CGFloat = 8
+    static let gapFromBar: CGFloat = 8
+    static let stackGap: CGFloat = 6
     private static let panelWidth: CGFloat = 176
     private static let cornerRadius: CGFloat = 12
 
@@ -3821,6 +4073,10 @@ private final class SmartMoreMenuPanel: NSPanel {
     private var openedBelowBar = true
 
     var isShowing: Bool { isShown }
+    var preferredPanelHeight: CGFloat {
+        contentView?.layoutSubtreeIfNeeded()
+        return max(68, ceil(contentStack.fittingSize.height))
+    }
 
     init(
         onToggleBackdrop: @escaping () -> Void,
@@ -3968,12 +4224,15 @@ private final class SmartMoreMenuPanel: NSPanel {
     func show(
         anchoredTo buttonRect: CGRect,
         barRect: CGRect,
-        upperAvoidRect: CGRect?,
+        avoidRect: CGRect?,
+        fallbackAvoidRect: CGRect?,
         visible: CGRect,
+        preferBelow: Bool,
         triggerButton: NSView
     ) {
         self.triggerButton = triggerButton
         hideToken += 1
+        ignoresMouseEvents = false
         contentView?.layoutSubtreeIfNeeded()
 
         let m = Self.shadowMargin
@@ -3981,21 +4240,31 @@ private final class SmartMoreMenuPanel: NSPanel {
         let pillH = max(68, ceil(contentStack.fittingSize.height))
 
         var x = buttonRect.midX - pillW / 2
-        x = max(visible.minX + 8, min(x, visible.maxX - pillW - 8))
+        x = max(visible.minX + ToolbarPlacementPolicy.screenInset,
+                min(x, visible.maxX - pillW - ToolbarPlacementPolicy.screenInset))
 
-        let belowY = barRect.minY - Self.gapFromBar - pillH
-        let y: CGFloat
-        if belowY >= visible.minY + 8 {
-            y = belowY
-            openedBelowBar = true
-        } else {
-            var aboveY = barRect.maxY + Self.gapFromBar
-            if let avoid = upperAvoidRect, avoid.minY >= barRect.maxY - 1 {
-                aboveY = avoid.maxY + 6
-            }
-            y = min(aboveY, visible.maxY - pillH - 8)
-            openedBelowBar = false
+        var placement = ToolbarPlacementPolicy.secondaryVerticalPlacement(
+            barRect: barRect,
+            pillHeight: pillH,
+            gap: Self.gapFromBar,
+            preferBelow: preferBelow,
+            avoidRect: avoidRect,
+            stackGap: Self.stackGap,
+            visible: visible
+        )
+        if placement.openedBelowBar != preferBelow, let fallbackAvoidRect {
+            placement = ToolbarPlacementPolicy.secondaryVerticalPlacement(
+                barRect: barRect,
+                pillHeight: pillH,
+                gap: Self.gapFromBar,
+                preferBelow: placement.openedBelowBar,
+                avoidRect: fallbackAvoidRect,
+                stackGap: Self.stackGap,
+                visible: visible
+            )
         }
+        openedBelowBar = placement.openedBelowBar
+        let y = placement.y
 
         let targetFrame = CGRect(
             x: (x - m).rounded(),
@@ -4024,6 +4293,7 @@ private final class SmartMoreMenuPanel: NSPanel {
 
     func hide(immediate: Bool) {
         removeDismissMonitor()
+        ignoresMouseEvents = false
         guard isShown || isVisible else { return }
         isShown = false
         hideToken += 1
@@ -4033,6 +4303,7 @@ private final class SmartMoreMenuPanel: NSPanel {
             IslandMotion.reset(motionHost)
             orderOut(nil)
             alphaValue = 1
+            ignoresMouseEvents = false
             return
         }
 
@@ -4046,6 +4317,7 @@ private final class SmartMoreMenuPanel: NSPanel {
             guard let self, self.hideToken == token, !self.isShown else { return }
             self.orderOut(nil)
             self.alphaValue = 1
+            self.ignoresMouseEvents = false
             IslandMotion.reset(self.motionHost)
         }
     }

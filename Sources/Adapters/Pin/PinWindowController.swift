@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
-import VisionKit
 
 /// 贴图（Pin）控制器：每张贴图一个实例，静态数组持有防提前释放，关闭时移除。
 /// 入口：PinWindowController.pin(_:atGlobalRect:on:)，多张贴图互不影响（各自 scale/alpha/窗口）。
@@ -66,7 +65,7 @@ final class PinWindowController {
     /// 后台静默分析任务（关闭时取消）
     private var liveTextTask: Task<Void, Never>?
     /// 分析结果（nil = 未完成 / 不支持 / 失败）
-    private var liveTextAnalysis: ImageAnalysis?
+    private var liveTextAnalysis: PinLiveTextResult?
     /// 是否处于划词态
     private(set) var isLiveTextActive = false
     /// 分析是否已跑完（无论成否）：避免「分析完了但没结果」时按 T 无休止重跑
@@ -210,7 +209,7 @@ final class PinWindowController {
         _ image: CGImage,
         atGlobalRect rect: CGRect,
         on screen: NSScreen,
-        initialLiveTextAnalysis: ImageAnalysis? = nil,
+        initialLiveTextAnalysis: PinLiveTextResult? = nil,
         activateLiveTextImmediately: Bool = false
     ) -> PinWindowController {
         if areAllPinsHidden {
@@ -275,8 +274,10 @@ final class PinWindowController {
         let backing = max(1, screen.backingScaleFactor)
         let visible = screen.visibleFrame
 
-        let rectValid = rect.width >= 20 && rect.height >= 20
-        let aspectMatches = rectValid && abs((rect.width / rect.height) - imgAspect) <= 0.04
+        let rectValid = rect.width >= 8 && rect.height >= 8
+        let rectAspect = rectValid ? (rect.width / rect.height) : 0
+        let relativeAspectError = abs(rectAspect - imgAspect) / max(imgAspect, 0.0001)
+        let aspectMatches = rectValid && relativeAspectError <= 0.04
         let fitsComfortably = rectValid
             && rect.width <= visible.width * 0.95
             && rect.height <= visible.height * 0.95
@@ -290,8 +291,8 @@ final class PinWindowController {
         let maxW = visible.width * 0.82
         let maxH = visible.height * 0.82
         let fit = min(1.0, min(maxW / logicalW, maxH / logicalH))
-        let w = max(60, (logicalW * fit).rounded())
-        let h = max(60, (logicalH * fit).rounded())
+        let w = max(1, (logicalW * fit).rounded())
+        let h = max(1, (logicalH * fit).rounded())
 
         let center = rectValid ? CGPoint(x: rect.midX, y: rect.midY) : CGPoint(x: visible.midX, y: visible.midY)
         let x = min(max(center.x - w / 2, visible.minX + 12), visible.maxX - w - 12)
@@ -359,17 +360,17 @@ final class PinWindowController {
     }
 
     /// 直接装载外部算好的实况文本结果（外部剪贴板感知复用同一次 Vision 分析）
-    private func applyInitialLiveTextAnalysis(_ analysis: ImageAnalysis?) {
+    private func applyInitialLiveTextAnalysis(_ analysis: PinLiveTextResult?) {
         guard let analysis else { return }
         liveTextTask?.cancel()
         liveTextTask = nil
         liveTextAnalysis = analysis
         liveTextAnalysisFinished = true
-        let hasInteractive = analysis.hasResults(for: .text) || analysis.hasResults(for: .machineReadableCode)
+        let hasInteractive = analysis.hasInteractiveContent
         contentView.setLiveTextAvailable(hasInteractive)
         Log.event(Self.logCategory, "pin.livetext.preloaded", [
             "chars": "\(analysis.transcript.count)",
-            "qr": "\(analysis.hasResults(for: .machineReadableCode))",
+            "qr": "\(analysis.hasQR)",
         ])
     }
 
@@ -395,11 +396,11 @@ final class PinWindowController {
         }
     }
 
-    private func finishLiveTextAnalysis(_ analysis: ImageAnalysis?, elapsedMs: String) {
+    private func finishLiveTextAnalysis(_ analysis: PinLiveTextResult?, elapsedMs: String) {
         liveTextTask = nil
         liveTextAnalysisFinished = true
         liveTextAnalysis = analysis
-        let hasText = analysis?.hasResults(for: .text) ?? false
+        let hasText = analysis?.hasText ?? false
         contentView.setLiveTextAvailable(hasText)
         if hasText, let analysis {
             Log.event(Self.logCategory, "pin.livetext.ready", [
@@ -451,7 +452,7 @@ final class PinWindowController {
             Log.event(Self.logCategory, "pin.livetext.pending")
             return
         }
-        guard analysis.hasResults(for: .text) || analysis.hasResults(for: .machineReadableCode) else {
+        guard analysis.hasInteractiveContent else {
             showHUD("未检测到文字")
             Log.event(Self.logCategory, "pin.livetext.noText")
             return

@@ -2,7 +2,6 @@ import AppKit
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
-import VisionKit
 
 /// 外部剪贴板里「被复制的一张图」的完整快照。
 ///
@@ -12,7 +11,7 @@ import VisionKit
 @MainActor
 struct ClipboardDetectedImage {
     let image: CGImage
-    let analysis: ImageAnalysis
+    let analysis: PinLiveTextResult
     let hasText: Bool
     let hasQR: Bool
     let charCount: Int
@@ -331,8 +330,8 @@ final class ClipboardImageWatcher {
                 return
             }
 
-            let hasText = analysis.hasResults(for: .text)
-            let hasQR = analysis.hasResults(for: .machineReadableCode)
+            let hasText = analysis.hasText
+            let hasQR = analysis.hasQR
             let charCount = analysis.transcript.count
 
             guard hasText || hasQR else {

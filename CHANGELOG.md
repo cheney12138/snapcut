@@ -5,6 +5,25 @@
 
 ---
 
+## [0.6.1.2] — 2026-12-04（贴图逐字精准划词、细长贴图比例修复、标注浮条外侧防遮挡与 Esc 退场零闪烁）
+
+### 视觉与交互优化 & 缺陷修复（Changed / Fixed）
+- **贴图精准逐字划词与中英混排 OCR 引擎升级**：
+  - 新增纯 Core 逐字符选区引擎 [LiveTextSelectionModel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/LiveTextSelectionModel.swift) 与 9 组双口径单测 [test-live-text.sh](file:///Users/qianyuchen/work/screenshot/snapcut/scripts/test-live-text.sh)，重构 [PinLiveTextOverlay.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinLiveTextOverlay.swift) 并联动 [PinContentView.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinContentView.swift)、[PinWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinWindowController.swift)、[ClipboardImageWatcher.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Clipboard/ClipboardImageWatcher.swift) 与 [TextRecognizer.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/OCR/TextRecognizer.swift)：
+    - 移除 VisionKit 黑盒与 `.dataDetectors`（彻底消除 8~10 位业务 ID 被误判为电话号码及外层虚线框干扰），切至 Vision `VNRecognizeTextRequest`（显式 `["zh-Hans", "en-US"]` + `usesLanguageCorrection = false` + `minimumTextHeight = 0`），中英混排与纯代码均输出原生逐字符精确包围盒；
+    - 支持字符边界 1:1 拖选、代码/数字智能双击分词（双击 `"21373780"` 精准只选 `21373780` 不带引号）、三击整视觉行选中、中文 `NLTokenizer` 分词，并对纯 ASCII 代码行 1:1 还原偶发全角标点（含汉字行原样保留中文标点）。
+- **细长单行截图贴图严格 1:1 保持原始比例**：
+  - 修复 [PinWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinWindowController.swift) `aspectSafeRect`：宽高比一致性判定改为相对误差 `≤ 4%` 且取消回退分支独立的 `max(60, ...)` 单边硬钳制，解决单行细长截图直接贴图被纵向拉高变形的问题。
+- **颜色 / 粗细浮条三层避让交互（告别遮挡截图底部）**：
+  - 新增纯 Core 布局策略 [ToolbarPlacementPolicy.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/ToolbarPlacementPolicy.swift) 与 7 组双口径单测 [test-toolbar-placement.sh](file:///Users/qianyuchen/work/screenshot/snapcut/scripts/test-toolbar-placement.sh)，升级 [ToolbarPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/ToolbarPanel.swift)、[OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift) 与 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift)：
+    - 颜色/粗细/字号/马赛克/聚光灯浮条与画框浮条改为**外侧优先**（主栏在框下方时往下展开、主栏在框上方时往上展开，提示泡同步朝外弹出）；
+    - 近底边截图下方放不下「主栏 + 浮条」而上方空间充足时，主栏直接落位框上方不跳动；
+    - 全屏/极限贴边导致浮条或主栏与选区重叠时，画布拖拽标注期间自动淡隐并穿透鼠标，松手即恢复。
+- **消除 `Esc` 退出截图时工具栏闪烁**：
+  - 优化 [ToolbarPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/ToolbarPanel.swift) `dismiss(immediate:)` 与 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) `end()` 退场时序：原生 Liquid Glass 同步撤场并提前至暗色蒙层撤除之前，杜绝 macOS 26 `NSGlassEffectView` 离屏光栅闪白与焦点切换材质重绘。
+
+---
+
 ## [0.6.1.1] — 2026-12-03（滚动截屏 0ms 零闪框后台收尾、自动更新强制前台弹窗确认）
 
 ### 视觉与交互优化 & 缺陷修复（Changed / Fixed）

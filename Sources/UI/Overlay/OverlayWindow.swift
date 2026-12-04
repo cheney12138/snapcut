@@ -444,6 +444,7 @@ final class OverlayView: NSView {
         frozenImage = nil
         frozenSampler = nil
         ignoreNextMouseUpAfterEarlyCommit = false
+        controller.setEditorCanvasInteractionActive(false)
         // 轻提示条显示资格：每轮截图重新问一次（用户刚去授权回来则自动消失）
         axTrusted = AccessibilityPermission.isTrusted()
         axHintDismissed = UserDefaults.standard.bool(forKey: Self.axHintDismissedKey)
@@ -576,6 +577,7 @@ final class OverlayView: NSView {
 
     /// 退出编辑模式（enterEditor 幂等重入用）：phase 回蒙层态
     func exitEditorIfNeeded() {
+        controller.setEditorCanvasInteractionActive(false)
         selectedAnnotationIndex = nil
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
@@ -1587,6 +1589,7 @@ final class OverlayView: NSView {
         super.mouseUp(with: event)
         if ignoreNextMouseUpAfterEarlyCommit {
             ignoreNextMouseUpAfterEarlyCommit = false
+            controller.setEditorCanvasInteractionActive(false)
             Log.event(.overlay, "overlay.mouseup.ignoredAfterEarlyCommit", ["phase": phaseLabel])
             return
         }
@@ -1726,6 +1729,7 @@ final class OverlayView: NSView {
         // 1) 手柄优先：拖手柄改选区（Snow Shot 同款「快速选区修改」）
         if let edge = SelectionGeometry.edge(atLocal: point, in: editorRectLocal) {
             editGesture = .resize(edge: edge, startRect: editorRectLocal)
+            controller.setEditorCanvasInteractionActive(true)
             Log.event(.overlay, "selection.resize.begin", ["edge": "\(edge)"])
             return
         }
@@ -1733,6 +1737,7 @@ final class OverlayView: NSView {
         // 2) 空格 + 选区内拖拽 = 整体移动（保留）
         if spacePressed && editorRectLocal.contains(point) {
             editGesture = .move(startRect: editorRectLocal, startPoint: point)
+            controller.setEditorCanvasInteractionActive(true)
             return
         }
 
@@ -1773,6 +1778,7 @@ final class OverlayView: NSView {
                 shape: .arrow(from: localToAnnotation(point), to: localToAnnotation(point)),
                 colorIndex: session.colorIndex, strokeWidth: session.strokeWidth, text: nil, index: nil
             )
+            controller.setEditorCanvasInteractionActive(true)
         case .rect, .mosaic, .spotlight:
             Log.event(.editor, "editor.shape.begin", [
             "tool": session.currentTool.label,
@@ -1798,12 +1804,14 @@ final class OverlayView: NSView {
                 spotlightCornerStyle: session.spotlightCornerStyle,
                 spotlightDimOpacity: session.spotlightDimOpacity
             )
+            controller.setEditorCanvasInteractionActive(true)
         case .highlight:
             pendingStartPoint = localToAnnotation(point)
             pendingAnnotation = AnnotationModel(
                 shape: .highlight(from: localToAnnotation(point), to: localToAnnotation(point)),
                 colorIndex: session.colorIndex, strokeWidth: session.strokeWidth, text: nil, index: nil
             )
+            controller.setEditorCanvasInteractionActive(true)
         case .ellipse:
             // 圆心圈选：按下点 = 圆心，拖动半径实时更新
             pendingStartPoint = localToAnnotation(point)
@@ -1812,6 +1820,7 @@ final class OverlayView: NSView {
                 shape: .ellipse(center: c, radiusX: 0, radiusY: 0),
                 colorIndex: session.colorIndex, strokeWidth: session.strokeWidth, text: nil, index: nil
             )
+            controller.setEditorCanvasInteractionActive(true)
         }
         needsDisplay = true
     }
@@ -1835,6 +1844,7 @@ final class OverlayView: NSView {
                     initialAnnotation: annot,
                     preMutationSnapshot: session.store.annotations
                 )
+                controller.setEditorCanvasInteractionActive(true)
                 Log.event(.editor, "editor.annotation.handle", ["handle": "\(handle)"])
                 needsDisplay = true
                 controller.refreshToolbar()
@@ -1859,6 +1869,7 @@ final class OverlayView: NSView {
                 initialAnnotation: annot,
                 preMutationSnapshot: session.store.annotations
             )
+            controller.setEditorCanvasInteractionActive(true)
             Log.event(.editor, "editor.annotation.select", ["index": "\(idx)", "shape": "\(annot.shape)"])
             controller.refreshToolbar()
             return
@@ -1877,6 +1888,7 @@ final class OverlayView: NSView {
         }
         // 无工具默认态（用户裁定）：拖动 = 整体移动选区（不用按空格）
         editGesture = .move(startRect: editorRectLocal, startPoint: point)
+        controller.setEditorCanvasInteractionActive(true)
     }
 
     private func syncToolbarForLiveSelection() {
@@ -2121,6 +2133,7 @@ final class OverlayView: NSView {
     }
 
     private func handleEditorMouseUp(_ point: CGPoint) {
+        defer { controller.setEditorCanvasInteractionActive(false) }
         // 已画标注二次编辑：拖拽结束 → 整段拖拽只压一步撤销（单步 ⌘Z）
         if case .editAnnotation(_, _, _, _, let preMutationSnapshot) = editGesture {
             editorSession?.store.commitMutation(previousAnnotations: preMutationSnapshot)
@@ -2217,6 +2230,7 @@ final class OverlayView: NSView {
     /// 放弃」drop。正确语义：pendingAnnotation 的 shape 已随每次 drag 更新
     /// （draw 渲染的就是它 = 用户所见），直接提交 pending 即可。
     func flushPendingAnnotationForExport() {
+        defer { controller.setEditorCanvasInteractionActive(false) }
         guard let pending = pendingAnnotation, editorSession != nil else { return }
         // 合法性只对「零尺寸」形状丢弃；已拖出的几何（drag 更新过）直接落库
         var final = pending
@@ -2255,6 +2269,7 @@ final class OverlayView: NSView {
     }
 
     private func cancelPendingLocal() {
+        controller.setEditorCanvasInteractionActive(false)
         pendingAnnotation = nil
         pendingStartPoint = nil
         needsDisplay = true
