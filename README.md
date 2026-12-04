@@ -14,7 +14,7 @@
 [![Release](https://img.shields.io/github/v/release/cheney12138/snapcut?style=flat-square&label=Latest&color=30D158)](https://github.com/cheney12138/snapcut/releases/latest)
 [![Offline](https://img.shields.io/badge/Privacy-100%25%20Local%20Offline-5856D6?style=flat-square)](#为什么做-snapcut)
 
-[立即下载 DMG](https://github.com/cheney12138/snapcut/releases/latest) · [核心能力](#核心能力) · [快捷键速查](#快捷键速查) · [安装与授权](#安装与首次授权) · [从源码构建](#从源码构建) · [更新日志](CHANGELOG.md)
+[立即下载 DMG](https://github.com/cheney12138/snapcut/releases/latest) · [交互演示页](docs/index.html) · [核心能力](#核心能力) · [快捷键速查](#快捷键速查) · [安装与授权](#安装与首次授权) · [问题反馈](https://github.com/cheney12138/snapcut/issues/new) · [更新日志](CHANGELOG.md)
 
 </div>
 
@@ -64,7 +64,7 @@ Snapcut 把这些高频动作收拢进一套**克制、通透、0 延迟**的 ma
 
 - **全手势轻悬浮**：滚轮/捏合无极缩放、双击 `1:1` 像素复位、**`⌥ / ⇧ + 滚轮` 与 `[` / `]` 平滑调透明度**、**`D` 一键切换 50% 重叠对比**（右键内置 5 档透明度预设菜单）。
 - **贴图原地无损标注（`E`）**：悬停贴图右上角铅笔按钮或按 `E`，直接在贴图原位呼出完整编辑器补充箭头/打码/聚光灯，回车原地换图并自动复制，且保留原始底图与矢量标注层，后续仍可反复无损再编辑。
-- **原生实况文本划词（`T`）**：后台静默分析贴图文字，有字时一键开启 macOS VisionKit Live Text，直接在贴图上逐字划选复制。
+- **逐字精准划词（`T`）**：基于 Vision 原生逐字符包围盒离线分析，支持中英混排逐字拖选与代码/JSON 智能双击分词（双击 `"21373780"` 精准只选 `21373780` 不带引号），彻底移除系统 DataDetector 电话号码虚线框干扰。
 - **磁吸拼贴 & 随手拖出**：多张贴图靠近自动磁吸成组、支持一键合并拼贴；悬停左上角「拖出」胶囊或 `⌃ + 拖拽` 直接把 PNG 文件拖进聊天窗口或设计稿。
 
 ### 4. 结构化 OCR 与剪贴板智能感知
@@ -72,7 +72,7 @@ Snapcut 把这些高频动作收拢进一套**克制、通透、0 延迟**的 ma
 - **通透液态玻璃结果面板**：保留真实通透玻璃质感与双层光学投影，本地离线将截图解析为标题、自然段、多级列表、二维码与**无竖线真表格**。
 - **多行折行表格精准还原**：结合 `< 2ms` 纯 CoreGraphics 表格横分隔线检测与无边框纯几何/语境双模合并，避免表格单元格内折行被误拆成多行。
 - **双格式自由复制**：标题栏 `⌘M` 瞬切「排版 / Markdown」；复制「排版」原子写入 `HTML + RTF + 纯文本`，粘进飞书 / Notion / Word / 备忘录直接还原真表格与真列表。
-- **外部剪贴板轻提示**：在其他 App 复制图片后后台静默检测，**仅当图中包含文字或二维码时**浮现「贴图划词 / 提取排版」入口，纯照片和表情包 0 打扰。
+- **外部剪贴板轻提示（可选，默认关闭）**：在「设置 → 通用 → 反馈」开启后，在其他 App 复制含文字或二维码的图片时，右下角轻提示「贴图划词 / 提取排版」入口，纯照片和表情包静默跳过。
 
 ### 5. 视觉记忆库（Visual Memory Spotlight）
 
@@ -116,7 +116,7 @@ Snapcut 把这些高频动作收拢进一套**克制、通透、0 延迟**的 ma
 #### 桌面贴图 & 视觉记忆库
 | 场景 | 操作与快捷键 |
 | :--- | :--- |
-| **桌面贴图** | `E` 原地标注 · `T` 实况文本划词 · `D` 50% 对比 · `⌥/⇧ + 滚轮` 或 `[` `]` 调透明度 · `0` 复位 · `⌃ + 拖拽` 拖出文件 · `Esc` 关闭 |
+| **桌面贴图** | `E` 原地标注 · `T` 实况文本划词 · `D` 50% 对比 · `⌥/⇧ + 滚轮` 或 `[` `]` 调透明度 · `0` 复位 · `⌃ + 拖拽` 拖出文件 · `⌘ W` / `Esc` 关闭（`⇧ ⌘ W` 关整组） |
 | **视觉记忆库** | `Return` 复制原图 · `⌘ E` 重开编辑 · `⌘ P` 贴到桌面 · `⌘ C` 复制识别文字 · `⌘ S` 星标置顶 · `⌘ ⌫` 删除 · `@App` / `@star` 过滤 |
 
 </details>
@@ -127,16 +127,30 @@ Snapcut 把这些高频动作收拢进一套**克制、通透、0 延迟**的 ma
 
 ### 系统要求
 - **macOS 15.0 (Sequoia)** 及以上（原生适配 macOS 26 Tahoe Liquid Glass）
-- Apple Silicon（`arm64`；如需 Intel 通用包可自行构建）
+- **Apple Silicon（M1 / M2 / M3 / M4，`arm64`）**
+
+> [!IMPORTANT]
+> **安装前须知（两项使用提醒）**
+>
+> 1. **首次打开如提示「无法验证开发者 / 已损坏」**：  
+>    Snapcut 目前为个人独立开源维护项目，使用固定自签证书签名（用于保证更新后 TCC 权限不失效），尚未接入 Apple Developer 付费公证。首次拖入「应用程序」后，如遇系统 Gatekeeper 拦截，在终端执行一行命令解除隔离属性即可正常打开：
+>    ```bash
+>    xattr -cr /Applications/Snapcut.app
+>    ```
+>    也可在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或直接拉取源码自行构建验证。
+> 2. **芯片架构说明**：  
+>    GitHub Releases 当前预编译 DMG 面向 **Apple Silicon（`arm64`）** Mac。如果你使用的是 **Intel Mac（`x86_64`）**，可从源码构建通用包（如 `MCAK_ARCHS="arm64 x86_64" mcak release <版本>`），或在 [Issues](https://github.com/cheney12138/snapcut/issues/new) 留言反馈需求。
 
 ### 安装步骤
-1. 前往 [GitHub Releases](https://github.com/cheney12138/snapcut/releases/latest) 下载最新版 `Snapcut-x.y.z.dmg`。
-2. 打开 DMG，将 **Snapcut.app** 拖入 `Applications`（应用程序）文件夹并启动。
+1. 前往 [GitHub Releases](https://github.com/cheney12138/snapcut/releases/latest) 下载最新版 `Snapcut-x.y.z.dmg`（或先打开 [docs/index.html](docs/index.html) 交互演示页预览核心功能）。
+2. 打开 DMG，将 **Snapcut.app** 拖入 `Applications`（应用程序）文件夹；若首次启动触发 Gatekeeper 拦截，按上方「安装前须知」执行 `xattr -cr /Applications/Snapcut.app` 后启动。
 3. **首次权限引导**：
    - **屏幕录制（必需）**：用于截图与区域录屏，应用内置贴身拖拽引导浮窗，拖入系统设置列表即可完成授权；
    - **辅助功能（可选）**：开启后解锁智能框选 UI 控件级识别与录屏按键浮标（未授权仍可正常使用视觉框选、全部标注、OCR 与点击涟漪）；
    - **麦克风（按需）**：仅在开启录屏麦克风收录时由系统请求一次。
-4. **自动更新**：内置 Sparkle 2（EdDSA 签名校验），通过菜单栏「检查更新…」或每日静默检测原地升级。
+4. **版本更新与反馈**：
+   - 内置 Sparkle 2（EdDSA 签名校验），通过菜单栏「更新」或每日自动检测发现新版本时，**前台弹窗展示更新日志并由你亲自确认后才安装**，绝不后台静默替换；
+   - 使用中遇到问题或有建议，可在应用内「设置 → 关于 → 一键 Issue」自动附带版本与系统信息快速反馈。
 
 ---
 
