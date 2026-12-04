@@ -1,183 +1,82 @@
 <div align="center">
 
-<img src="docs/assets/app-icon.png" width="108" height="108" alt="Snapcut App Icon" />
+<img src="docs/assets/app-icon.png" width="96" height="96" alt="Snapcut" />
 
 # Snapcut
 
-### 一秒拿到截图，顺手把一切做完。
+**为 macOS 15+ 打造的轻量原生截图与录屏工作台**  
+纯 Swift 6 + AppKit · 液态玻璃原生交互 · 100% 本地离线，无账号、不联网
 
-**为 macOS 15+ 打造的原生截图、二次可编辑标注、桌面贴图、结构化 OCR、滚动长图与区域录屏工作台。**  
-纯 Swift 6 + AppKit 编写 · 液态玻璃原生交互 · 100% 本地离线，无账号、无上传、无遥测。
-
-[![macOS](https://img.shields.io/badge/macOS-15.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white)](https://github.com/cheney12138/snapcut/releases)
-[![Swift](https://img.shields.io/badge/Swift-6.0%20Strict%20Concurrency-F05138?style=flat-square&logo=swift&logoColor=white)](#从源码构建)
+[![macOS](https://img.shields.io/badge/macOS-15.0%2B-007AFF?style=flat-square&logo=apple&logoColor=white)](https://github.com/cheney12138/snapcut/releases/latest)
 [![Release](https://img.shields.io/github/v/release/cheney12138/snapcut?style=flat-square&label=Latest&color=30D158)](https://github.com/cheney12138/snapcut/releases/latest)
-[![Offline](https://img.shields.io/badge/Privacy-100%25%20Local%20Offline-5856D6?style=flat-square)](#为什么做-snapcut)
+[![Offline](https://img.shields.io/badge/Privacy-100%25%20Offline-5856D6?style=flat-square)](#安装与使用须知)
 
-[立即下载 DMG](https://github.com/cheney12138/snapcut/releases/latest) · [交互演示页](docs/index.html) · [核心能力](#核心能力) · [快捷键速查](#快捷键速查) · [安装与授权](#安装与首次授权) · [问题反馈](https://github.com/cheney12138/snapcut/issues/new) · [更新日志](CHANGELOG.md)
+[**下载最新 DMG**](https://github.com/cheney12138/snapcut/releases/latest) · [**交互演示页**](docs/index.html) · [**安装须知**](#安装与使用须知) · [**提交反馈**](https://github.com/cheney12138/snapcut/issues/new) · [**更新日志**](CHANGELOG.md)
 
 </div>
 
 ---
 
-## 为什么做 Snapcut？
+## 核心功能
 
-日常写文档、提 Bug、做代码评审、发操作演示时，截图只是动作的起点，后面的**圈重点、打码脱敏、贴在桌面对照、抄表格文字、录段带讲解的 GIF、翻回半小时前那张图**才是真正耗时间的地方。
+> 真实操作截图与演示动图补充中（欢迎先打开 [docs/index.html](docs/index.html) 体验交互演示）。
 
-Snapcut 把这些高频动作收拢进一套**克制、通透、0 延迟**的 macOS 原生工作流里：
-
-| 原则 | Snapcut 的做法 |
-| :--- | :--- |
-| **秒开无阻** | 截图遮罩 0ms 上屏，视觉记忆库 Spotlight 面板 `< 30ms` 瞬弹，不抢多余焦点 |
-| **所见即所得** | 编辑预览与最终导出像素级一致，液态玻璃浮动条与红框永不入图 |
-| **100% 本地离线** | OCR 文字识别、多行表格还原、敏感信息自动脱敏、录屏混音与转 GIF 全部本机完成 |
-| **可反悔编辑** | 已画标注随时移动、缩放、改字、改色；历史截图与桌面贴图均保留矢量层支持二次编辑 |
-| **零剪贴板污染** | Toast、桌面贴图与视觉记忆卡片均可直接拖出 PNG 文件到飞书 / 微信 / Figma / 浏览器 |
-| **一次授权稳如磐石** | 固定签名证书锚定 TCC 权限，支持 Sparkle 2（EdDSA 签名）无感原地更新 |
+- **智能框选 & 可二次编辑标注** — 自动识别窗口、表格与控件，支持箭头、矩形、文字、像素/模糊打码（含敏感信息一键脱敏 `⇧M`）、聚光灯与画框美化；已画标注随时拖动、改字、改色。
+- **桌面贴图 & 逐字精准划词** — 悬浮贴图支持缩放、调透明度、原地无损再标注（`E`）与多图磁吸拼贴；按 `T` 开启 Vision 逐字划词，代码/JSON 双击精准选纯数字与标识符（不带引号）。
+- **滚动长图 & 结构化 OCR** — 60fps 流式拼接长截图并 0ms 后台导出；离线识别二维码与多行表格，一键复制排版（直接粘进飞书/Notion 还原真表格）或 Markdown。
+- **区域录屏 & 一键转 GIF** — 支持 MP4 / GIF 录制、系统声与麦克风双路混音、3 秒倒计时、鼠标点击涟漪、快捷键浮标与头尾裁剪。
+- **视觉记忆库（`⌥⌘V`）** — 自动建立本地 OCR 全文索引，按图内文字、来源 App 或星标秒搜历史截图，支持拖出 PNG 或带矢量层重开编辑。
 
 ---
 
-## 核心能力
+## 安装与使用须知
 
-### 1. 智能框选、8 项二次可编辑标注与多格式取色
+### 系统要求
+- **macOS 15.0+**（适配 macOS 26 Liquid Glass）· **Apple Silicon（`arm64`）**
 
-- **AX + Vision 双轨智能框选**：同时探测应用原生辅助功能元素与冻结帧视觉矩形，支持 **4 级表格精准识别**（`单元格 → 行 → 列 → 整表`），滚轮或 `↑` / `↓` 逐级切换，单击 0ms 确认进入编辑；悬停命中时可直接按 `O` 直出结构化 OCR、按 `P` 直接贴图上屏，按住 `Option` 随时退回自由拖选。
-- **8 种标注工具 + 完整二次编辑**：
-  - 支持 **箭头 (`1`)、矩形 (`2`)、椭圆 (`3`)、文字 (`4`)、打码 (`5`)、序号 (`6`)、高亮 (`7`)、聚光灯 (`8`)**；
-  - **像素 / 高斯模糊双风格打码**：`5` 号工具二级浮岛可一键切换「像素 / 模糊」（Metal 防黑边局部高斯模糊），并内置**智能一键脱敏 (`⇧M`)** 自动遮挡手机号、邮箱、API Key、JWT、IP 等敏感信息；
-  - **舞台聚光灯高亮**：支持多块区域联合挖空不叠黑、圆角/直角形态与 `30%–80%` 压暗浓度调节，箭头与文字永远清晰叠在暗罩之上；
-  - **已画标注随时返工**：选择态单击选中标注即可整体拖动、拉柄调形、双击文字原地无偏移改字、实时改色/改粗/改风格、`Delete` 单条删除、方向键 `1pt / 10pt` 微调；
-  - **克制画框美化（Backdrop）**：内置多套纯色/渐变画布、圆角投影、比例预设与边缘色自动均衡。
-- **11×11 放大镜一键取色**：选区态实时跟随放大镜，按 `⇧C` 循环切换 **`HEX` / `RGB` / `HSL`**，按 `C` 一键复制并弹出圆角色卡轻提示 Toast。
+> [!IMPORTANT]
+> **首次安装前注意两件事**
+>
+> 1. **首次打开如提示「无法验证开发者 / 已损坏」**：  
+>    Snapcut 为个人开源项目，使用固定自签证书签名（确保升级后权限不失效），未接入 Apple Developer 付费公证。拖入「应用程序」后在终端执行一行即可：
+>    ```bash
+>    xattr -cr /Applications/Snapcut.app
+>    ```
+>    也可在「系统设置 → 隐私与安全性」底部点「仍要打开」。
+> 2. **芯片架构**：  
+>    Releases 预编译包面向 **Apple Silicon（M 系列）**。Intel Mac 用户可自行构建通用包（`MCAK_ARCHS="arm64 x86_64" mcak release <版本>`）或提 [Issue](https://github.com/cheney12138/snapcut/issues/new)。
 
-### 2. 区域录屏、双路混音、演示增强与头尾裁剪转 GIF
-
-- **MP4 / GIF 双格式录制**：基于 `ScreenCaptureKit` 硬件管线，MP4 支持 `30 / 60 fps` 与 **高清 / 标准 / 轻量** 三档压缩画质（轻量档自动将超 1440px 画面硬件等比缩放控体积），GIF 支持 `10–24 fps` 与 `1x 轻量 / 原画质`；120Hz 灵动玻璃控制栏在切格式、切画质、开录收缩时平滑弹簧形变。
-- **独立双路实时混音**：系统声音与麦克风可独立开关，双开时以视频首帧为主时钟实时混成单条 48kHz Stereo AAC 音轨，内置 `tanh` 软削波防爆音，录制态实时跳动灵动岛声波指示。
-- **演示增强 & 录前倒计时**：
-  - **鼠标点击涟漪**：0 权限开箱即用，左键系统蓝柔光环、右键琥珀橙环、拖拽轻光点跟随；
-  - **按键浮标（Keystroke HUD）**：底部居中深色毛玻璃胶囊，默认仅回显快捷键组合与控制键（连按合并 `×N`），普通打字与系统密码框自动静默保护隐私；通过 SCK 窗口白名单所见即所得录进画面，控制条与红框 100% 不入镜；
-  - **录前 3 秒倒计时**：倒计时卡片居中浮现在录制选区正中，3 秒内底层窗口可正常操作，`Esc` 随时退回准备态。
-- **头尾快裁 + 一键转 GIF**：录制完成内置磨砂玻璃预览窗，左右拖动磨砂白裁剪柄实时预览区间，优先无损直裁原地替换；支持将 MP4（或指定裁剪片段）流式转为循环 GIF（60 秒硬上限，20–60 秒自动温和瘦身）。
-
-### 3. 桌面贴图工作台（Pin）
-
-- **全手势轻悬浮**：滚轮/捏合无极缩放、双击 `1:1` 像素复位、**`⌥ / ⇧ + 滚轮` 与 `[` / `]` 平滑调透明度**、**`D` 一键切换 50% 重叠对比**（右键内置 5 档透明度预设菜单）。
-- **贴图原地无损标注（`E`）**：悬停贴图右上角铅笔按钮或按 `E`，直接在贴图原位呼出完整编辑器补充箭头/打码/聚光灯，回车原地换图并自动复制，且保留原始底图与矢量标注层，后续仍可反复无损再编辑。
-- **逐字精准划词（`T`）**：基于 Vision 原生逐字符包围盒离线分析，支持中英混排逐字拖选与代码/JSON 智能双击分词（双击 `"21373780"` 精准只选 `21373780` 不带引号），彻底移除系统 DataDetector 电话号码虚线框干扰。
-- **磁吸拼贴 & 随手拖出**：多张贴图靠近自动磁吸成组、支持一键合并拼贴；悬停左上角「拖出」胶囊或 `⌃ + 拖拽` 直接把 PNG 文件拖进聊天窗口或设计稿。
-
-### 4. 结构化 OCR 与剪贴板智能感知
-
-- **通透液态玻璃结果面板**：保留真实通透玻璃质感与双层光学投影，本地离线将截图解析为标题、自然段、多级列表、二维码与**无竖线真表格**。
-- **多行折行表格精准还原**：结合 `< 2ms` 纯 CoreGraphics 表格横分隔线检测与无边框纯几何/语境双模合并，避免表格单元格内折行被误拆成多行。
-- **双格式自由复制**：标题栏 `⌘M` 瞬切「排版 / Markdown」；复制「排版」原子写入 `HTML + RTF + 纯文本`，粘进飞书 / Notion / Word / 备忘录直接还原真表格与真列表。
-- **外部剪贴板轻提示（可选，默认关闭）**：在「设置 → 通用 → 反馈」开启后，在其他 App 复制含文字或二维码的图片时，右下角轻提示「贴图划词 / 提取排版」入口，纯照片和表情包静默跳过。
-
-### 5. 视觉记忆库（Visual Memory Spotlight）
-
-- **`⌥⌘V` 秒搜历史截图**：每次导出自动静默建立本地 OCR 全文索引，支持按**图内文字、来源 App、窗口标题、尺寸与日期**多维检索，高亮匹配片段。
-- **星标置顶 + 来源 App 过滤**：卡片右上角点星标或按 `⌘S` 置顶，**星标条目永久免于数量淘汰与自动过期清理**；搜索栏下方提供 `全部 / ★ 星标 / 高频来源 App` 胶囊过滤条，并支持搜索框输入 `@App 关键词`、`@star` 叠加筛选。
-- **可控清理与可反悔重编**：支持右键「删除」或 `⌘⌫` 单条删除，浮窗底栏与设置页均提供「清理未星标 / 清空全部」手动清理及「不清理 / 7 天 / 30 天 / 90 天」按天自动清理；卡片支持直拖出图、重新打开带矢量层继续编辑。
-
-### 6. 60fps 流式滚动长图
-
-- 选定滚动区域后按 `S` 进入流式采集，自动屏蔽固定顶栏与侧边栏、基于原始关键帧防来回滚动漂移与重复拼接，滚动到底自动蓄力收口并进入编辑器继续标注导出。
+### 快速开始
+1. 前往 [Releases](https://github.com/cheney12138/snapcut/releases/latest) 下载最新 `Snapcut-*.dmg`，拖入 `Applications` 启动。
+2. 按首次引导开启 **屏幕录制权限**（必需）；如需控件级智能框选与录屏按键浮标，可按需开启 **辅助功能权限**。
+3. 内置 Sparkle 2 更新检查，有新版本时**前台弹窗确认后安装**；遇到问题可在「设置 → 关于 → 一键 Issue」快速反馈。
 
 ---
 
-## 快捷键速查
+<details>
+<summary><strong>常用快捷键（默认配置，均可在设置中自定义）</strong></summary>
 
-<details open>
-<summary><strong>点击展开 / 收起默认快捷键一览（均可在设置面板自定义）</strong></summary>
-
-#### 全局热键
-| 操作 | 默认快捷键 |
+| 场景 | 快捷键 |
 | :--- | :--- |
-| 区域截图（智能框选） | `⌘ ⇧ A` |
-| 全屏截图 | `⌘ ⇧ S` |
-| 区域录屏（MP4） | `⌥ ⌘ R` |
-| 区域录制 GIF | `⌥ ⌘ G` |
-| 呼出视觉记忆库（Spotlight） | `⌥ ⌘ V` |
-| 隐藏 / 恢复全部桌面贴图（Boss Key） | `⌥ ⌘ P` |
+| 全局操作 | `⌘⇧A` 区域截图 · `⌘⇧S` 全屏截图 · `⌥⌘R` 录视频 · `⌥⌘G` 录 GIF · `⌥⌘V` 视觉记忆库 · `⌥⌘P` 隐藏/恢复全部贴图 |
+| 编辑画布 | `1`–`8` 切换标注工具 · `⇧M` 一键脱敏 · `S` 滚动长图 · `O` 取字 · `P` 贴图 · `Return` 复制 · `⌘S` 保存 · `⌘W` / `Esc` 退出 |
+| 桌面贴图 | `E` 原地标注 · `T` 逐字划词 · `D` 50% 对比 · `⌥/⇧+滚轮` 或 `[` `]` 调透明度 · `⌃+拖拽` 拖出文件 · `⌘W` 关单张 · `⇧⌘W` 关整组 |
 
-#### 选区与编辑器内
-| 操作 | 快捷键 |
-| :--- | :--- |
-| 标注工具直选 | `1` 箭头 · `2` 矩形 · `3` 椭圆 · `4` 文字 · `5` 打码 · `6` 序号 · `7` 高亮 · `8` 聚光灯 |
-| 智能框选切层 / 直达 | `↑` / `↓` 或滚轮切层 · `O` 直出 OCR · `P` 直贴 · 按住 `Option` 自由拖选 |
-| 放大镜取色（选区态） | `C` 复制色值 · `⇧ C` 切换 HEX / RGB / HSL |
-| 智能一键脱敏 | `⇧ M` |
-| 完成并复制 / 保存 / 快速保存 | `Return` / `⌘ S` / `⌘ ⌥ S` |
-| 撤销 / 重做 / 隐藏工具栏 | `⌘ Z` / `⌘ ⇧ Z` / `H` |
-| 滚动长图 / 切入录屏 / 切入 GIF | `S` / `R` / `G` |
-| OCR 面板切换排版与 Markdown | `⌘ M` |
+</details>
 
-#### 桌面贴图 & 视觉记忆库
-| 场景 | 操作与快捷键 |
-| :--- | :--- |
-| **桌面贴图** | `E` 原地标注 · `T` 实况文本划词 · `D` 50% 对比 · `⌥/⇧ + 滚轮` 或 `[` `]` 调透明度 · `0` 复位 · `⌃ + 拖拽` 拖出文件 · `⌘ W` / `Esc` 关闭（`⇧ ⌘ W` 关整组） |
-| **视觉记忆库** | `Return` 复制原图 · `⌘ E` 重开编辑 · `⌘ P` 贴到桌面 · `⌘ C` 复制识别文字 · `⌘ S` 星标置顶 · `⌘ ⌫` 删除 · `@App` / `@star` 过滤 |
+<details>
+<summary><strong>从源码构建</strong></summary>
+
+需要 Xcode 16+（Swift 6）与 `xcodegen`（`brew install xcodegen`）：
+
+```bash
+git clone https://github.com/cheney12138/snapcut.git
+cd snapcut
+mcak dev    # 或 make dev && open build/Snapcut.app
+```
 
 </details>
 
 ---
 
-## 安装与首次授权
-
-### 系统要求
-- **macOS 15.0 (Sequoia)** 及以上（原生适配 macOS 26 Tahoe Liquid Glass）
-- **Apple Silicon（M1 / M2 / M3 / M4，`arm64`）**
-
-> [!IMPORTANT]
-> **安装前须知（两项使用提醒）**
->
-> 1. **首次打开如提示「无法验证开发者 / 已损坏」**：  
->    Snapcut 目前为个人独立开源维护项目，使用固定自签证书签名（用于保证更新后 TCC 权限不失效），尚未接入 Apple Developer 付费公证。首次拖入「应用程序」后，如遇系统 Gatekeeper 拦截，在终端执行一行命令解除隔离属性即可正常打开：
->    ```bash
->    xattr -cr /Applications/Snapcut.app
->    ```
->    也可在「系统设置 → 隐私与安全性」底部点击「仍要打开」，或直接拉取源码自行构建验证。
-> 2. **芯片架构说明**：  
->    GitHub Releases 当前预编译 DMG 面向 **Apple Silicon（`arm64`）** Mac。如果你使用的是 **Intel Mac（`x86_64`）**，可从源码构建通用包（如 `MCAK_ARCHS="arm64 x86_64" mcak release <版本>`），或在 [Issues](https://github.com/cheney12138/snapcut/issues/new) 留言反馈需求。
-
-### 安装步骤
-1. 前往 [GitHub Releases](https://github.com/cheney12138/snapcut/releases/latest) 下载最新版 `Snapcut-x.y.z.dmg`（或先打开 [docs/index.html](docs/index.html) 交互演示页预览核心功能）。
-2. 打开 DMG，将 **Snapcut.app** 拖入 `Applications`（应用程序）文件夹；若首次启动触发 Gatekeeper 拦截，按上方「安装前须知」执行 `xattr -cr /Applications/Snapcut.app` 后启动。
-3. **首次权限引导**：
-   - **屏幕录制（必需）**：用于截图与区域录屏，应用内置贴身拖拽引导浮窗，拖入系统设置列表即可完成授权；
-   - **辅助功能（可选）**：开启后解锁智能框选 UI 控件级识别与录屏按键浮标（未授权仍可正常使用视觉框选、全部标注、OCR 与点击涟漪）；
-   - **麦克风（按需）**：仅在开启录屏麦克风收录时由系统请求一次。
-4. **版本更新与反馈**：
-   - 内置 Sparkle 2（EdDSA 签名校验），通过菜单栏「更新」或每日自动检测发现新版本时，**前台弹窗展示更新日志并由你亲自确认后才安装**，绝不后台静默替换；
-   - 使用中遇到问题或有建议，可在应用内「设置 → 关于 → 一键 Issue」自动附带版本与系统信息快速反馈。
-
----
-
-## 从源码构建
-
-### 环境依赖
-- Xcode 16+（Swift 6.0）
-- [`xcodegen`](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
-- （推荐）[`mcak`](https://github.com/cheney12138/macos-app-kit) 用于固定证书签名、TCC 稳定性体检与一键发版
-
-### 构建与运行
-
-```bash
-# 1. 克隆仓库
-git clone https://github.com/cheney12138/snapcut.git
-cd snapcut
-
-# 2. 使用 mcak 构建、固定证书签名并优雅重启（推荐）
-mcak dev
-
-# 或使用 Makefile 构建并运行
-make dev
-open build/Snapcut.app
-```
-
----
-
-## 更新日志与路线图
-
-查看完整版本演进与历史改动：[CHANGELOG.md](CHANGELOG.md) · [产品路线图](docs/10-v0.4-roadmap-design.md)
+[更新日志](CHANGELOG.md) · [反馈问题 / 提建议](https://github.com/cheney12138/snapcut/issues/new)
