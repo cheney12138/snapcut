@@ -5,6 +5,23 @@
 
 ---
 
+## [0.6.1.4] — 2026-12-05（多屏贴图精准落位、录屏导出控制条自适应伸缩与全链路稳定性加固）
+
+### 缺陷修复 & 体验优化（Fixed / Changed）
+- **多屏贴图精准落位（根治副屏贴图跑到另一块屏/出屏）**：
+  - 修复 [PinWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinWindowController.swift) 初始化 `PinWindow` 时将 AppKit 全局坐标传给带 `screen:` 参数构造器导致二次叠加 `screen.frame.origin` 的核心缺陷，并补齐显式全局 frame 锚定与异常跨屏自愈；同时修复副屏贴图按 `E` 进入原地标注因先 `orderOut` 导致编辑器跳回主屏的问题。
+  - 在纯 Core [ScreenFollowResolver.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/ScreenFollowResolver.swift) 新增 `resolveDisplayID(for:screens:preferredDisplayID:)`（按最大交集面积选屏）与 5 组多屏回归单测（[TestScreenFollowMain.swift](file:///Users/qianyuchen/work/screenshot/snapcut/scripts/TestScreenFollowMain.swift)），并在 [DisplayRegistry.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Platform/DisplayRegistry.swift)、[PortConformances.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/PortConformances.swift)、[PinAssembleEngine.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinAssembleEngine.swift)、[PinMagnetRegistry.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinMagnetRegistry.swift)、[OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift)、[AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift) 与 [CollageEditorWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/CollageEditor/CollageEditorWindowController.swift) 全链路统一多屏解析，彻底消除接缝 1pt 擦边误命中主屏。
+- **录屏控制条导出态自适应宽度 & 录屏/预览链路全面修复**：
+  - 优化 [RecordingControlBar.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/RecordingControlBar.swift)：阶段切到「已暂停」「正在导出…」或计时器变宽时自动触发液态玻璃弹簧伸缩，优化左侧状态圆点光学内边距（彻底解决「正在导出…」左侧黄点贴边裁切），禁用态屏蔽按钮悬停与提示，并为控制条 Tooltip 增加屏幕边界钳制。
+  - 修复 [SCKScreenRecorder.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/SCKScreenRecorder.swift) 重建录制请求漏传 `includedOverlayWindowIDs`（鼠标点击涟漪与按键浮标现已正常录进 MP4/GIF）、补齐 `AVAssetWriter` 状态校验与半截文件清理、修复异步启动窗口期取消导致后台永续录制锁死。
+  - 修复 [VideoPreviewPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/VideoPreviewPanel.swift) 与 [GIFPreviewPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/GIFPreviewPanel.swift) Retina 宽扁/窄高选区 2× 比例失真、`GIFPreviewPanel` 后台误吞 `Space`/`Esc`、转 GIF 处理中播放快捷键绕过及小尺寸底栏省略号，双预览窗补齐 `⌘W` 关闭。
+- **编辑器、贴图、通知、设置与热键稳定性加固**：
+  - [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) 与 [AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift)：补齐异步截屏代际校验与失败收尾、`openEditor`/倒计时缺屏保护、滚动报错恢复冻结底图防穿底、延时倒计时状态占位（防 `Esc` 热键冲突）、设置窗截图后不打入后台、Spotlight 开着按截图热键不抢焦点。
+  - [OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift)、[CollageEditorWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/CollageEditor/CollageEditorWindowController.swift) 与 [AnnotationModel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/AnnotationModel.swift)：导出前自动提交活跃文字输入并补齐 `.ellipse` 落库；选区平移同步更新撤销/重做历史快照，消除 `⌘Z` 坐标错位。
+  - [CaptureToast.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Notification/CaptureToast.swift)、[OCRResultPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/OCR/OCRResultPanel.swift)、[GroupBorderPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/GroupBorderPanel.swift)、[PinMagnetRegistry.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Pin/PinMagnetRegistry.swift)、[SettingsWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Settings/SettingsWindowController.swift)、[ExportCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Export/ExportCoordinator.swift)、[HistorySpotlightPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/History/HistorySpotlightPanel.swift)、[ToolbarPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/ToolbarPanel.swift) 与 [CarbonHotKeyCenter.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Hotkey/CarbonHotKeyCenter.swift)：修复旧 Toast 误取消新定时器、补齐 OCR 浮层 `⌘A` 与历史窗 `⌘W`、修复 Boss Key 焦点归还与防托盘反弹、拼贴顶栏屏顶边界钳制、纯二维码防误进空划词态、标注改宽高比后同步缩放基准、设置页热键合法性校验与全槽位判重、导出写入失败提示与文件名清洗。
+
+---
+
 ## [0.6.1.3] — 2026-12-04（菜单栏控制中心快捷面板、编辑态 `⌘W` 关闭、设置一键 Issue、剪贴板识图默认关闭与静态交互演示页）
 
 ### 新增功能 & 体验优化（Added / Changed / Fixed）

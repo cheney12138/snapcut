@@ -26,7 +26,7 @@ enum PinAssembleEngine {
         let padding: CGFloat = GroupBackdropPanel.matPadding
         let canvasRect = union.insetBy(dx: -padding, dy: -padding)
 
-        let screen = NSScreen.screens.first { $0.frame.intersects(union) } ?? NSScreen.main
+        let screen = DisplayRegistry.screen(forGlobalRect: union)
         let scale = screen?.backingScaleFactor ?? 2
         let width = max(1, Int((canvasRect.width * scale).rounded()))
         let height = max(1, Int((canvasRect.height * scale).rounded()))

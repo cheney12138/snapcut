@@ -6,6 +6,7 @@ import Carbon.HIToolbox
 /// idle --热键/托盘--> overlay(选区中) --松手--> confirm(待 Enter/⌘S/Esc) --> exporting --> idle
 enum AppState: String {
     case idle
+    case countdown
     case overlay
     case confirm
     case exporting
@@ -374,9 +375,7 @@ final class AppCoordinator {
         // 系统设置里已开但进程未重启：提示重启（防 TCC 重弹）
         if permissionPromptWindowActive {
             Log.event(.app, "capture.blocked.pendingRestart")
-            let notif = NSUserNotification()
-            notif.title = "Snapcut"
-            notif.informativeText = "权限已开启，重启 Snapcut 后生效"
+            CaptureToast.show(message: "权限已开启，重启 Snapcut 后生效", status: .warn)
             return false
         }
 
@@ -425,6 +424,9 @@ final class AppCoordinator {
             Log.event(.app, "capture.ignored", ["state": state.rawValue])
             return
         }
+        if HistorySpotlightPanel.shared.isVisible {
+            HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
+        }
         guard ensureCaptureReadiness() else { return }
         state = .overlay
         if overlayController == nil {
@@ -472,6 +474,9 @@ final class AppCoordinator {
         guard state == .idle else {
             Log.event(.recording, "recording.ignored", ["state": state.rawValue])
             return
+        }
+        if HistorySpotlightPanel.shared.isVisible {
+            HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
         }
         guard ensureCaptureReadiness() else { return }
         state = .overlay
@@ -682,9 +687,7 @@ final class AppCoordinator {
                     CaptureToast.show(message: "无法读取历史截图", status: .warn)
                     return
                 }
-                let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
-                    ?? NSScreen.main ?? NSScreen.screens.first
-                guard let screen else { return }
+                guard let screen = DisplayRegistry.screenAtMouse() else { return }
                 let visible = screen.visibleFrame
                 let backing = max(1, screen.backingScaleFactor)
                 let logicalW = max(1, CGFloat(img.width) / backing)
@@ -901,8 +904,7 @@ final class AppCoordinator {
 
     /// 光标所在屏（兜底主屏 / 首屏）——与视觉记忆面板贴图同一判据
     private func clipboardTargetScreen() -> NSScreen? {
-        NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
-            ?? NSScreen.main ?? NSScreen.screens.first
+        DisplayRegistry.screenAtMouse()
     }
 
     /// 屏幕可见区居中、按 75% 上限缩放后的初始贴图矩形（像素 → 逻辑点）
@@ -1052,9 +1054,13 @@ final class AppCoordinator {
 
     /// 快速保存（编辑器内 ⌘⌥S）：按设置的目录与文件名规则直接落盘
     func quickSave(image: CGImage) {
-        _ = exporter.quickSave(image, settings: settings)
-        if settings.showCopyNotification {
-            CaptureToast.show(image: image, message: "已保存到 \((settings.saveDirectoryPath as NSString).lastPathComponent)")
+        let dirName = (settings.saveDirectoryPath as NSString).lastPathComponent
+        let showNotify = settings.showCopyNotification
+        let isAskEveryTime = settings.filenameStyle == .askEveryTime
+        exporter.quickSave(image, settings: settings, sourceApp: overlayController?.previousAppName) { saved in
+            guard saved, showNotify else { return }
+            let message = isAskEveryTime ? "已保存截图" : "已保存到 \(dirName)"
+            CaptureToast.show(image: image, message: message)
         }
     }
 
@@ -1064,9 +1070,15 @@ final class AppCoordinator {
             Log.event(.app, "capture.ignored", ["state": state.rawValue])
             return
         }
+        if HistorySpotlightPanel.shared.isVisible {
+            HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
+        }
+        state = .countdown
         CountdownHUD.start(seconds: seconds) { [weak self] in
             Log.event(.app, "countdown.finished")
-            self?.beginRegionCapture()
+            guard let self else { return }
+            self.state = .idle
+            self.beginRegionCapture()
         } onCancel: { [weak self] in
             Log.event(.app, "countdown.cancelled")
             self?.state = .idle
@@ -1078,6 +1090,9 @@ final class AppCoordinator {
         guard state == .idle else {
             Log.event(.app, "capture.ignored", ["state": state.rawValue])
             return
+        }
+        if HistorySpotlightPanel.shared.isVisible {
+            HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
         }
         guard ensureCaptureReadiness() else { return }
         state = .overlay

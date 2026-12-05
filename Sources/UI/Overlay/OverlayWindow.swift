@@ -1564,7 +1564,7 @@ final class OverlayView: NSView {
             case .none, .editAnnotation:
                 return
             }
-            if let screen = window?.screen {
+            if let screen = hostScreen {
                 controller.updateRecordingRegionGlobal(convertToGlobalRect(recordingRectLocal), on: screen)
             }
             needsDisplay = true
@@ -1662,7 +1662,7 @@ final class OverlayView: NSView {
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
         let globalRect = convertToGlobalRect(selectionLocal)
-        let screen = window?.screen ?? NSScreen.main!
+        guard let screen = hostScreen ?? NSScreen.main ?? NSScreen.screens.first else { return false }
         controller.didSelect(rect: globalRect, on: screen)
         return true
     }
@@ -1671,7 +1671,7 @@ final class OverlayView: NSView {
         if case .none = editGesture { return }
         recordingRectLocal = snapToPixelGrid(recordingRectLocal)
         editGesture = .none
-        if let screen = window?.screen {
+        if let screen = hostScreen {
             controller.updateRecordingRegionGlobal(convertToGlobalRect(recordingRectLocal), on: screen)
         }
         needsDisplay = true
@@ -1683,7 +1683,7 @@ final class OverlayView: NSView {
     /// - 直接裁冻结帧（windowID=nil）= 0ms 秒进编辑态，不用等屏捕；
     /// - 只有 `.window` 层拿 windowID 走 SCK 单窗口滤镜（被遮挡也正确）。
     private func pickSmartCandidate(_ target: SmartSelectionCandidate) {
-        guard let screen = window?.screen else { return }
+        guard let screen = hostScreen else { return }
         if let frame = window?.frame {
             selectionLocal = snapToPixelGrid(CGRect(
                 x: target.rectGlobal.minX - frame.minX,
@@ -1713,7 +1713,7 @@ final class OverlayView: NSView {
     }
 
     private func pickFullDisplay() {
-        guard let screen = window?.screen else { return }
+        guard let screen = hostScreen else { return }
         selectionLocal = bounds
         phase = .confirmed
         needsDisplay = true
@@ -1909,7 +1909,7 @@ final class OverlayView: NSView {
     }
 
     private func syncToolbarForLiveSelection() {
-        guard let screen = window?.screen ?? NSScreen.main else { return }
+        guard let screen = hostScreen ?? NSScreen.main else { return }
         controller.repositionToolbar(forLiveSelectionGlobal: convertToGlobalRect(editorRectLocal), on: screen)
     }
 
@@ -2038,7 +2038,7 @@ final class OverlayView: NSView {
     }
 
     private func commitSelectionResize() {
-        guard editorSession != nil, let screen = window?.screen else { return }
+        guard editorSession != nil, let screen = hostScreen else { return }
         let oldLocal = sessionLocalRect()
         editorRectLocal = snapToPixelGrid(editorRectLocal)
         let newLocal = editorRectLocal
@@ -2052,7 +2052,7 @@ final class OverlayView: NSView {
     }
 
     private func commitSelectionMove() {
-        guard editorSession != nil, let screen = window?.screen else { return }
+        guard editorSession != nil, let screen = hostScreen else { return }
         let oldLocal = sessionLocalRect()
         editorRectLocal = snapToPixelGrid(editorRectLocal)
         let newLocal = editorRectLocal
@@ -2248,6 +2248,7 @@ final class OverlayView: NSView {
     /// （draw 渲染的就是它 = 用户所见），直接提交 pending 即可。
     func flushPendingAnnotationForExport() {
         defer { controller.setEditorCanvasInteractionActive(false) }
+        commitTextFieldIfNeeded()
         guard let pending = pendingAnnotation, editorSession != nil else { return }
         // 合法性只对「零尺寸」形状丢弃；已拖出的几何（drag 更新过）直接落库
         var final = pending
@@ -2273,6 +2274,13 @@ final class OverlayView: NSView {
                 return
             }
             final.shape = pending.shape
+        case .ellipse(let center, let rx, let ry):
+            if abs(rx) < 2 || abs(ry) < 2 {
+                Log.event(.editor, "editor.shape.flush.drop", [:])
+                cancelPendingLocal()
+                return
+            }
+            final.shape = .ellipse(center: center, radiusX: rx, radiusY: ry)
         default:
             return
         }
@@ -2469,6 +2477,14 @@ final class OverlayView: NSView {
             ctx.timingFunction = DesignTokens.Motion.easeOutStrong
             view.animator().alphaValue = 0
         }, completionHandler: { view.removeFromSuperview() })
+    }
+
+    /// 撤销/重做前清理瞬态预览快照与未提交的内联文本编辑（避免半截状态污染撤销栈或残留在画布上）
+    func prepareForUndoOrRedo() {
+        stylePreviewSnapshot = nil
+        if textField != nil || editingTextAnnotationIndex != nil {
+            cancelTextEditing()
+        }
     }
 
     /// Esc 取消文字输入：先彻底结束 fieldEditor 编辑态，再让框与字号条 fade 退场
@@ -2701,7 +2717,7 @@ final class OverlayView: NSView {
     /// 完整尊重 `settings.editorHotkeys` 的自定义绑定（无论裸键还是带 ⌘/⌥/⌃）。
     private func handleSmartDirectHotkey(_ event: NSEvent) -> Bool {
         guard phase == .waitingForDrag, !scrollMode, recordingMode == .none,
-              let screen = window?.screen else { return false }
+              let screen = hostScreen else { return false }
         guard let hotkey = EditorKeyRouter.matchHotkey(event),
               hotkey == "ocr" || hotkey == "pin" else { return false }
         // 悬停目标：屏幕四边 → 整屏；否则当前智能候选层（窗口候选才带 windowID）
@@ -2742,7 +2758,7 @@ final class OverlayView: NSView {
                 let moved = SelectionGeometry.nudged(recordingRectLocal, dx: dx, dy: dy, limit: bounds)
                 if moved != recordingRectLocal {
                     recordingRectLocal = moved
-                    if let screen = window?.screen {
+                    if let screen = hostScreen {
                         controller.updateRecordingRegionGlobal(convertToGlobalRect(moved), on: screen)
                     }
                     needsDisplay = true
@@ -3063,7 +3079,7 @@ final class OverlayView: NSView {
 
         drawSelectionHandles(ctx: ctx, rect: rect)
 
-        let scale = window?.screen?.backingScaleFactor ?? 1
+        let scale = hostScreen?.backingScaleFactor ?? 1
         let w = Int((rect.width * scale).rounded())
         let h = Int((rect.height * scale).rounded())
         drawBadge(text: "\(w) × \(h)", below: rect)
@@ -3146,7 +3162,7 @@ final class OverlayView: NSView {
 
         // 4. 尺寸角标（原型样式：「452 × 323 @2x」，黑胶囊 11pt）
         if phase != .waitingForDrag {
-            let scale = window?.screen?.backingScaleFactor ?? 1
+            let scale = hostScreen?.backingScaleFactor ?? 1
             let w = Int(selectionLocal.width * scale)
             let h = Int(selectionLocal.height * scale)
             let sizeText = "\(w) × \(h) @\(Int(scale))x"
@@ -3176,7 +3192,7 @@ final class OverlayView: NSView {
 
     /// 悬停角标文案：保持极简，只显示尺寸（整屏 / 窗口带精简标识，不铺「区域 / 滚轮切层」等冗长提示污染视线）
     private func hoverBadgeLabel(candidate: SmartSelectionCandidate?, rect: CGRect) -> String {
-        let scale = window?.screen?.backingScaleFactor ?? 1
+        let scale = hostScreen?.backingScaleFactor ?? 1
         let pxW = Int((rect.width * scale).rounded())
         let pxH = Int((rect.height * scale).rounded())
         if edgeFullScreenHover { return "全屏 · \(pxW) × \(pxH)" }
@@ -3793,7 +3809,7 @@ final class OverlayView: NSView {
         guard let sampler = frozenSampler,
               let frozen = frozenImage,
               let frame = window?.frame,
-              let screen = window?.screen else { return }
+              let screen = hostScreen else { return }
         MagnifierPainter.draw(
             sampler: sampler,
             cursorLocal: cursorLocal,

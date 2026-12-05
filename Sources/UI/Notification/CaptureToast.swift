@@ -185,6 +185,7 @@ enum CaptureToast {
         after delay: TimeInterval,
         useExitAnimation: Bool = true
     ) {
+        guard current === panel else { return }
         dismissWork?.cancel()
         let work = DispatchWorkItem {
             guard current === panel else { return }
@@ -1243,7 +1244,6 @@ private final class ToastCloseButton: NSView {
     private var tracking: NSTrackingArea?
     private var isCardHovered = false
     private var isButtonHovered = false
-    private var isCursorPushed = false
 
     init(onTap: @escaping () -> Void) {
         self.onTap = onTap
@@ -1312,16 +1312,11 @@ private final class ToastCloseButton: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isButtonHovered = true
-        if !isCursorPushed {
-            isCursorPushed = true
-            NSCursor.pointingHand.push()
-        }
         refreshVisualState()
     }
 
     override func mouseExited(with event: NSEvent) {
         isButtonHovered = false
-        popCursorIfNeeded()
         refreshVisualState()
     }
 
@@ -1333,22 +1328,8 @@ private final class ToastCloseButton: NSView {
         TactilePress.animate(view: self, pressed: false)
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
-            popCursorIfNeeded()
             onTap()
         }
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            popCursorIfNeeded()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    private func popCursorIfNeeded() {
-        guard isCursorPushed else { return }
-        isCursorPushed = false
-        NSCursor.pop()
     }
 }
 
@@ -1590,7 +1571,6 @@ private final class ToastClickView: NSView {
     var onBeginDrag: ((NSEvent, NSView) -> Bool)?
     var onHoverChange: ((Bool) -> Void)?
     private var tracking: NSTrackingArea?
-    private var isHovering = false
     /// 起拖位移阈值：5pt 以内仍当点击（手指/触控板微抖不算拖）
     private static let dragThreshold: CGFloat = 5
     private var pressPoint: NSPoint?
@@ -1627,15 +1607,10 @@ private final class ToastClickView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if hasPointerAction && !isHovering {
-            isHovering = true
-            NSCursor.pointingHand.push()
-        }
         onHoverChange?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
-        popHoverCursorIfNeeded()
         onHoverChange?(false)
     }
 
@@ -1679,14 +1654,12 @@ private final class ToastClickView: NSView {
             }
             if onBeginDrag?(event, self) == true {
                 dragMode = .fileDrag
-                popHoverCursorIfNeeded()
             }
         } else if screenDX >= Self.dragThreshold && screenDX > abs(screenDY), let swipeController {
             dragMode = .swipeDismiss
             if let card = targetCard {
                 TactilePress.animate(view: card, pressed: false)
             }
-            popHoverCursorIfNeeded()
             lastScreenDX = screenDX
             lastMouseVelocityX = screenDX
             swipeController.updateInteractiveOffset(screenDX)
@@ -1713,21 +1686,7 @@ private final class ToastClickView: NSView {
         guard mode != .fileDrag else { return }
         let local = convert(event.locationInWindow, from: nil)
         guard bounds.contains(local) else { return }
-        popHoverCursorIfNeeded()
         onClick?()
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            popHoverCursorIfNeeded()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    private func popHoverCursorIfNeeded() {
-        guard isHovering else { return }
-        isHovering = false
-        NSCursor.pop()
     }
 }
 

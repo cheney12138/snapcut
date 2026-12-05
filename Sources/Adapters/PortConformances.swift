@@ -110,8 +110,7 @@ struct VisionTextRecognizerAdapter: TextRecognizing {
 @MainActor
 final class PinPresenterAdapter: PinningPresenting {
     func pin(_ image: CGImage, atGlobalRect rect: CGRect) {
-        let screen = NSScreen.screens.first { $0.frame.intersects(rect) } ?? NSScreen.main
-        guard let screen else { return }
+        guard let screen = DisplayRegistry.screen(forGlobalRect: rect) else { return }
         PinWindowController.pin(image, atGlobalRect: rect, on: screen)
     }
 }

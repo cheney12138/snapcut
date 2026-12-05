@@ -32,6 +32,7 @@ final class OverlayController {
     private var selectionRectGlobal: CGRect?
     /// 会话开始时的前台 App（结束时把激活权还给它）
     private var previousApp: NSRunningApplication?
+    var previousAppName: String? { previousApp?.localizedName }
     /// 前台 App 的 pid（Int 永不失效；NSRunningApplication 引用在 App 挂起/
     /// 转后台时 isTerminated 语义不可靠——用户病例 7 次 prevAlive=false vs
     /// 2 次 restored 实锤）。归还时按 pid 从 runningApplications 重查活引用。
@@ -304,13 +305,15 @@ final class OverlayController {
         toolbar?.orderOut(nil)
         dismissAll()
         frozenImages.removeAll()
+        guard let screen = preferredScreen ?? DisplayRegistry.screenAtMouse() else {
+            self.completion = nil
+            completion(.cancelled)
+            return
+        }
         previousApp = NSWorkspace.shared.frontmostApplication
         previousAppPID = previousApp.map { Int($0.processIdentifier) }
         registerOverlayEscapeHotKey()
         ensureActivation(reason: "toast.reopen")
-
-        let screen = preferredScreen ?? DisplayRegistry.screenAtMouse()
-        guard let screen else { return }
 
         // 按屏幕原生点尺寸适配可视区（留出下方工具栏空间），若传入 preferredRect 则优先原位无缝衔接
         let visible = screen.visibleFrame
@@ -388,7 +391,7 @@ final class OverlayController {
         // 用户可以直接框选截设置面板本身（旧实现 begin 时先退场 ⇒ 永远截不到）。
         // 冻结完成后、覆盖层上屏前再退场（见下方 Task 内 restoreSettingsAfterCapture），
         // 避免 live 设置窗浮在覆盖层上挡交互。
-        settingsWasVisibleAtCaptureBegin = SettingsWindowController.shared.isVisible
+        settingsWasVisibleAtCaptureBegin = settingsWasVisibleAtCaptureBegin || SettingsWindowController.shared.isVisible
         previousApp = NSWorkspace.shared.frontmostApplication
         if let prev = previousApp {
             previousAppPID = Int(prev.processIdentifier)
@@ -806,11 +809,16 @@ final class OverlayController {
         teardownRecordingSession()
         // 设置窗回场：截图开始时它若开着（被拍进了冻结图），覆盖层上屏前我们
         // 让它退过场（见 begin 内用户裁定）；会话结束后原样回场，现场不丢
-        if settingsWasVisibleAtCaptureBegin, !SettingsWindowController.shared.isVisible {
+        let shouldRestoreSettings = settingsWasVisibleAtCaptureBegin
+        settingsWasVisibleAtCaptureBegin = false
+        if shouldRestoreSettings {
             SettingsWindowController.shared.restoreAfterCapture()
         }
-        settingsWasVisibleAtCaptureBegin = false
         guard restorePreviousApp else { return }
+        if shouldRestoreSettings,
+           previousAppPID == nil || previousAppPID == Int(NSRunningApplication.current.processIdentifier) {
+            return
+        }
         // 仅当 80ms 后未开启新截图会话时才归还焦点，杜绝快速 Esc→F1 场景旧回调抢走新会话焦点
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self, self.overlaySessionEpoch == endEpoch, self.windows.isEmpty else { return }
@@ -856,7 +864,7 @@ final class OverlayController {
             // activate() 走完整激活链（App + key 窗），实测把 TUI 连窗拉回。
             _ = prev.activate()
             Log.event(.app, "focus.restored", ["to": prev.bundleIdentifier ?? "?", "via": "activate"])
-        } else {
+        } else if !SettingsWindowController.shared.isVisible {
             NSApp.deactivate()
             let pidMatched = previousAppPID.flatMap { pid in
                 NSWorkspace.shared.runningApplications.contains { $0.processIdentifier == pid }
@@ -1057,18 +1065,22 @@ final class OverlayController {
         // 窗口截图：走 SCK 单窗口滤镜（拿窗口自身内容，被遮挡也正确）
         // ⚡ 其余走冻结帧本地裁剪（零延迟，所见=所得）
         if let windowID {
+            let epoch = overlaySessionEpoch
             Task { [weak self] in
                 guard let self else { return }
                 do {
                     let base = try await SCKCapture.shared.captureWindow(windowID: windowID)
+                    guard self.overlaySessionEpoch == epoch else { return }
                     self.enterEditor(base: base, selection: rect, screen: screen)
                 } catch {
+                    guard self.overlaySessionEpoch == epoch else { return }
                     Log.error(.capture, "capture.window.fail", ["err": "\(error.localizedDescription)"])
                     // 回退：冻结帧本地裁剪（窗口被遮挡时会截到遮挡物，但至少有结果）
                     if let frozen = self.cropFrozenImage(selection: rect, screen: screen) {
                         self.enterEditor(base: frozen, selection: rect, screen: screen)
                     } else {
                         TCCPermission.openSystemSettings()
+                        self.perform(action: .cancel)
                     }
                 }
             }
@@ -1081,14 +1093,18 @@ final class OverlayController {
             enterEditor(base: frozen, selection: rect, screen: screen)
             return
         }
+        let epoch = overlaySessionEpoch
         Task { [weak self] in
             guard let self else { return }
             do {
                 let base = try await CaptureService.captureRegion(rect, on: screen)
+                guard self.overlaySessionEpoch == epoch else { return }
                 self.enterEditor(base: base, selection: rect, screen: screen)
             } catch {
-                // 截屏失败（权限等）：走引导
+                guard self.overlaySessionEpoch == epoch else { return }
+                // 截屏失败（权限等）：走引导并清理遮罩与全局热键
                 TCCPermission.openSystemSettings()
+                self.perform(action: .cancel)
             }
         }
     }
@@ -1293,6 +1309,7 @@ final class OverlayController {
         guard let session = editorSession else { return }
         switch action {
         case .undo:
+            editorWindow()?.overlayView.prepareForUndoOrRedo()
             session.store.undo()
             editorWindow()?.overlayView.clampAnnotationSelection()
             toolbar?.refreshSelectionState()
@@ -1301,6 +1318,7 @@ final class OverlayController {
                 "canUndo": "\(session.store.canUndo)", "canRedo": "\(session.store.canRedo)",
             ])
         case .redo:
+            editorWindow()?.overlayView.prepareForUndoOrRedo()
             session.store.redo()
             editorWindow()?.overlayView.clampAnnotationSelection()
             toolbar?.refreshSelectionState()
@@ -1752,13 +1770,10 @@ final class OverlayController {
         controller.onError = { [weak self] error in
             guard let self, self.scrollController != nil else { return }
             CaptureToast.show(message: "滚动截图采集中断：\(error.localizedDescription)", status: .warn)
-            self.teardownScrollSession()
+            self.teardownScrollSession(restoreFrozenBackdrop: true)
             self.scrollSelectionRect = nil
             self.scrollScreen = nil
-            if let session = self.editorSession {
-                self.toolbar?.place(below: self.toolbarAnchorRectGlobal(for: session))
-                self.toolbar?.orderFrontRegardless()
-            }
+            self.restoreEditorAfterScrollAbort()
         }
         do {
             try controller.start(region: rect)
@@ -1783,10 +1798,20 @@ final class OverlayController {
             teardownScrollSession(restoreFrozenBackdrop: true)
             scrollSelectionRect = nil
             scrollScreen = nil
-            if let session = editorSession {
-                toolbar?.place(below: session.selectionGlobal)
-                toolbar?.orderFrontRegardless()
-            }
+            restoreEditorAfterScrollAbort()
+        }
+    }
+
+    private func restoreEditorAfterScrollAbort() {
+        guard let session = editorSession else { return }
+        ensureActivation(reason: "scroll.abort")
+        if let win = editorWindow() {
+            win.makeKeyAndOrderFront(nil)
+            _ = win.makeFirstResponder(win.overlayView)
+        }
+        if session.toolbarVisible {
+            toolbar?.place(below: toolbarAnchorRectGlobal(for: session))
+            toolbar?.orderFrontRegardless()
         }
     }
 
@@ -2582,7 +2607,10 @@ final class OverlayController {
                 self.recordingControlBar?.orderFrontRegardless()
                 guard let liveRect = self.recordingRegionGlobal,
                       let liveScreen = self.recordingScreen,
-                      let liveDisplayID = DisplayRegistry.displayID(of: liveScreen) else { return }
+                      let liveDisplayID = DisplayRegistry.displayID(of: liveScreen) else {
+                    self.perform(action: .cancel)
+                    return
+                }
                 self.launchRecordingNow(rect: liveRect, screen: liveScreen, displayID: liveDisplayID)
             },
             onCancel: { [weak self] in
@@ -2609,6 +2637,7 @@ final class OverlayController {
         for win in windows where win.owningScreen == screen {
             win.enterRecordingPreparingMode(globalRect: rect)
             win.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
             win.makeKey()
         }
         recordingControlBar?.updateSelectionSize(rect.size, backingScale: screen.backingScaleFactor)
@@ -2689,8 +2718,12 @@ final class OverlayController {
                 AppCoordinatorShared.coordinator?.setRecordingActiveState(true)
             } catch {
                 guard let self, self.overlaySessionEpoch == epoch else { return }
-                Log.error(.recording, "recording.start.fail", ["err": error.localizedDescription])
-                CaptureToast.show(message: "无法开始录制：\(error.localizedDescription)", status: .warn)
+                if error is CancellationError {
+                    Log.event(.recording, "recording.start.cancelled")
+                } else {
+                    Log.error(.recording, "recording.start.fail", ["err": error.localizedDescription])
+                    CaptureToast.show(message: "无法开始录制：\(error.localizedDescription)", status: .warn)
+                }
                 AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
                 self.perform(action: .cancel)
             }
@@ -2785,7 +2818,7 @@ final class OverlayController {
             isRecordingCountdownActive = false
             CountdownHUD.cancelIfActive()
         }
-        if let recorder = AppCoordinatorShared.deps?.recording, recorder.isRecording {
+        if recordingPhase != nil, let recorder = AppCoordinatorShared.deps?.recording {
             Task { @MainActor in
                 await recorder.cancel()
             }

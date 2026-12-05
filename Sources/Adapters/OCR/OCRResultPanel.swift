@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// OCR 结果浮层（Apple Live Text / Spotlight 卡片风格）：
 ///
@@ -625,6 +626,12 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             if mods == .command,
                (event.keyCode == 13 || event.charactersIgnoringModifiers?.lowercased() == "w") {
                 self.close()
+                return nil
+            }
+            if mods == .command,
+               (Int(event.keyCode) == kVK_ANSI_A || event.charactersIgnoringModifiers?.lowercased() == "a"),
+               !self.isTextEmpty {
+                self.textView.selectAll(nil)
                 return nil
             }
             if event.modifierFlags.contains(.command),

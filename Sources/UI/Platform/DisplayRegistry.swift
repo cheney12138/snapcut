@@ -39,6 +39,25 @@ enum DisplayRegistry {
             ?? NSScreen.screens.first
     }
 
+    /// 根据全局矩形解析所属显示器（按最大交集面积匹配，兜底中点最近屏与 preferred/主屏）
+    @MainActor
+    static func screen(forGlobalRect rect: CGRect, preferring preferred: NSScreen? = nil) -> NSScreen? {
+        let screens = NSScreen.screens
+        let descriptors: [ScreenFrameDescriptor] = screens.compactMap { screen in
+            guard let id = displayID(of: screen) else { return nil }
+            return ScreenFrameDescriptor(displayID: id, frame: screen.frame)
+        }
+        let preferredID = preferred.flatMap { displayID(of: $0) }
+        if let resolvedID = ScreenFollowResolver.resolveDisplayID(
+            for: rect,
+            screens: descriptors,
+            preferredDisplayID: preferredID
+        ), let matched = screen(forDisplayID: resolvedID) {
+            return matched
+        }
+        return preferred ?? NSScreen.main ?? NSScreen.screens.first
+    }
+
     /// 将指定尺寸的窗口居中在目标屏幕（默认光标所在屏）的可见区域内
     @MainActor
     static func centerOrigin(for size: NSSize, on screen: NSScreen? = nil) -> CGPoint {

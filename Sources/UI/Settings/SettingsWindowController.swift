@@ -106,7 +106,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func restoreAfterCapture() {
         guard let window else { return }
         NSApp.setActivationPolicy(.regular)
-        window.orderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
         Log.event(.app, "settings.window.restoreAfterCapture")
     }
 
@@ -318,6 +319,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         regionRecorder?.endRecordingIfNeeded()
         fullScreenRecorder?.endRecordingIfNeeded()
+        recordVideoRecorder?.endRecordingIfNeeded()
+        recordGIFRecorder?.endRecordingIfNeeded()
         historySpotlightRecorder?.endRecordingIfNeeded()
         for r in editorRecorders.values { r.endRecordingIfNeeded() }
         for r in spotlightRecorders.values { r.endRecordingIfNeeded() }
@@ -1397,13 +1400,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleSpotlightCombo(from recorder: GlassHotkeyRecorderView, actionKey: String, combo: String?) {
+        let currentCombo = settings.spotlightHotkey(for: actionKey)
         guard let combo else {
             showHotkeyHint("组合无效：需含修饰键（如 ⌘E）、F 功能键或 Return")
+            recorder.setCombo(currentCombo)
+            return
+        }
+        guard HotkeySpec.parse(combo, allowBare: false, allowNamedBare: true) != nil else {
+            showHotkeyHint("暂不支持该按键，请换字母、数字、方向键或 F 功能键")
+            recorder.setCombo(currentCombo)
             return
         }
         for rowDef in Self.spotlightHotkeyRows where rowDef.key != actionKey {
             if combosConflict(combo, settings.spotlightHotkey(for: rowDef.key)) {
                 showHotkeyHint("「\(HotkeySpec.display(combo))」已被视觉记忆「\(rowDef.label)」占用")
+                recorder.setCombo(currentCombo)
                 return
             }
         }
@@ -1416,6 +1427,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         ]
         for slot in globalSlots where combosConflict(combo, slot.combo) {
             showHotkeyHint("「\(HotkeySpec.display(combo))」已被「\(slot.label)」占用")
+            recorder.setCombo(currentCombo)
             return
         }
         hideHotkeyHint()
@@ -1440,13 +1452,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleEditorCombo(from recorder: GlassHotkeyRecorderView, actionKey: String, combo: String?) {
+        let currentCombo = settings.editorHotkey(for: actionKey)
         guard let combo else {
             showHotkeyHint("组合无效：需含修饰键，或单个字母/数字键")
+            recorder.setCombo(currentCombo)
+            return
+        }
+        guard HotkeySpec.parse(combo, allowBare: true) != nil else {
+            showHotkeyHint("暂不支持该按键，请换字母、数字或 F 功能键")
+            recorder.setCombo(currentCombo)
             return
         }
         for rowDef in Self.editorHotkeyRows where rowDef.key != actionKey {
             if combosConflict(combo, settings.editorHotkey(for: rowDef.key)) {
                 showHotkeyHint("「\(HotkeySpec.display(combo))」已被「\(rowDef.label)」占用")
+                recorder.setCombo(currentCombo)
                 return
             }
         }
@@ -1459,11 +1479,13 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         ]
         for slot in globalSlots where combosConflict(combo, slot.combo) {
             showHotkeyHint("「\(HotkeySpec.display(combo))」已被「\(slot.label)」占用")
+            recorder.setCombo(currentCombo)
             return
         }
         let reserved: [String: String] = ["c": "取色", "space": "移动贴图", "cmd+opt+s": "快速保存"]
         if let name = reserved.first(where: { combosConflict(combo, $0.key) })?.value {
             showHotkeyHint("「\(HotkeySpec.display(combo))」是内置功能「\(name)」的按键，请换一个")
+            recorder.setCombo(currentCombo)
             return
         }
         hideHotkeyHint()
@@ -1488,10 +1510,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func handleCombo(from recorder: GlassHotkeyRecorderView, _ combo: String?) {
-        guard let combo else {
-            showHotkeyHint("组合无效：必须包含至少一个修饰键（⌘ / ⇧ / ⌥ / ⌃）")
-            return
-        }
         let allSlots: [(recorder: GlassHotkeyRecorderView?, slot: String, combo: String, label: String)] = [
             (regionRecorder, "region", settings.hotkeyRegion, "区域截图"),
             (fullScreenRecorder, "fullScreen", settings.hotkeyFullScreen, "全屏截图"),
@@ -1499,13 +1517,44 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             (recordGIFRecorder, "recordGIF", settings.hotkeyRecordGIF, "录制 GIF"),
             (historySpotlightRecorder, "historySpotlight", settings.hotkeyHistorySpotlight, "视觉记忆搜索"),
         ]
-        let slot = allSlots.first(where: { $0.recorder === recorder })?.slot ?? "historySpotlight"
+        let currentSlot = allSlots.first(where: { $0.recorder === recorder })
+        let currentCombo = currentSlot?.combo ?? settings.hotkeyHistorySpotlight
+        let slot = currentSlot?.slot ?? "historySpotlight"
+
+        guard let combo else {
+            showHotkeyHint("组合无效：必须包含至少一个修饰键（⌘ / ⇧ / ⌥ / ⌃）")
+            recorder.setCombo(currentCombo)
+            return
+        }
+        guard HotkeySpec.parse(combo) != nil else {
+            showHotkeyHint("暂不支持该按键，请换字母、数字或 F 功能键")
+            recorder.setCombo(currentCombo)
+            return
+        }
         for other in allSlots where other.recorder !== recorder && combosConflict(combo, other.combo) {
             showHotkeyHint("「\(HotkeySpec.display(combo))」已被「\(other.label)」占用")
+            recorder.setCombo(currentCombo)
             return
         }
         for rowDef in Self.editorHotkeyRows where combosConflict(combo, settings.editorHotkey(for: rowDef.key)) {
             showHotkeyHint("「\(HotkeySpec.display(combo))」已被编辑器「\(rowDef.label)」占用")
+            recorder.setCombo(currentCombo)
+            return
+        }
+        for rowDef in Self.spotlightHotkeyRows where combosConflict(combo, settings.spotlightHotkey(for: rowDef.key)) {
+            showHotkeyHint("「\(HotkeySpec.display(combo))」已被视觉记忆「\(rowDef.label)」占用")
+            recorder.setCombo(currentCombo)
+            return
+        }
+        let reservedGlobal: [(combo: String, label: String)] = [
+            ("opt+cmd+h", "弹出菜单"),
+            ("ctrl+opt+d", "延时截图"),
+            ("opt+cmd+p", "隐藏/恢复贴图"),
+            ("opt+cmd+,", "打开设置"),
+        ]
+        for reserved in reservedGlobal where combosConflict(combo, reserved.combo) {
+            showHotkeyHint("「\(HotkeySpec.display(combo))」已被内置全局热键「\(reserved.label)」占用")
+            recorder.setCombo(currentCombo)
             return
         }
         hideHotkeyHint()
@@ -1535,11 +1584,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private func combosConflict(_ lhs: String, _ rhs: String) -> Bool {
         guard !lhs.isEmpty, !rhs.isEmpty else { return false }
         if lhs == rhs { return true }
-        if let l = HotkeySpec.parse(lhs, allowBare: true),
-           let r = HotkeySpec.parse(rhs, allowBare: true) {
+        if let l = HotkeySpec.parse(lhs, allowBare: true, allowNamedBare: true),
+           let r = HotkeySpec.parse(rhs, allowBare: true, allowNamedBare: true) {
             return l == r
         }
-        return false
+        return Self.canonicalComboTokens(lhs) == Self.canonicalComboTokens(rhs)
+    }
+
+    private static func canonicalComboTokens(_ combo: String) -> (mods: [String], key: String) {
+        let parts = combo.lowercased().split(separator: "+").map(String.init)
+        guard let key = parts.last else { return ([], "") }
+        let mods = parts.dropLast().map { mod -> String in
+            switch mod {
+            case "command": return "cmd"
+            case "option", "alt": return "opt"
+            case "control": return "ctrl"
+            default: return mod
+            }
+        }.sorted()
+        return (mods, key)
     }
 
     // MARK: - 刷新与持久化

@@ -74,6 +74,7 @@ final class CarbonHotKeyCenter {
         hotKeyIDs.removeAll()
         if let handlerRef {
             RemoveEventHandler(handlerRef)
+            self.handlerRef = nil
         }
         Log.event(.hotkey, "hotkey.teardown")
     }

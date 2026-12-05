@@ -283,8 +283,25 @@ final class GroupBorderPanel: NSPanel {
         let m = Self.shadowMargin
 
         let matTopY = union.maxY + GroupBackdropPanel.matPadding
-        let pillMinX = (union.midX - pillW / 2).rounded()
-        let pillMinY = (matTopY + Self.gapAboveMat).rounded()
+        var pillMinX = (union.midX - pillW / 2).rounded()
+        var pillMinY = (matTopY + Self.gapAboveMat).rounded()
+
+        if let visible = DisplayRegistry.screen(forGlobalRect: union)?.visibleFrame {
+            let minX = visible.minX + 8
+            let maxX = max(minX, visible.maxX - pillW - 8)
+            pillMinX = min(max(pillMinX, minX), maxX).rounded()
+
+            if pillMinY + pillH > visible.maxY - 6 {
+                let belowMatY = (union.minY - GroupBackdropPanel.matPadding - 10 - pillH).rounded()
+                if belowMatY >= visible.minY + 6 {
+                    pillMinY = belowMatY
+                } else {
+                    let minY = visible.minY + 6
+                    let maxY = max(minY, visible.maxY - pillH - 6)
+                    pillMinY = min(max(pillMinY, minY), maxY).rounded()
+                }
+            }
+        }
 
         let panelFrame = CGRect(
             x: pillMinX - m,

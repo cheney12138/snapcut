@@ -45,7 +45,7 @@ final class PinWindowController {
     /// 当前贴图位图。原地标注完成后整体替换为「原底图 + 标注」合成图（对外仍只读）。
     private(set) var image: CGImage
     /// 100% 时的全局 frame（points，AppKit 全局坐标 Y-up，严格保持原图宽高比）
-    private let baseRect: CGRect
+    private var baseRect: CGRect
     /// 原生 1:1 像素清晰度对应的 scale（普通截图 ≈ 1.0；长图初始缩放到屏高时 > 1.0）
     private let nativeScaleFactor: CGFloat
     /// 动态最大缩放倍数：超长滚动图可平滑放大到原生清晰度，同时不越过 WindowServer 安全位图上限
@@ -64,6 +64,8 @@ final class PinWindowController {
 
     /// 后台静默分析任务（关闭时取消）
     private var liveTextTask: Task<Void, Never>?
+    /// 后台结构化 OCR 识别任务（关闭 / 进入编辑 / 重触发时取消）
+    private var structuredOCRTask: Task<Void, Never>?
     /// 分析结果（nil = 未完成 / 不支持 / 失败）
     private var liveTextAnalysis: PinLiveTextResult?
     /// 是否处于划词态
@@ -88,7 +90,7 @@ final class PinWindowController {
     private(set) var isHiddenForEditing = false
 
     /// 编辑器落位参考：当前所在屏 / 当前全局 frame
-    var currentScreen: NSScreen? { window.screen ?? NSScreen.main }
+    var currentScreen: NSScreen? { DisplayRegistry.screen(forGlobalRect: window.frame, preferring: window.screen) }
     var currentFrameGlobal: CGRect { window.frame }
 
     /// 进入原地标注（右上角铅笔钮 / E 键 / 右键「标注 / 编辑贴图」共用的唯一入口）
@@ -110,6 +112,8 @@ final class PinWindowController {
         if hidden {
             hudHideTask?.cancel()
             hudHideTask = nil
+            structuredOCRTask?.cancel()
+            structuredOCRTask = nil
             window.orderOut(nil)
         } else {
             window.alphaValue = alpha
@@ -163,14 +167,19 @@ final class PinWindowController {
         let area = frame.width * frame.height
         let width = (area * newAspect).squareRoot().rounded()
         let height = (width / newAspect).rounded()
-        window.setFrame(
-            CGRect(
-                x: (frame.midX - width / 2).rounded(),
-                y: (frame.midY - height / 2).rounded(),
-                width: width,
-                height: height
-            ),
-            display: true
+        let newFrame = CGRect(
+            x: (frame.midX - width / 2).rounded(),
+            y: (frame.midY - height / 2).rounded(),
+            width: width,
+            height: height
+        )
+        window.setFrame(newFrame, display: true)
+        let s = max(scale, 0.0001)
+        baseRect = CGRect(
+            x: newFrame.minX,
+            y: newFrame.minY,
+            width: width / s,
+            height: height / s
         )
         PinMagnetRegistry.shared.notifyLayoutChanged(self)
     }
@@ -224,12 +233,19 @@ final class PinWindowController {
         if activateLiveTextImmediately {
             controller.setLiveTextActive(true)
         }
-        let screenScale = screen.backingScaleFactor
+        let actualFrame = controller.window.frame
+        let actualScreen = controller.window.screen
+            ?? DisplayRegistry.screen(forGlobalRect: actualFrame, preferring: screen)
+            ?? screen
+        let screenScale = actualScreen.backingScaleFactor
+        let displayIdStr = DisplayRegistry.displayID(of: actualScreen).map { "\($0)" } ?? "unknown"
         Log.event(logCategory, "pin.create", [
             "w": "\(Int(rect.width))",
             "h": "\(Int(rect.height))",
             "pxW": "\(Int(rect.width * screenScale))",
             "pxH": "\(Int(rect.height * screenScale))",
+            "origin": "\(Int(actualFrame.origin.x)),\(Int(actualFrame.origin.y))",
+            "displayId": displayIdStr,
             "count": "\(live.count)",
             "liveTextReady": "\(controller.liveTextAnalysisFinished)",
             "liveTextActive": "\(controller.isLiveTextActive)",
@@ -246,10 +262,27 @@ final class PinWindowController {
         }
         if !areAllPinsHidden {
             areAllPinsHidden = true
+            SnapGlideAnimator.shared.cancel()
             SnapPreviewOverlay.shared.hide(immediate: true)
-            PinMagnetRegistry.shared.setAllGroupPanelsHidden(true)
+            PinMagnetRegistry.shared.cancelBorderDragIfNeeded()
             for controller in live {
+                if let partner = controller.drag?.snapPartner {
+                    partner.contentView.setSnapGlow(false)
+                }
+                controller.drag = nil
+                controller.contentView.setSnapGlow(false)
                 controller.window.orderOut(nil)
+            }
+            PinMagnetRegistry.shared.setAllGroupPanelsHidden(true)
+            if NSApp.isActive, !NSApp.windows.contains(where: {
+                $0.isVisible && $0.canBecomeKey
+                    && !($0 is GroupBorderPanel) && !($0 is GroupBackdropPanel)
+            }) {
+                if let prev = lastExternalApp, !prev.isTerminated {
+                    _ = prev.activate()
+                } else {
+                    NSApp.deactivate()
+                }
             }
         } else {
             areAllPinsHidden = false
@@ -295,16 +328,26 @@ final class PinWindowController {
         let h = max(1, (logicalH * fit).rounded())
 
         let center = rectValid ? CGPoint(x: rect.midX, y: rect.midY) : CGPoint(x: visible.midX, y: visible.midY)
-        let x = min(max(center.x - w / 2, visible.minX + 12), visible.maxX - w - 12)
-        let y = min(max(center.y - h / 2, visible.minY + 12), visible.maxY - h - 12)
+        let minX = visible.minX + 12
+        let maxX = max(minX, visible.maxX - w - 12)
+        let minY = visible.minY + 12
+        let maxY = max(minY, visible.maxY - h - 12)
+        let x = min(max(center.x - w / 2, minX), maxX)
+        let y = min(max(center.y - h / 2, minY), maxY)
         return CGRect(x: x.rounded(), y: y.rounded(), width: w, height: h)
     }
 
     private init(image: CGImage, atGlobalRect rect: CGRect, on screen: NSScreen) {
         self.image = image
-        let safeRect = Self.aspectSafeRect(for: image, requested: rect, on: screen)
+        let targetScreen: NSScreen
+        if rect.width >= 8, rect.height >= 8, !screen.frame.intersects(rect) {
+            targetScreen = DisplayRegistry.screen(forGlobalRect: rect, preferring: screen) ?? screen
+        } else {
+            targetScreen = screen
+        }
+        let safeRect = Self.aspectSafeRect(for: image, requested: rect, on: targetScreen)
         self.baseRect = safeRect
-        let backing = max(1, screen.backingScaleFactor)
+        let backing = max(1, targetScreen.backingScaleFactor)
         let nativeLogicalW = CGFloat(image.width) / backing
         let nativeFactor = max(1.0, nativeLogicalW / max(1, safeRect.width))
         let maxSafeDimPt = min(7200.0, 14400.0 / backing)
@@ -312,13 +355,18 @@ final class PinWindowController {
         self.nativeScaleFactor = min(nativeFactor, maxScaleByBacking)
         self.effectiveMaxScale = max(1.0, min(max(Self.maxScale, nativeFactor * 2.5), maxScaleByBacking))
 
+        // AppKit 的 NSWindow.init(contentRect:styleMask:backing:defer:screen:) 在 screen != nil 时
+        // 会把 contentRect 当作相对于 screen.frame.origin 的局部坐标并再次加上 screen.frame.origin，
+        // 导致副屏（origin != (0, 0)）贴图二次偏移飞出屏幕。这里传全局 safeRect 时必须省略 screen: 参数。
         let win = PinWindow(
             contentRect: safeRect,
             styleMask: .borderless,
             backing: .buffered,
-            defer: false,
-            screen: screen
+            defer: false
         )
+        if win.frame != safeRect {
+            win.setFrame(safeRect, display: false)
+        }
         win.level = .floating
         win.isOpaque = false
         win.backgroundColor = .clear
@@ -366,8 +414,8 @@ final class PinWindowController {
         liveTextTask = nil
         liveTextAnalysis = analysis
         liveTextAnalysisFinished = true
-        let hasInteractive = analysis.hasInteractiveContent
-        contentView.setLiveTextAvailable(hasInteractive)
+        let hasText = analysis.hasText
+        contentView.setLiveTextAvailable(hasText)
         Log.event(Self.logCategory, "pin.livetext.preloaded", [
             "chars": "\(analysis.transcript.count)",
             "qr": "\(analysis.hasQR)",
@@ -452,7 +500,7 @@ final class PinWindowController {
             Log.event(Self.logCategory, "pin.livetext.pending")
             return
         }
-        guard analysis.hasInteractiveContent else {
+        guard analysis.hasText else {
             showHUD("未检测到文字")
             Log.event(Self.logCategory, "pin.livetext.noText")
             return
@@ -531,22 +579,31 @@ final class PinWindowController {
     /// 右键「结构化取字…」：复用合成根注入的识别端口（没有则回退适配器），
     /// 识别后弹 OCRResultPanel（Markdown / 表格可复制可编辑）
     func openStructuredOCRPanel() {
-        let rect = window.frame
-        guard let screen = window.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        structuredOCRTask?.cancel()
+        structuredOCRTask = nil
         if isLiveTextActive { setLiveTextActive(false) }
         let image = self.image
         let recognizer = AppCoordinatorShared.deps?.textRecognizer
         Log.event(.ocr, "ocr.start", [
             "pxW": "\(image.width)", "pxH": "\(image.height)", "src": "pin",
         ])
-        Task { @MainActor in
+        structuredOCRTask = Task { @MainActor [weak self] in
             let result: StructuredOCRResult
             if let recognizer {
                 result = (try? await recognizer.recognizeStructured(image)) ?? Self.emptyOCRResult()
             } else {
                 result = (try? await TextRecognizer.recognizeStructured(image)) ?? Self.emptyOCRResult()
             }
-            OCRResultPanel.present(result: result, nearGlobalRect: rect, on: screen, avoidRect: nil)
+            guard let self,
+                  !Task.isCancelled,
+                  Self.live.contains(where: { $0 === self }),
+                  !self.isHiddenForEditing,
+                  !Self.areAllPinsHidden else { return }
+            self.structuredOCRTask = nil
+            let currentRect = self.window.frame
+            guard let targetScreen = DisplayRegistry.screen(forGlobalRect: currentRect, preferring: self.window.screen) else { return }
+            NSApp.activate()
+            OCRResultPanel.present(result: result, nearGlobalRect: currentRect, on: targetScreen, avoidRect: nil)
             Log.event(.ocr, "ocr.present", [
                 "chars": "\(result.plainText.count)",
                 "qrs": "\(result.qrCodes.count)",
@@ -1045,6 +1102,8 @@ final class PinWindowController {
         }
         hudHideTask?.cancel()
         hudHideTask = nil
+        structuredOCRTask?.cancel()
+        structuredOCRTask = nil
         // 实况文本收尾：取消后台分析 + 卸下 overlay（避免 overlay 持着已释放图像的引用）
         liveTextTask?.cancel()
         liveTextTask = nil

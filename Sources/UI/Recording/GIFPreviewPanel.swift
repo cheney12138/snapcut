@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
 
 /// 内置 GIF 动画预览窗（替代不播动图的 macOS 原生预览 App）
@@ -68,8 +69,9 @@ final class GIFPreviewPanel: NSPanel {
         let rawW = max(1, CGFloat(result.pixelWidth))
         let rawH = max(1, CGFloat(result.pixelHeight))
         // 若是 2x 原画质录制，按逻辑尺寸起始展示；否则按 1:1 展示并允许适度放大到易读尺寸
-        let logicalW = rawW > visible.width * 0.7 ? rawW / backing : rawW
-        let logicalH = rawH > visible.height * 0.65 ? rawH / backing : rawH
+        let scale = (rawW > visible.width * 0.7 || rawH > visible.height * 0.65) ? backing : 1
+        let logicalW = rawW / scale
+        let logicalH = rawH / scale
 
         let headerH: CGFloat = 44
         let footerH: CGFloat = 50
@@ -293,15 +295,26 @@ final class GIFPreviewPanel: NSPanel {
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self, self.isVisible else { return }
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                guard let self, self.isVisible, self.isKeyWindow else { return false }
+                let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                let isW = Int(event.keyCode) == kVK_ANSI_W
+                    || event.charactersIgnoringModifiers?.lowercased() == "w"
+                if mods == .command, isW {
+                    self.dismiss()
+                    return true
+                }
                 if event.keyCode == 53 { // Esc
                     self.dismiss()
-                } else if event.keyCode == 49 { // Space
-                    self.togglePlayPause()
+                    return true
                 }
+                if event.keyCode == 49 { // Space
+                    self.togglePlayPause()
+                    return true
+                }
+                return false
             }
-            return (event.keyCode == 53 || event.keyCode == 49) ? nil : event
+            return handled ? nil : event
         }
     }
 

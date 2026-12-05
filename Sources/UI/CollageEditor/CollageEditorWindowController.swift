@@ -21,6 +21,7 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
     private static var live: [CollageEditorWindowController] = []
 
     private let session: EditorSession
+    private let hostScreen: NSScreen
     /// 内容视图读取（标注手势/绘制用；session 本体保持不可变引用）
     var editorSession: EditorSession { session }
     private var toolbar: ToolbarPanel?
@@ -50,7 +51,7 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
     private init?(composite: CGImage, pxScale: CGFloat) {
         // 像素 → point：pxScale 由烤图方透传（union 所在屏的 backingScaleFactor，
         // 多屏时与 NSScreen.main 不同——错猜会让标注/马赛克整体错位）
-        let screen = NSScreen.main
+        let screen = DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens.first
         let ptSize = CGSize(
             width: CGFloat(composite.width) / pxScale,
             height: CGFloat(composite.height) / pxScale
@@ -66,7 +67,8 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
         )
 
         // 虚拟 selectionGlobal = 图像 point 尺寸（scale = px/pt = pxScale）
-        guard let hostScreen = screen ?? NSScreen.main ?? NSScreen.screens.first else { return nil }
+        guard let hostScreen = screen else { return nil }
+        self.hostScreen = hostScreen
         self.session = EditorSession(
             baseImage: composite,
             scale: pxScale,
@@ -91,7 +93,7 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
         window.isReleasedWhenClosed = false
         window.backgroundColor = .windowBackgroundColor
         window.collectionBehavior = [.fullScreenAuxiliary]
-        window.center()
+        window.setFrameOrigin(DisplayRegistry.centerOrigin(for: window.frame.size, on: hostScreen))
 
         let view = CollageEditorContentView(frame: NSRect(origin: .zero, size: contentSize))
         window.contentView = view
@@ -107,7 +109,7 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
 
     private func showWindow() {
         guard let window else { return }
-        window.center()
+        window.setFrameOrigin(DisplayRegistry.centerOrigin(for: window.frame.size, on: hostScreen))
         window.initialFirstResponder = editorView
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -161,11 +163,10 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
             refreshAfterStoreChange("annotate.redo")
         case .toggleVisibility:
             session.toolbarVisible.toggle()
+            toolbar?.hideTooltip()
+            toolbar?.setVisibleInstant(session.toolbarVisible)
             if session.toolbarVisible {
-                toolbar?.orderFrontRegardless()
-            } else {
-                toolbar?.orderOut(nil)
-                toolbar?.hideTooltip()
+                repositionToolbar()
             }
             toolbar?.setToolbarHidden(!session.toolbarVisible)
             Log.event(.editor, "editor.toolbar.\(session.toolbarVisible ? "show" : "hide")")
@@ -583,6 +584,7 @@ final class CollageEditorContentView: NSView {
     /// pending.shape 已随 drag 更新（= 用户所见），直接提交，不用光标位重算
     /// （光标位是 mouseMoved 旧值，会误判「零位移」而 drop——同 Overlay 病例）。
     func flushPendingAnnotationForExport() {
+        commitTextFieldIfNeeded()
         guard let pending = pendingAnnotation else { return }
         var final = pending
         switch pending.shape {
@@ -603,6 +605,12 @@ final class CollageEditorContentView: NSView {
                 Log.event(.editor, "editor.shape.flush.drop", [:])
                 cancelPending(); return
             }
+        case .ellipse(let center, let rx, let ry):
+            guard abs(rx) >= 2, abs(ry) >= 2 else {
+                Log.event(.editor, "editor.shape.flush.drop", [:])
+                cancelPending(); return
+            }
+            final.shape = .ellipse(center: center, radiusX: rx, radiusY: ry)
         default:
             return
         }
@@ -656,10 +664,13 @@ final class CollageEditorContentView: NSView {
 
     private func commitTextFieldIfNeeded() {
         guard let field = textField, let anchor = textFieldAnchor, let session else { return }
-        let text = field.stringValue
-        field.removeFromSuperview()
+        let text = (window?.fieldEditor(false, for: field) as? NSTextView)?.string ?? field.stringValue
         textField = nil
         textFieldAnchor = nil
+        field.delegate = nil
+        field.target = nil
+        window?.endEditing(for: field)
+        field.removeFromSuperview()
         window?.makeFirstResponder(self)
         guard !text.isEmpty else { return }
         controller?.addAnnotation(AnnotationModel(

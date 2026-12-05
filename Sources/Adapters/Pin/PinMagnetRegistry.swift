@@ -160,6 +160,7 @@ final class PinMagnetRegistry {
             return
         }
         for member in members { member.setInGroup(true) }
+        guard !PinWindowController.areAllPinsHidden else { return }
 
         let layoutMembers: [PinWindowController]
         if let excludedPin {
@@ -229,12 +230,21 @@ final class PinMagnetRegistry {
     }
 
     private func dissolve(groupID gid: Int, members: [PinWindowController]) {
+        let wasGroupPanelKey: Bool
+        if let keyWin = NSApp.keyWindow {
+            wasGroupPanelKey = (keyWin === borderPanels[gid] || keyWin === backdropPanels[gid])
+        } else {
+            wasGroupPanelKey = false
+        }
         for member in members {
             memberships[ObjectIdentifier(member)] = nil
             member.setInGroup(false)
         }
         groups[gid] = nil
         closePanels(gid)
+        if wasGroupPanelKey, !PinWindowController.areAllPinsHidden {
+            members.last?.focusWindow()
+        }
         Log.event(.pin, "collage.group.dissolve", ["group": "\(gid)"])
     }
 
@@ -273,6 +283,13 @@ final class PinMagnetRegistry {
     }
 
     // MARK: - 拖磨砂托盘 / 顶栏胶囊 = 整组刚体 1:1 移动 + 松手滑入吸附
+
+    func cancelBorderDragIfNeeded() {
+        guard let state = borderDrag else { return }
+        borderDrag = nil
+        state.snapPartner?.contentView.setSnapGlow(false)
+        SnapPreviewOverlay.shared.hide(immediate: true)
+    }
 
     private func beginBorderDrag(groupID gid: Int, at cursor: CGPoint) {
         guard borderDrag == nil, let members = groups[gid], members.count >= 2 else { return }
@@ -415,7 +432,7 @@ final class PinMagnetRegistry {
             dx: -GroupBackdropPanel.matPadding,
             dy: -GroupBackdropPanel.matPadding
         )
-        let targetScreen = NSScreen.screens.first { $0.frame.intersects(union) } ?? NSScreen.main
+        let targetScreen = DisplayRegistry.screen(forGlobalRect: union)
 
         let pins = members
         for pin in pins { memberships[ObjectIdentifier(pin)] = nil }

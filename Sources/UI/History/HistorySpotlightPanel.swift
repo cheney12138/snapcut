@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// Apple Liquid Glass Spotlight 风格视觉记忆速搜浮窗（T2.3）
 ///
@@ -236,6 +237,10 @@ final class HistorySpotlightPanel: NSObject {
 
     func dismiss() {
         dismissInternal(restoreFocus: true, notifyDismiss: true)
+    }
+
+    func dismissWithoutRestoringFocus() {
+        dismissInternal(restoreFocus: false, notifyDismiss: true)
     }
 
     /// 外部历史/OCR 索引更新时，如果面板正打开则无闪烁刷新列表并尽量保留当前选中项
@@ -1410,6 +1415,13 @@ final class HistorySpotlightPanel: NSObject {
     private func handleKeyEquivalent(_ event: NSEvent) -> Bool {
         guard isVisible, event.window === panel else { return false }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        let isW = Int(event.keyCode) == kVK_ANSI_W
+            || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if flags == .command, isW {
+            dismiss()
+            return true
+        }
 
         if !hasMarkedTextInFieldEditor, handleDeleteKeyEquivalent(event) {
             return true

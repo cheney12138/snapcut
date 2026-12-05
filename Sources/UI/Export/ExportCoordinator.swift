@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import UniformTypeIdentifiers
 
 /// 导出协调器（docs/03 §4 Export 模块，v0.1 子集：复制 + 保存）
@@ -12,44 +13,64 @@ final class ExportCoordinator {
     }
 
     /// 原生保存面板（R4：⌘S = NSSavePanel）
-    func savePanel(_ image: CGImage) {
+    func savePanel(_ image: CGImage, onSaved: ((Bool) -> Void)? = nil) {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.nameFieldStringValue = defaultFileName()
         panel.message = "保存截图"
         panel.begin { [weak self] response in
-            guard response == .OK, let url = panel.url else {
-                Log.event(.export, "export.save.cancelled")
-                self?.releaseFocus()
+            guard let self else {
+                onSaved?(false)
                 return
             }
-            self?.writePNG(image, to: url)
-            self?.releaseFocus()
+            guard response == .OK, let url = panel.url else {
+                Log.event(.export, "export.save.cancelled")
+                self.releaseFocus()
+                onSaved?(false)
+                return
+            }
+            let ok = self.writePNG(image, to: url)
+            if !ok {
+                CaptureToast.show(message: "保存截图失败，请检查目标目录权限", status: .warn)
+            }
+            self.releaseFocus()
+            onSaved?(ok)
         }
     }
 
     /// 快速保存：不弹面板，按设置的目录 + 文件名规则直接落盘（⌘⌥S / 托盘）
-    /// 目录不存在时自动创建；失败只记日志（绝不打断截图主流程）
+    /// 目录不存在时自动创建；失败弹警告 Toast 并记日志（绝不假提示成功）
     @discardableResult
-    func quickSave(_ image: CGImage, settings: AppSettings) -> URL? {
+    func quickSave(
+        _ image: CGImage,
+        settings: AppSettings,
+        sourceApp: String? = nil,
+        onSaved: ((Bool) -> Void)? = nil
+    ) -> Bool {
         let dir = URL(fileURLWithPath: (settings.saveDirectoryPath as NSString).expandingTildeInPath)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let name: String
         switch settings.filenameStyle {
         case .timestamp:
             name = Self.timestampName()
         case .appAndTime:
-            let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Snapcut"
-            name = "\(app)_\(Self.timestampName())"
+            let rawApp = (sourceApp?.isEmpty == false ? sourceApp : nil)
+                ?? NSWorkspace.shared.frontmostApplication?.localizedName
+                ?? "Snapcut"
+            name = "\(Self.sanitizedFilenameComponent(rawApp))_\(Self.timestampName())"
         case .askEveryTime:
-            savePanel(image)
-            return nil
+            savePanel(image, onSaved: onSaved)
+            return false
         }
         let url = dir.appendingPathComponent("\(name).png")
-        writePNG(image, to: url)
-        Log.event(.export, "export.quickSave", ["path": url.path])
-        return url
+        let ok = writePNG(image, to: url)
+        if ok {
+            Log.event(.export, "export.quickSave", ["path": url.path])
+        } else {
+            CaptureToast.show(message: "快速保存失败，请检查保存目录权限", status: .warn)
+        }
+        onSaved?(ok)
+        return ok
     }
 
     /// 文件名时间戳：yyyy-MM-dd_HH-mm-ss（与设置面板「时间戳」一致）
@@ -67,7 +88,7 @@ final class ExportCoordinator {
             name = Self.timestampName()
         case .appAndTime:
             let app = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Snapcut"
-            name = "\(app)_\(Self.timestampName())"
+            name = "\(Self.sanitizedFilenameComponent(app))_\(Self.timestampName())"
         case .askEveryTime:
             let tempDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("SnapcutRecordings", isDirectory: true)
@@ -116,6 +137,7 @@ final class ExportCoordinator {
                     pixelHeight: result.pixelHeight,
                     duration: result.duration,
                     fileSizeBytes: result.fileSizeBytes,
+                    frameCount: result.frameCount,
                     thumbnail: result.thumbnail,
                     isTemporaryFile: false
                 )
@@ -124,6 +146,7 @@ final class ExportCoordinator {
                 completion(moved)
             } catch {
                 Log.error(.recording, "recording.save.moveFail", ["err": error.localizedDescription])
+                CaptureToast.show(message: "保存录制文件失败：\(error.localizedDescription)", status: .warn)
                 self?.releaseFocus()
                 completion(result)
             }
@@ -145,27 +168,50 @@ final class ExportCoordinator {
         return "Snapcut \(formatter.string(from: Date())).png"
     }
 
-    private func writePNG(_ image: CGImage, to url: URL, scale: CGFloat? = nil) {
-        let rep = NSBitmapImageRep(cgImage: image)
-        let safeScale = max(1, scale ?? defaultRetinaScale())
-        rep.size = NSSize(
-            width: CGFloat(image.width) / safeScale,
-            height: CGFloat(image.height) / safeScale
-        )
-        guard let data = rep.representation(using: .png, properties: [:]) else {
-            Log.error(.export, "export.save.fail", ["err": "PNG 编码失败"])
-            return
-        }
+    private static func sanitizedFilenameComponent(_ raw: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "Snapcut" : cleaned
+    }
+
+    @discardableResult
+    private func writePNG(_ image: CGImage, to url: URL, scale: CGFloat? = nil) -> Bool {
+        let dir = url.deletingLastPathComponent()
         do {
-            try data.write(to: url)
-            CaptureSoundPlayer.play()
-            Log.event(.export, "export.save.ok", [
-                "bytes": "\(data.count)",
-                "path": "<private>", // privacy: .private（docs/03 §7.2）
-            ])
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         } catch {
-            Log.error(.export, "export.save.fail", ["err": "\(error.localizedDescription)"])
+            Log.error(.export, "export.save.fail", ["err": error.localizedDescription])
+            return false
         }
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            Log.error(.export, "export.save.fail", ["err": "PNG 目标创建失败"])
+            return false
+        }
+        let safeScale = max(1, scale ?? defaultRetinaScale())
+        let dpi = 72.0 * Double(safeScale)
+        let properties: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+        ]
+        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            Log.error(.export, "export.save.fail", ["err": "PNG 写入失败"])
+            return false
+        }
+        CaptureSoundPlayer.play()
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        Log.event(.export, "export.save.ok", [
+            "bytes": "\(bytes)",
+            "path": "<private>", // privacy: .private（docs/03 §7.2）
+        ])
+        return true
     }
 
     private func defaultRetinaScale() -> CGFloat {

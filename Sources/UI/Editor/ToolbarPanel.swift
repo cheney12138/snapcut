@@ -4067,6 +4067,7 @@ private final class SmartMoreMenuPanel: NSPanel {
 
     private weak var triggerButton: NSView?
     private var localEventMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
     private var lastAnchorGlobalX: CGFloat = 0
     private var hideToken = 0
     private var isShown = false
@@ -4339,6 +4340,16 @@ private final class SmartMoreMenuPanel: NSPanel {
             }
             return event
         }
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isShown else { return }
+                self.hide(immediate: true)
+            }
+        }
     }
 
     private func removeDismissMonitor() {
@@ -4346,6 +4357,14 @@ private final class SmartMoreMenuPanel: NSPanel {
             NSEvent.removeMonitor(localEventMonitor)
             self.localEventMonitor = nil
         }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+            self.resignActiveObserver = nil
+        }
+    }
+
+    isolated deinit {
+        removeDismissMonitor()
     }
 
     @objc private func backdropTapped() {

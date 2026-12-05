@@ -345,11 +345,12 @@ final class AnnotationStore {
         Log.event(.editor, "editor.redo", ["count": "\(annotations.count)"])
     }
 
-    /// 选区调整后整体平移所有标注（保持标注"钉在图像上"）
+    /// 选区调整后整体平移所有标注与历史快照（纯视口变换，保持标注"钉在图像上"且不污染撤销栈）
     func offsetAll(dx: CGFloat, dy: CGFloat) {
         guard dx != 0 || dy != 0 else { return }
-        pushUndo()
         annotations = annotations.map { $0.offsetBy(dx: dx, dy: dy) }
+        undoStack = undoStack.map { snapshot in snapshot.map { $0.offsetBy(dx: dx, dy: dy) } }
+        redoStack = redoStack.map { snapshot in snapshot.map { $0.offsetBy(dx: dx, dy: dy) } }
     }
 
     /// 视口缩放时同步缩放所有标注与历史快照（纯视口变换，不污染撤销栈）

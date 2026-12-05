@@ -59,6 +59,54 @@ enum ScreenFollowResolver {
         return bestID
     }
 
+    /// 根据全局矩形（AppKit 全局坐标，Y 向上）解析所属显示器 ID：
+    /// 1. 优先选交集面积最大的有效屏（面积差 <= 1e-6 时优先 `preferredDisplayID`），避免接缝 1pt 擦边误命中主屏；
+    /// 2. 所有屏交集面积均为 0（完全出屏或仅边界相接）时，按矩形中点回退到点解析；
+    /// 3. 矩形无效或宽高 <= 0 时优先返回 `preferredDisplayID`（若有效），否则返回首个有效屏。
+    static func resolveDisplayID(
+        for globalRect: CGRect,
+        screens: [ScreenFrameDescriptor],
+        preferredDisplayID: UInt32? = nil
+    ) -> UInt32? {
+        let validScreens = screens.filter {
+            !$0.frame.isNull && !$0.frame.isInfinite
+                && $0.frame.size.width > 0 && $0.frame.size.height > 0
+        }
+        guard !validScreens.isEmpty else { return nil }
+
+        let rectValid = !globalRect.isNull && !globalRect.isInfinite
+            && globalRect.size.width > 0 && globalRect.size.height > 0
+        guard rectValid else {
+            if let preferredDisplayID,
+               validScreens.contains(where: { $0.displayID == preferredDisplayID }) {
+                return preferredDisplayID
+            }
+            return validScreens[0].displayID
+        }
+
+        let areas: [(displayID: UInt32, area: CGFloat)] = validScreens.map { screen in
+            let inter = screen.frame.intersection(globalRect)
+            let area: CGFloat = (!inter.isNull && !inter.isEmpty) ? (inter.width * inter.height) : 0
+            return (screen.displayID, area)
+        }
+        let maxArea = areas.map(\.area).max() ?? 0
+        if maxArea > 0 {
+            if let preferredDisplayID,
+               areas.contains(where: { $0.displayID == preferredDisplayID && (maxArea - $0.area) <= 1e-6 }) {
+                return preferredDisplayID
+            }
+            if let best = areas.first(where: { $0.area == maxArea }) {
+                return best.displayID
+            }
+        }
+
+        return resolveDisplayID(
+            at: CGPoint(x: globalRect.midX, y: globalRect.midY),
+            screens: validScreens,
+            preferredDisplayID: preferredDisplayID
+        )
+    }
+
     private static func halfOpenContains(_ point: CGPoint, in frame: CGRect) -> Bool {
         point.x >= frame.minX && point.x < frame.maxX
             && point.y > frame.minY && point.y <= frame.maxY

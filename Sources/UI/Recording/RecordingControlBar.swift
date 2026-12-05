@@ -226,6 +226,8 @@ final class RecordingControlBar: NSPanel {
             place(nearGlobalRect: anchorGlobalRect, on: screen, animated: true)
         } else if modeChanged {
             relayoutToFitCurrentContent(animated: true)
+        } else if abs(measuredBarSize().width - targetVisualBarWidth) >= 0.5 {
+            relayoutToFitCurrentContent(animated: true)
         }
         if wasPreparing, !willBePreparing {
             // 准备态 → 录制态：玻璃条收缩的同时叠加一次克制动感的 morphPulse，
@@ -807,7 +809,7 @@ final class RecordingControlBar: NSPanel {
             statusRow.orientation = .horizontal
             statusRow.alignment = .centerY
             statusRow.spacing = 6
-            statusRow.edgeInsets = NSEdgeInsets(top: 0, left: 4, bottom: 0, right: 0)
+            statusRow.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 0)
 
             let sep = makeSeparator()
 
@@ -1476,9 +1478,17 @@ private final class BarIconButton: NSView {
     private var tracking: NSTrackingArea?
     /// 当前图标符号：同值重复赋值直接忽略，避免状态刷新时反复闪
     private var currentSymbol: String?
+    private var isHovered = false
     var isEnabled = true {
         didSet {
             alphaValue = isEnabled ? 1.0 : 0.4
+            if !isEnabled {
+                setBackdrop(nil)
+                if isHovered {
+                    isHovered = false
+                    onHover?(false)
+                }
+            }
         }
     }
     var onHover: ((Bool) -> Void)?
@@ -1564,7 +1574,8 @@ private final class BarIconButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !isEffectivelyHidden else { return }
+        guard isEnabled, !isEffectivelyHidden else { return }
+        isHovered = true
         setBackdrop(DesignTokens.fillHover)
         onHover?(true)
     }
@@ -1572,7 +1583,10 @@ private final class BarIconButton: NSView {
     override func mouseExited(with event: NSEvent) {
         guard !isEffectivelyHidden else { return }
         setBackdrop(nil)
-        onHover?(false)
+        if isHovered {
+            isHovered = false
+            onHover?(false)
+        }
     }
 
     private func setBackdrop(_ color: NSColor?) {
@@ -2257,9 +2271,18 @@ private final class BarStopRecordButton: NSView {
     private let onTap: () -> Void
     private let geom: BarGeometry
     private var tracking: NSTrackingArea?
+    private var isHovered = false
     var isEnabled = true {
         didSet {
             alphaValue = isEnabled ? 1.0 : 0.4
+            if !isEnabled {
+                setBackdrop(nil)
+                ringLayer.backgroundColor = DesignTokens.statusError.withAlphaComponent(0.08).cgColor
+                if isHovered {
+                    isHovered = false
+                    onHover?(false)
+                }
+            }
         }
     }
     var onHover: ((Bool) -> Void)?
@@ -2337,6 +2360,8 @@ private final class BarStopRecordButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        isHovered = true
         setBackdrop(DesignTokens.statusError.withAlphaComponent(0.10))
         ringLayer.backgroundColor = DesignTokens.statusError.withAlphaComponent(0.14).cgColor
         onHover?(true)
@@ -2345,7 +2370,10 @@ private final class BarStopRecordButton: NSView {
     override func mouseExited(with event: NSEvent) {
         setBackdrop(nil)
         ringLayer.backgroundColor = DesignTokens.statusError.withAlphaComponent(0.08).cgColor
-        onHover?(false)
+        if isHovered {
+            isHovered = false
+            onHover?(false)
+        }
     }
 
     private func setBackdrop(_ color: NSColor?) {
@@ -2687,8 +2715,19 @@ private final class BarTooltipWindow: NSPanel {
         label.stringValue = text
         contentView?.layoutSubtreeIfNeeded()
         let size = contentView?.fittingSize ?? NSSize(width: 100, height: 24)
-        let x = (rect.midX - size.width / 2).rounded()
-        let y = (rect.maxY + 8).rounded()
+        var x = (rect.midX - size.width / 2).rounded()
+        var y = (rect.maxY + 8).rounded()
+        if let visible = DisplayRegistry.screen(forGlobalRect: rect)?.visibleFrame ?? NSScreen.main?.visibleFrame {
+            let minX = visible.minX + 8
+            let maxX = max(minX, visible.maxX - size.width - 8)
+            x = min(max(x, minX), maxX)
+            if rect.maxY + 8 + size.height > visible.maxY - 6 {
+                y = (rect.minY - 8 - size.height).rounded()
+            }
+            let minY = visible.minY + 6
+            let maxY = max(minY, visible.maxY - size.height - 6)
+            y = min(max(y, minY), maxY)
+        }
         setFrame(CGRect(origin: CGPoint(x: x, y: y), size: size), display: true)
         if wasVisible {
             // 相邻按钮间滑移：已在屏上就只平滑换位换文案，绝不闪屏

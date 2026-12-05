@@ -1,5 +1,6 @@
 import AppKit
 @preconcurrency import AVFoundation
+import Carbon.HIToolbox
 import CoreMedia
 
 /// 内置 MP4 视频预览窗（替代不播视频的 macOS 原生预览 App）
@@ -46,8 +47,8 @@ final class VideoPreviewPanel: NSPanel {
         /// header + 间隙 + scrubber + 间隙 + footer，即卡片除舞台外的高度
         static let chromeHeight: CGFloat =
             headerHeight + stageTopGap + stageScrubberGap + scrubberHeight + scrubberFooterGap + footerHeight
-        /// 底栏加到 7 枚按钮后 420 会挤成一行省略号，560 才排得下且留出弹性留白
-        static let minCardWidth: CGFloat = 560
+        /// 底栏加到 7 枚按钮后 420 会挤成一行省略号，608 才排得下且留出弹性留白
+        static let minCardWidth: CGFloat = 608
         static let minStageHeight: CGFloat = 180
         static let stageCornerRadius: CGFloat = 10
     }
@@ -188,8 +189,9 @@ final class VideoPreviewPanel: NSPanel {
         let rawW = max(1, CGFloat(result.pixelWidth))
         let rawH = max(1, CGFloat(result.pixelHeight))
         // 2x 原画质录制按逻辑尺寸起始展示；小尺寸录制按 1:1 展示并允许适度放大到易读尺寸
-        let logicalW = rawW > visible.width * 0.7 ? rawW / backing : rawW
-        let logicalH = rawH > visible.height * 0.65 ? rawH / backing : rawH
+        let scale = (rawW > visible.width * 0.7 || rawH > visible.height * 0.65) ? backing : 1
+        let logicalW = rawW / scale
+        let logicalH = rawH / scale
 
         let m = Metrics.shadowMargin
         // 舞台上限：既要留出 chrome（header + scrubber + footer）与双层阴影留白，也留一圈呼吸
@@ -925,10 +927,28 @@ final class VideoPreviewPanel: NSPanel {
     }
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
-        switch event.keyCode {
-        case 53: // Esc
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isW = Int(event.keyCode) == kVK_ANSI_W
+            || event.charactersIgnoringModifiers?.lowercased() == "w"
+        if mods == .command, isW {
             dismiss()
             return true
+        }
+        if event.keyCode == 53 { // Esc
+            dismiss()
+            return true
+        }
+        if isProcessing {
+            switch event.keyCode {
+            case 49, 123, 124:
+                return true
+            case 46 where !event.modifierFlags.contains(.command):
+                return true
+            default:
+                return false
+            }
+        }
+        switch event.keyCode {
         case 49: // Space
             togglePlayPause()
             return true

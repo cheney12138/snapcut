@@ -18,6 +18,11 @@ struct TestScreenFollowMain {
             try test5SharedCornerRespectsPreferred()
             try test6VerticalStackedScreens()
             try test7DeadZoneNearestEuclideanFallback()
+            try test8GlobalRectInteriorOnSecondaryScreens()
+            try test9GlobalRectCrossSeamMaxIntersectionArea()
+            try test10GlobalRectEqualAreaPrefersPreferredDisplay()
+            try test11GlobalRectOffscreenMidpointFallback()
+            try test12GlobalRectEmptyOrInvalidFallbacks()
             print("[TestScreenFollow] ALL PASS ✅")
         } catch {
             print("[TestScreenFollow] FAILED ❌: \(error)")
@@ -200,6 +205,139 @@ struct TestScreenFollowMain {
             ScreenFollowResolver.resolveDisplayID(at: CGPoint(x: 1005, y: 400), screens: gappedScreens, preferredDisplayID: secondaryID),
             secondaryID,
             "等距死区应优先保留 preferredDisplayID"
+        )
+    }
+
+    // MARK: - 场景 8：全局矩形落在右侧 / 左侧负坐标 / 上方正 Y 副屏内部
+
+    static func test8GlobalRectInteriorOnSecondaryScreens() throws {
+        print("[TestScreenFollow] 场景8: 全局矩形落在右侧/左侧负坐标/上方副屏内部精确命中对应副屏")
+        let rightScreens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: secondaryID, frame: CGRect(x: 1728, y: 0, width: 1920, height: 1080)),
+        ]
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: CGRect(x: 2000, y: 300, width: 400, height: 300), screens: rightScreens),
+            secondaryID,
+            "右侧副屏内部矩形应命中右侧副屏"
+        )
+
+        let leftScreens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: secondaryID, frame: CGRect(x: -1920, y: 0, width: 1920, height: 1080)),
+        ]
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: CGRect(x: -1200, y: 200, width: 320, height: 240), screens: leftScreens),
+            secondaryID,
+            "左侧负坐标副屏内部矩形应命中左侧副屏"
+        )
+
+        let upperScreens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: upperID, frame: CGRect(x: 0, y: 1117, width: 2560, height: 1440)),
+        ]
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: CGRect(x: 400, y: 1500, width: 500, height: 400), screens: upperScreens),
+            upperID,
+            "上方正 Y 副屏内部矩形应命中上方副屏"
+        )
+    }
+
+    // MARK: - 场景 9：跨接缝矩形（副屏占 95%、主屏擦边 5%）命中面积更大的副屏
+
+    static func test9GlobalRectCrossSeamMaxIntersectionArea() throws {
+        print("[TestScreenFollow] 场景9: 跨接缝矩形（95% 在副屏、5% 擦边主屏）命中副屏而非 screens[0]")
+        let screens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: secondaryID, frame: CGRect(x: 1728, y: 0, width: 1920, height: 1080)),
+        ]
+        // 宽度 100：[1723, 1823)，其中 [1723, 1728) 占主屏 5%，[1728, 1823) 占副屏 95%
+        let seamRect = CGRect(x: 1723, y: 300, width: 100, height: 200)
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: seamRect, screens: screens),
+            secondaryID,
+            "副屏占比更大时不应被 screens[0] 主屏截胡"
+        )
+        // 即使擦边只有 1pt 也不应误判为主屏
+        let onePtSeamRect = CGRect(x: 1727, y: 300, width: 300, height: 200)
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: onePtSeamRect, screens: screens, preferredDisplayID: primaryID),
+            secondaryID,
+            "1pt 擦边主屏、299pt 在副屏时应命中副屏"
+        )
+    }
+
+    // MARK: - 场景 10：跨接缝面积相等时优先 preferredDisplayID
+
+    static func test10GlobalRectEqualAreaPrefersPreferredDisplay() throws {
+        print("[TestScreenFollow] 场景10: 跨接缝交集面积相等时优先 preferredDisplayID")
+        let screens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: secondaryID, frame: CGRect(x: 1728, y: 0, width: 1920, height: 1080)),
+        ]
+        // 对称跨越 x = 1728：左右各 50pt
+        let symmetricRect = CGRect(x: 1678, y: 300, width: 100, height: 200)
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: symmetricRect, screens: screens, preferredDisplayID: secondaryID),
+            secondaryID,
+            "交集面积相等且 preferred 为副屏时应命中副屏"
+        )
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: symmetricRect, screens: screens, preferredDisplayID: primaryID),
+            primaryID,
+            "交集面积相等且 preferred 为主屏时应命中主屏"
+        )
+    }
+
+    // MARK: - 场景 11：完全出屏矩形按中点回退最近屏
+
+    static func test11GlobalRectOffscreenMidpointFallback() throws {
+        print("[TestScreenFollow] 场景11: 完全出屏矩形按中点回退到最近屏")
+        let screens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: secondaryID, frame: CGRect(x: 1728, y: 0, width: 1920, height: 1080)),
+        ]
+        let offscreenBelowSecondary = CGRect(x: 2400, y: -300, width: 200, height: 150)
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: offscreenBelowSecondary, screens: screens, preferredDisplayID: primaryID),
+            secondaryID,
+            "副屏下方完全出屏矩形按中点最近距离应回退命中副屏"
+        )
+        // 仅边界外接触（交集面积 0）同样走中点回退
+        let touchingRightEdge = CGRect(x: 3648, y: 400, width: 100, height: 100)
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: touchingRightEdge, screens: screens),
+            secondaryID,
+            "仅触及副屏右边缘的出屏矩形应回退命中副屏"
+        )
+    }
+
+    // MARK: - 场景 12：空/零尺寸/无效矩形优先 preferredDisplayID 兜底 screens[0]
+
+    static func test12GlobalRectEmptyOrInvalidFallbacks() throws {
+        print("[TestScreenFollow] 场景12: 空/零尺寸/无效矩形优先 preferredDisplayID 并兜底 screens[0]")
+        let screens = [
+            ScreenFrameDescriptor(displayID: primaryID, frame: CGRect(x: 0, y: 0, width: 1728, height: 1117)),
+            ScreenFrameDescriptor(displayID: secondaryID, frame: CGRect(x: 1728, y: 0, width: 1920, height: 1080)),
+        ]
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: .zero, screens: screens, preferredDisplayID: secondaryID),
+            secondaryID,
+            "零尺寸矩形传入有效 preferredDisplayID 时应优先返回 preferredDisplayID"
+        )
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: CGRect(x: 100, y: 100, width: 0, height: 50), screens: screens, preferredDisplayID: 999),
+            primaryID,
+            "无效 preferredDisplayID 且矩形零宽时应兜底返回 screens[0]"
+        )
+        try expectEqual(
+            ScreenFollowResolver.resolveDisplayID(for: .null, screens: screens),
+            primaryID,
+            "CGRect.null 且无 preferredDisplayID 时应兜底返回 screens[0]"
+        )
+        try expectNil(
+            ScreenFollowResolver.resolveDisplayID(for: CGRect(x: 10, y: 10, width: 100, height: 100), screens: []),
+            "屏幕列表为空时应返回 nil"
         )
     }
 

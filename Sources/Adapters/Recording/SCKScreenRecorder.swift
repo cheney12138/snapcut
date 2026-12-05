@@ -37,6 +37,8 @@ final class SCKScreenRecorder: ScreenRecording {
 
     private(set) var isRecording = false
     private(set) var isPaused = false
+    private var isStarting = false
+    private var cancelRequestedDuringStart = false
 
     private var session: ActiveSession?
     private var progressTimer: Timer?
@@ -50,12 +52,19 @@ final class SCKScreenRecorder: ScreenRecording {
         request: ScreenRecordingRequest,
         onEvent: @escaping @MainActor (ScreenRecordingEvent) -> Void
     ) async throws {
-        guard !isRecording else { throw RecorderError.alreadyRunning }
+        guard !isRecording, !isStarting else { throw RecorderError.alreadyRunning }
+        isStarting = true
+        cancelRequestedDuringStart = false
+        defer {
+            isStarting = false
+            cancelRequestedDuringStart = false
+        }
         self.onEvent = onEvent
 
         var effectiveOptions = request.options
         if effectiveOptions.format == .mp4 && effectiveOptions.captureMicrophone {
             let micOK = await Self.ensureMicrophonePermission()
+            if cancelRequestedDuringStart { throw CancellationError() }
             if !micOK {
                 effectiveOptions.captureMicrophone = false
                 // 降级提示必须与真实落盘内容一致：只有系统声也在录才说「画面与系统声音」
@@ -80,7 +89,8 @@ final class SCKScreenRecorder: ScreenRecording {
             preferDisplayP3: request.preferDisplayP3,
             options: effectiveOptions,
             outputURL: request.outputURL,
-            isTemporaryFile: request.isTemporaryFile
+            isTemporaryFile: request.isTemporaryFile,
+            includedOverlayWindowIDs: request.includedOverlayWindowIDs
         )
 
         let active = ActiveSession(request: effectiveRequest) { [weak self] message in
@@ -96,6 +106,10 @@ final class SCKScreenRecorder: ScreenRecording {
         }
 
         try await active.start()
+        if cancelRequestedDuringStart {
+            await active.cancel()
+            throw CancellationError()
+        }
         self.session = active
         self.isRecording = true
         self.isPaused = false
@@ -163,6 +177,9 @@ final class SCKScreenRecorder: ScreenRecording {
     }
 
     func cancel() async {
+        if isStarting {
+            cancelRequestedDuringStart = true
+        }
         stopProgressTimer()
         stopAudioMeterTimer()
         isRecording = false
@@ -472,22 +489,23 @@ private final class ActiveSession: @unchecked Sendable {
 
         let proxy = StreamDelegateProxy(owner: self)
         let scStream = SCStream(filter: filter, configuration: config, delegate: proxy)
-        try scStream.addStreamOutput(proxy, type: .screen, sampleHandlerQueue: mediaQueue)
-        if request.options.format == .mp4 {
-            if request.options.captureSystemAudio {
-                try scStream.addStreamOutput(proxy, type: .audio, sampleHandlerQueue: mediaQueue)
-            }
-            if request.options.captureMicrophone {
-                try scStream.addStreamOutput(proxy, type: .microphone, sampleHandlerQueue: mediaQueue)
-            }
-        }
-
         self.streamDelegate = proxy
         self.stream = scStream
 
         do {
+            try scStream.addStreamOutput(proxy, type: .screen, sampleHandlerQueue: mediaQueue)
+            if request.options.format == .mp4 {
+                if request.options.captureSystemAudio {
+                    try scStream.addStreamOutput(proxy, type: .audio, sampleHandlerQueue: mediaQueue)
+                }
+                if request.options.captureMicrophone {
+                    try scStream.addStreamOutput(proxy, type: .microphone, sampleHandlerQueue: mediaQueue)
+                }
+            }
             try await scStream.startCapture()
         } catch {
+            self.stream = nil
+            self.streamDelegate = nil
             await cleanupOnFailure()
             throw error
         }
@@ -815,7 +833,26 @@ private final class ActiveSession: @unchecked Sendable {
         mediaQueue.async { [self] in
             guard !isStopped else { return }
             isStopped = true
+            resetAudioLevels()
             assetWriter?.cancelWriting()
+            assetWriter = nil
+            videoInput = nil
+            systemAudioInput = nil
+            micAudioInput = nil
+            mixedAudioInput = nil
+            audioMixer?.reset()
+            audioMixer = nil
+            lastMixedAudioPTS = nil
+            resumeMinRawPTS = nil
+            lastMP4VideoSample = nil
+            systemAudioNormalizer.reset()
+            micAudioNormalizer.reset()
+            gifEncodeQueue.async { [self] in
+                gifCancelled = true
+                gifDestination = nil
+                pendingGIFFrame = nil
+                try? FileManager.default.removeItem(at: request.outputURL)
+            }
             onAsyncError(error.localizedDescription)
         }
     }
@@ -1272,6 +1309,26 @@ private final class ActiveSession: @unchecked Sendable {
         let audioMode = audioModeName
         let mixedChunks = mixedAudioPacketsWritten
         let resumeDrops = resumeDroppedAudioPackets + resumeDroppedVideoFrames
+
+        guard writer.status == .writing else {
+            let err = writer.error
+                ?? SCKScreenRecorder.RecorderError.invalidWriter("写入器已终止（状态 \(writer.status.rawValue)）")
+            assetWriter = nil
+            videoInput = nil
+            systemAudioInput = nil
+            micAudioInput = nil
+            mixedAudioInput = nil
+            audioMixer?.reset()
+            audioMixer = nil
+            lastMixedAudioPTS = nil
+            resumeMinRawPTS = nil
+            lastMP4VideoSample = nil
+            systemAudioNormalizer.reset()
+            micAudioNormalizer.reset()
+            try? FileManager.default.removeItem(at: request.outputURL)
+            continuation.resume(throwing: err)
+            return
+        }
 
         videoInput?.markAsFinished()
         systemAudioInput?.markAsFinished()
