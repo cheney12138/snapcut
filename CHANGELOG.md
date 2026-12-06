@@ -5,6 +5,22 @@
 
 ---
 
+## [0.6.1.5] — 2026-12-06（本地视频裁剪与转 GIF、纯 Swift 差分压缩 GIF 引擎、播放器音量/倍速控制与皮克斯台灯聚光灯图标）
+
+### 新增功能 & 体验优化（Added / Changed / Fixed）
+- **支持打开任意本地视频裁剪与转 GIF（外部文件无损安全保护）**：
+  - 在菜单栏控制中心（[TrayMenu.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/TrayMenu.swift)）与 `⌥⌘H` 光标兜底菜单（[StatusItemController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/StatusItemController.swift)）的「搜索视觉记忆」下方同步新增「**打开视频裁剪 / 转 GIF…**」入口，支持选择 `.mp4` / `.mov` 等本地视频复用液态玻璃预览与双柄裁剪工作流。
+  - 在 [Ports.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Ports/Ports.swift)、[VideoPostProcessor.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/VideoPostProcessor.swift)、[AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift) 与 [VideoPreviewPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/VideoPreviewPanel.swift) 补齐 `describeVideo(url:)` 与外部文件安全保护：打开外部视频时自动隐藏底栏红色「丢弃」钮防误删原片，应用裁剪另存为同目录不重名 `*-trimmed.mp4` 绝不覆写原文件。
+- **纯 Swift 原生高压缩 GIF89a 编码器（录屏体积直降 3×）**：
+  - 新增零外部依赖的 [OptimizedGIFEncoder.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/OptimizedGIFEncoder.swift) 并接入 [VideoPostProcessor.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/VideoPostProcessor.swift)（保留系统 `ImageIO` 异常自动回落兜底）：支持流式相邻静止帧像素去重合并时长、12 帧采样 + 空间通道中点切分 255 色全局调色板（人眼绿通道加权匹配，保真小面积高亮 UI 色彩）、脏矩形透明差分编码与严格对齐 GIF89a 规范的变长 LZW 压缩，实测 10 秒录屏转 GIF 体积较原 `ImageIO` 缩小约 `3×`。
+- **视频预览播放页新增音量调节滑块与倍速切换**：
+  - 升级 [VideoPreviewPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/VideoPreviewPanel.swift)：新增液态玻璃一体化音量胶囊（扬声器图标点击静音/恢复 + 细轨拖拽 `0%–100%` 实时调音，保留 `M` 键静音）及倍速循环切换按钮（`0.5× / 1× / 1.25× / 1.5× / 2×`，非 `1×` 蓝色轻强调，支持 `[` / `]` 快捷键调速，暂停续播/裁剪循环/拖拽进度后均稳定保持当前倍速）。
+- **聚光灯图标升级 & GIF 预览窗精准居中修复**：
+  - [TBIcon.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/TBIcon.swift) 与 [ToolbarPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Editor/ToolbarPanel.swift) 将聚光灯图标升级为苹果原生 SF Symbols 皮克斯折臂台灯造型 `lamp.desk`，工具栏、拼贴编辑器与偏好设置同步生效。
+  - 修复 [GIFPreviewPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/GIFPreviewPanel.swift) 中 `NSImageView` 加载大图 GIF 后默认 `intrinsicContentSize` 反向撑破窗口导致弹窗向右上偏移的问题，现所有尺寸 GIF 预览窗均稳稳居中于当前屏幕。
+
+---
+
 ## [0.6.1.4] — 2026-12-05（多屏贴图精准落位、录屏导出控制条自适应伸缩与全链路稳定性加固）
 
 ### 缺陷修复 & 体验优化（Fixed / Changed）

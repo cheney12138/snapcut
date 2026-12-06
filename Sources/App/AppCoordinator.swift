@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import UniformTypeIdentifiers
 
 /// 应用状态机（docs/03 §4.1 的 v0.1 子集）
 ///
@@ -514,28 +515,21 @@ final class AppCoordinator {
             CaptureSoundPlayer.play()
 
             let copyFile: @MainActor (URL) -> Void = { [weak self] url in
-                _ = self?.deps.clipboard.writeFileURL(url)
-                CaptureToast.show(message: "已复制文件到剪贴板", status: .ok)
+                self?.copyFileToClipboard(url)
             }
-            let revealInFinder: @MainActor (URL) -> Void = { url in
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+            let revealInFinder: @MainActor (URL) -> Void = { [weak self] url in
+                self?.revealFileInFinder(url)
             }
-            let discardFile: @MainActor (URL) -> Void = { url in
-                do {
-                    try FileManager.default.removeItem(at: url)
-                    Log.event(.recording, "recording.discard.ok")
-                    CaptureToast.show(message: "已删除本次录制", status: .ok)
-                } catch {
-                    Log.error(.recording, "recording.discard.fail", ["err": error.localizedDescription])
-                    CaptureToast.show(message: "删除失败：\(error.localizedDescription)", status: .warn)
-                }
+            let discardFile: @MainActor (URL) -> Void = { [weak self] url in
+                self?.deleteFileWithToast(url, successMessage: "已删除本次录制")
             }
 
             CaptureToast.showRecording(
                 finalResult,
                 onCopyFile: copyFile,
                 onRevealInFinder: revealInFinder,
-                onOpen: { _ in
+                onOpen: { [weak self] _ in
+                    guard let self else { return }
                     if finalResult.format == .gif {
                         GIFPreviewPanel.shared.show(
                             result: finalResult,
@@ -546,75 +540,162 @@ final class AppCoordinator {
                             )
                         )
                     } else {
-                        // 裁剪 / 转 GIF 都在本机文件层面完成：
-                        // - MP4 原地原子替换（导出会话自己先写临时文件，不留任何垃圾）；
-                        // - GIF 与源文件同目录同名（`foo.mp4` → `foo.gif`，重名才追加时间戳）。
-                        let deps = self.deps
-                        let recordingOptions = self.settings.recordingOptions
-                        let gifOptions = GIFConversionOptions(
-                            fps: max(10, min(20, recordingOptions.gifFPS)),
-                            maxDimension: recordingOptions.gifScale1x ? 960 : 1440
-                        )
-                        let gifDestination: @MainActor (URL) -> URL = { sourceURL in
-                            let base = sourceURL.deletingPathExtension()
-                            let plain = base.appendingPathExtension("gif")
-                            guard FileManager.default.fileExists(atPath: plain.path) else { return plain }
-                            let suffix = "\(Int(Date().timeIntervalSince1970))-\(Int.random(in: 100...999))"
-                            return base.deletingLastPathComponent()
-                                .appendingPathComponent("\(base.lastPathComponent)-\(suffix)")
-                                .appendingPathExtension("gif")
-                        }
-                        let openGIFPreview: @MainActor (RecordingResult) -> Void = { gifResult in
-                            GIFPreviewPanel.shared.show(
-                                result: gifResult,
-                                callbacks: GIFPreviewPanel.Callbacks(
-                                    onCopyFile: copyFile,
-                                    onRevealInFinder: revealInFinder,
-                                    onDiscard: discardFile
-                                )
-                            )
-                        }
-                        VideoPreviewPanel.shared.show(
-                            result: finalResult,
-                            callbacks: VideoPreviewPanel.Callbacks(
-                                onCopyFile: copyFile,
-                                onRevealInFinder: revealInFinder,
-                                onDiscard: discardFile,
-                                onTrim: { result, range in
-                                    let trimmed = try await deps.videoPostProcessor.trimMP4(
-                                        sourceURL: result.fileURL,
-                                        range: range,
-                                        destinationURL: result.fileURL
-                                    )
-                                    Log.event(.recording, "recording.trim.rewrite", [
-                                        "duration": String(format: "%.2f", trimmed.duration),
-                                        "bytes": "\(trimmed.fileSizeBytes)",
-                                    ])
-                                    return trimmed
-                                },
-                                onConvertToGIF: { result, range, progress in
-                                    let destination = gifDestination(result.fileURL)
-                                    let gifResult = try await deps.videoPostProcessor.convertMP4ToGIF(
-                                        sourceURL: result.fileURL,
-                                        range: range,
-                                        options: gifOptions,
-                                        destinationURL: destination,
-                                        onProgress: progress
-                                    )
-                                    Log.event(.recording, "recording.convertGIF.write", [
-                                        "bytes": "\(gifResult.fileSizeBytes)",
-                                        "frames": "\(gifResult.frameCount)",
-                                    ])
-                                    return gifResult
-                                },
-                                onOpenGIFPreview: openGIFPreview
-                            )
-                        )
+                        self.presentVideoPreview(for: finalResult, isExternal: false)
                     }
                 },
                 onDiscard: discardFile
             )
         }
+    }
+
+    /// 托盘入口：打开本地视频文件进行裁剪或转 GIF（绝不覆写、绝不删除用户原文件）
+    func openLocalVideoForTrimOrGIF() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.title = "打开视频裁剪 / 转 GIF"
+        panel.prompt = "打开"
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.mpeg4Movie, .quickTimeMovie, .movie]
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.deps.videoPostProcessor.describeVideo(url: url)
+                Log.event(.recording, "recording.externalVideo.open", [
+                    "ext": url.pathExtension.lowercased(),
+                    "px": "\(result.pixelWidth)x\(result.pixelHeight)",
+                    "duration": String(format: "%.2f", result.duration),
+                ])
+                self.presentVideoPreview(for: result, isExternal: true)
+            } catch {
+                Log.error(.recording, "recording.externalVideo.fail", [
+                    "err": error.localizedDescription,
+                ])
+                CaptureToast.show(message: "无法打开视频：\(error.localizedDescription)", status: .warn)
+            }
+        }
+    }
+
+    private func presentVideoPreview(for result: RecordingResult, isExternal: Bool) {
+        let deps = self.deps
+        let recordingOptions = self.settings.recordingOptions
+        let gifOptions = GIFConversionOptions(
+            fps: max(10, min(20, recordingOptions.gifFPS)),
+            maxDimension: recordingOptions.gifScale1x ? 960 : 1440
+        )
+
+        let copyFile: (URL) -> Void = { [weak self] url in
+            self?.copyFileToClipboard(url)
+        }
+        let revealInFinder: (URL) -> Void = { [weak self] url in
+            self?.revealFileInFinder(url)
+        }
+        let discardRecordingFile: (URL) -> Void = { [weak self] url in
+            self?.deleteFileWithToast(url, successMessage: "已删除本次录制")
+        }
+        let discardGIFFile: (URL) -> Void = { [weak self] url in
+            self?.deleteFileWithToast(
+                url,
+                successMessage: isExternal ? "已删除生成的 GIF" : "已删除本次录制"
+            )
+        }
+        let openGIFPreview: (RecordingResult) -> Void = { gifResult in
+            GIFPreviewPanel.shared.show(
+                result: gifResult,
+                callbacks: GIFPreviewPanel.Callbacks(
+                    onCopyFile: copyFile,
+                    onRevealInFinder: revealInFinder,
+                    onDiscard: discardGIFFile
+                )
+            )
+        }
+        let onDiscard: ((URL) -> Void)? = isExternal ? nil : discardRecordingFile
+        let onTrim: (RecordingResult, VideoTrimRange) async throws -> RecordingResult = { current, range in
+            let destination = isExternal
+                ? Self.uniqueSiblingURL(
+                    for: current.fileURL,
+                    suffix: "-trimmed",
+                    fileExtension: "mp4"
+                )
+                : current.fileURL
+            let trimmed = try await deps.videoPostProcessor.trimMP4(
+                sourceURL: current.fileURL,
+                range: range,
+                destinationURL: destination
+            )
+            Log.event(.recording, isExternal ? "recording.trim.external" : "recording.trim.rewrite", [
+                "duration": String(format: "%.2f", trimmed.duration),
+                "bytes": "\(trimmed.fileSizeBytes)",
+            ])
+            return trimmed
+        }
+        let onConvertToGIF: (
+            RecordingResult, VideoTrimRange, @escaping @Sendable (Double) -> Void
+        ) async throws -> RecordingResult = { current, range, progress in
+            let destination = Self.uniqueSiblingURL(
+                for: current.fileURL,
+                fileExtension: "gif"
+            )
+            let gifResult = try await deps.videoPostProcessor.convertMP4ToGIF(
+                sourceURL: current.fileURL,
+                range: range,
+                options: gifOptions,
+                destinationURL: destination,
+                onProgress: progress
+            )
+            Log.event(.recording, "recording.convertGIF.write", [
+                "bytes": "\(gifResult.fileSizeBytes)",
+                "frames": "\(gifResult.frameCount)",
+            ])
+            return gifResult
+        }
+
+        let callbacks = VideoPreviewPanel.Callbacks(
+            onCopyFile: copyFile,
+            onRevealInFinder: revealInFinder,
+            onDiscard: onDiscard,
+            onTrim: onTrim,
+            onConvertToGIF: onConvertToGIF,
+            onOpenGIFPreview: openGIFPreview
+        )
+        VideoPreviewPanel.shared.show(result: result, callbacks: callbacks)
+    }
+
+    private func copyFileToClipboard(_ url: URL) {
+        _ = deps.clipboard.writeFileURL(url)
+        CaptureToast.show(message: "已复制文件到剪贴板", status: .ok)
+    }
+
+    private func revealFileInFinder(_ url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func deleteFileWithToast(_ url: URL, successMessage: String) {
+        do {
+            try FileManager.default.removeItem(at: url)
+            Log.event(.recording, "recording.discard.ok")
+            CaptureToast.show(message: successMessage, status: .ok)
+        } catch {
+            Log.error(.recording, "recording.discard.fail", ["err": error.localizedDescription])
+            CaptureToast.show(message: "删除失败：\(error.localizedDescription)", status: .warn)
+        }
+    }
+
+    private static func uniqueSiblingURL(
+        for sourceURL: URL,
+        suffix: String = "",
+        fileExtension: String
+    ) -> URL {
+        let dir = sourceURL.deletingLastPathComponent()
+        let stem = sourceURL.deletingPathExtension().lastPathComponent
+        let plain = dir.appendingPathComponent("\(stem)\(suffix)").appendingPathExtension(fileExtension)
+        guard FileManager.default.fileExists(atPath: plain.path) else { return plain }
+        let unique = "\(Int(Date().timeIntervalSince1970))-\(Int.random(in: 100...999))"
+        return dir.appendingPathComponent("\(stem)\(suffix)-\(unique)").appendingPathExtension(fileExtension)
     }
 
     /// 呼出或收起视觉记忆库 Spotlight 搜索面板（⌥⌘V / 托盘入口共用）

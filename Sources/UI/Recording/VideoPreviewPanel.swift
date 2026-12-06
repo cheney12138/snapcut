@@ -11,8 +11,8 @@ import CoreMedia
 /// - 舞台与底栏之间是自绘胶囊进度条（点击 / 拖拽实时 seek），时间读数走 tabular-nums；
 /// - 进度条两端各一枚裁剪柄：拖左/右柄定头尾，播放头与循环播放都收进 `[start, end]`，
 ///   被裁掉的两端用暗化遮罩表达「这段不要」，双击柄一键复位；
-/// - 底栏「暂停/播放 · 静音/有声 · 应用裁剪（仅已裁剪时出现）· 转 GIF · 复制文件 · 访达 · 丢弃」；
-/// - 快捷键（仅窗口可见且为 keyWindow 时生效）：空格播放/暂停、`Esc` 关闭、`←/→` 快退/快进 2s、`M` 静音；
+/// - 底栏「暂停/播放 · 音量控制 · 倍速 · 应用裁剪（仅已裁剪时出现）· 转 GIF · 复制文件 · 访达 · 丢弃」；
+/// - 快捷键（仅窗口可见且为 keyWindow 时生效）：空格播放/暂停、`Esc` 关闭、`←/→` 快退/快进 2s、`M` 静音、`[/]` 调倍速；
 /// - `cleanUpPlayer()` 在关闭、「丢弃」以及**原地裁剪替换前**必定先行，确保 mp4 文件句柄立即
 ///   释放——否则导出的新文件写不进去、磁盘删除也绝不成功。
 @MainActor
@@ -22,7 +22,7 @@ final class VideoPreviewPanel: NSPanel {
     struct Callbacks {
         var onCopyFile: (URL) -> Void
         var onRevealInFinder: (URL) -> Void
-        var onDiscard: (URL) -> Void
+        var onDiscard: ((URL) -> Void)? = nil
         /// 头尾裁剪：拿 `[range]` 段换一个新文件（可原地原子替换），返回裁剪后的结果
         var onTrim: ((RecordingResult, VideoTrimRange) async throws -> RecordingResult)? = nil
         /// 按当前裁剪区间转 GIF，进度回调 0...1（可能来自后台线程，消费方自行 hop 回主线程）
@@ -47,11 +47,13 @@ final class VideoPreviewPanel: NSPanel {
         /// header + 间隙 + scrubber + 间隙 + footer，即卡片除舞台外的高度
         static let chromeHeight: CGFloat =
             headerHeight + stageTopGap + stageScrubberGap + scrubberHeight + scrubberFooterGap + footerHeight
-        /// 底栏加到 7 枚按钮后 420 会挤成一行省略号，608 才排得下且留出弹性留白
-        static let minCardWidth: CGFloat = 608
+        /// 底栏含音量胶囊与倍速按钮后 608 会挤窄甚至挤压文本，684 确保全部按钮同时可见也留出弹性留白
+        static let minCardWidth: CGFloat = 684
         static let minStageHeight: CGFloat = 180
         static let stageCornerRadius: CGFloat = 10
     }
+
+    private static let speedPresets: [Float] = [0.5, 1.0, 1.25, 1.5, 2.0]
 
     private var currentResult: RecordingResult?
     private var callbacks: Callbacks?
@@ -62,6 +64,10 @@ final class VideoPreviewPanel: NSPanel {
     private var timeObserverToken: Any?
     private var endObserver: NSObjectProtocol?
     private var isPlaying = false
+    private var playbackRate: Float = 1.0
+    private var volume: Float = 1.0
+    private var lastNonZeroVolume: Float = 1.0
+    private var isMuted = false
 
     /// 当前裁剪区间（打开即整段；拖柄 / 复位都走领域值，越界与「两端重合」在构造时已被合法化）
     private var trimRange: VideoTrimRange = .full(duration: 0)
@@ -88,11 +94,13 @@ final class VideoPreviewPanel: NSPanel {
     private let scrubberTrack = VideoPreviewScrubberTrack(frame: .zero)
     private var stageHeightConstraint: NSLayoutConstraint!
     private var playPauseBtn: VideoPreviewPillButton!
-    private var muteBtn: VideoPreviewPillButton!
+    private var volumeControl: VideoPreviewVolumeControl!
+    private var speedBtn: VideoPreviewPillButton!
     private var applyTrimBtn: VideoPreviewPillButton!
     private var gifBtn: VideoPreviewPillButton!
-    /// 处理中要整体置灰的按钮（「转 GIF」不在此列：它就是进度读数本身）
-    private var disableDuringProcessing: [VideoPreviewPillButton] = []
+    private var discardBtn: VideoPreviewPillButton!
+    /// 处理中要整体置灰的控件（「转 GIF」不在此列：它就是进度读数本身）
+    private var disableDuringProcessing: [any VideoPreviewDisableable] = []
 
     private init() {
         super.init(
@@ -124,6 +132,10 @@ final class VideoPreviewPanel: NSPanel {
         self.currentResult = result
         self.callbacks = callbacks
         self.trimRange = .full(duration: max(0, result.duration))
+        self.playbackRate = 1.0
+        self.volume = 1.0
+        self.lastNonZeroVolume = 1.0
+        self.isMuted = false
 
         applyFrame(for: result)
         titleLabel.stringValue = result.fileURL.lastPathComponent
@@ -218,7 +230,8 @@ final class VideoPreviewPanel: NSPanel {
         let item = AVPlayerItem(url: url)
         let player = AVPlayer(playerItem: item)
         player.actionAtItemEnd = .none
-        player.isMuted = false
+        player.volume = volume
+        player.isMuted = isMuted
 
         self.player = player
         self.playerItem = item
@@ -230,9 +243,7 @@ final class VideoPreviewPanel: NSPanel {
         installTimeObserver(on: player)
         installEndObserver(on: item)
 
-        player.play()
-        isPlaying = true
-        syncPlaybackButtons()
+        resumePlayback()
     }
 
     /// 周期刷新进度（主队列回调 → 主 actor 桥接）；拖拽期间跳过，避免与手写 seek 打架
@@ -292,7 +303,15 @@ final class VideoPreviewPanel: NSPanel {
                     to: CMTime(seconds: trimRange.start, preferredTimescale: 600),
                     toleranceBefore: .zero,
                     toleranceAfter: .zero
-                )
+                ) { [weak self] finished in
+                    guard finished else { return }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isPlaying, let player = self.player else { return }
+                        if abs(player.rate - self.playbackRate) > 0.001 {
+                            player.rate = self.playbackRate
+                        }
+                    }
+                }
                 currentTimeLabel.stringValue = RecordingGeometry.formatDuration(trimRange.start)
                 scrubberTrack.setProgress(trimRange.startFraction, force: true)
             }
@@ -307,6 +326,14 @@ final class VideoPreviewPanel: NSPanel {
         scrubberTrack.setProgress(duration > 0 ? clamped / duration : 0)
     }
 
+    /// 统一启动/恢复播放：`AVPlayer.play()` 会把 `rate` 重置为 `1.0`，因此直接赋 `playbackRate`
+    private func resumePlayback() {
+        guard let player else { return }
+        player.rate = playbackRate
+        isPlaying = true
+        syncPlaybackButtons()
+    }
+
     private func restartFromBeginning() {
         guard let player else { return }
         let start = trimRange.isTrimmed ? trimRange.start : 0
@@ -315,9 +342,7 @@ final class VideoPreviewPanel: NSPanel {
             toleranceBefore: .zero,
             toleranceAfter: .zero
         )
-        player.play()
-        isPlaying = true
-        syncPlaybackButtons()
+        resumePlayback()
         currentTimeLabel.stringValue = RecordingGeometry.formatDuration(start)
         scrubberTrack.setProgress(trimRange.isTrimmed ? trimRange.startFraction : 0, force: true)
     }
@@ -327,6 +352,7 @@ final class VideoPreviewPanel: NSPanel {
         if isPlaying {
             player.pause()
             isPlaying = false
+            syncPlaybackButtons()
         } else {
             // 播到尾再按播放：从头开始，别让用户以为按钮坏了
             let duration = effectiveDuration
@@ -342,16 +368,70 @@ final class VideoPreviewPanel: NSPanel {
                 currentTimeLabel.stringValue = RecordingGeometry.formatDuration(start)
                 scrubberTrack.setProgress(trimRange.isTrimmed ? trimRange.startFraction : 0, force: true)
             }
-            player.play()
-            isPlaying = true
+            resumePlayback()
+        }
+    }
+
+    private func toggleMute() {
+        if isMuted || volume <= 0.001 {
+            isMuted = false
+            if volume <= 0.001 {
+                volume = lastNonZeroVolume > 0.001 ? lastNonZeroVolume : 0.8
+            }
+        } else {
+            lastNonZeroVolume = volume
+            isMuted = true
+        }
+        player?.volume = volume
+        player?.isMuted = isMuted
+        syncPlaybackButtons()
+    }
+
+    private func setVolume(_ newVolume: Float) {
+        let clamped = min(max(newVolume, 0), 1)
+        volume = clamped
+        if clamped > 0.001 {
+            if clamped >= 0.05 {
+                lastNonZeroVolume = clamped
+            }
+            isMuted = false
+        } else {
+            isMuted = true
+        }
+        player?.volume = volume
+        player?.isMuted = isMuted
+        syncPlaybackButtons()
+    }
+
+    private func cyclePlaybackSpeed() {
+        let idx = Self.speedPresets.firstIndex(where: { abs($0 - playbackRate) < 0.01 }) ?? 1
+        let nextIdx = (idx + 1) % Self.speedPresets.count
+        setPlaybackRate(Self.speedPresets[nextIdx])
+    }
+
+    private func stepPlaybackSpeed(delta: Int) {
+        let idx = Self.speedPresets.firstIndex(where: { abs($0 - playbackRate) < 0.01 }) ?? 1
+        let nextIdx = min(max(idx + delta, 0), Self.speedPresets.count - 1)
+        setPlaybackRate(Self.speedPresets[nextIdx])
+    }
+
+    private func setPlaybackRate(_ rate: Float) {
+        playbackRate = rate
+        if isPlaying, let player {
+            player.rate = rate
         }
         syncPlaybackButtons()
     }
 
-    private func toggleMute() {
-        guard let player else { return }
-        player.isMuted.toggle()
-        syncPlaybackButtons()
+    private func formatPlaybackRate(_ rate: Float) -> String {
+        switch rate {
+        case 0.5: return "0.5×"
+        case 1.0: return "1×"
+        case 1.25: return "1.25×"
+        case 1.5: return "1.5×"
+        case 2.0: return "2×"
+        default: return "\(String(format: "%g", rate))×"
+        }
     }
 
     private func syncPlaybackButtons() {
@@ -359,11 +439,12 @@ final class VideoPreviewPanel: NSPanel {
             symbol: isPlaying ? "pause.fill" : "play.fill",
             title: isPlaying ? "暂停" : "播放"
         )
-        let muted = player?.isMuted ?? false
-        muteBtn?.update(
-            symbol: muted ? "speaker.wave.2" : "speaker.slash",
-            title: muted ? "有声" : "静音"
+        volumeControl?.update(volume: volume, isMuted: isMuted)
+        speedBtn?.update(
+            symbol: "gauge.with.needle",
+            title: formatPlaybackRate(playbackRate)
         )
+        speedBtn?.setEmphasized(abs(playbackRate - 1.0) > 0.01)
     }
 
     private var effectiveDuration: Double {
@@ -470,6 +551,7 @@ final class VideoPreviewPanel: NSPanel {
         for btn in disableDuringProcessing {
             btn.setEnabled(!isProcessing)
         }
+        discardBtn?.isHidden = (callbacks?.onDiscard == nil)
         scrubberTrack.isInteractionEnabled = !isProcessing
     }
 
@@ -627,10 +709,8 @@ final class VideoPreviewPanel: NSPanel {
         lastGIFPercent = -1
         gifBtn.update(symbol: "film", title: "转 GIF")
         syncActionButtons()
-        if wasPlayingBeforeProcessing, let player {
-            player.play()
-            isPlaying = true
-            syncPlaybackButtons()
+        if wasPlayingBeforeProcessing, player != nil {
+            resumePlayback()
         }
         CaptureToast.show(message: "转 GIF 失败：\(error.localizedDescription)", status: .warn)
         Log.error(.recording, "recording.convertGIF.fail", ["err": error.localizedDescription])
@@ -651,10 +731,11 @@ final class VideoPreviewPanel: NSPanel {
     }
 
     private func performDiscard() {
-        guard let url = currentResult?.fileURL else { return }
+        guard let url = currentResult?.fileURL,
+              let onDiscard = callbacks?.onDiscard else { return }
         // 先放掉 AVPlayer/AVPlayerItem 持有的 mp4 句柄，再让上层删盘——顺序反了删除会失败
         cleanUpPlayer()
-        callbacks?.onDiscard(url)
+        onDiscard(url)
         dismiss()
     }
 
@@ -774,8 +855,16 @@ final class VideoPreviewPanel: NSPanel {
         playPauseBtn = VideoPreviewPillButton(symbol: "pause.fill", title: "暂停", style: .normal) { [weak self] in
             self?.togglePlayPause()
         }
-        muteBtn = VideoPreviewPillButton(symbol: "speaker.slash", title: "静音", style: .normal) { [weak self] in
-            self?.toggleMute()
+        volumeControl = VideoPreviewVolumeControl(
+            onToggleMute: { [weak self] in
+                self?.toggleMute()
+            },
+            onVolumeChange: { [weak self] newVolume in
+                self?.setVolume(newVolume)
+            }
+        )
+        speedBtn = VideoPreviewPillButton(symbol: "gauge.with.needle", title: "1×", style: .normal) { [weak self] in
+            self?.cyclePlaybackSpeed()
         }
         // 「应用裁剪」只在真的拖了柄之后出现，平时不占位也不诱发误点
         applyTrimBtn = VideoPreviewPillButton(symbol: "scissors", title: "应用裁剪", style: .primary) {
@@ -792,11 +881,13 @@ final class VideoPreviewPanel: NSPanel {
         let finderBtn = VideoPreviewPillButton(symbol: "folder", title: "访达", style: .normal) { [weak self] in
             self?.performReveal()
         }
-        let discardBtn = VideoPreviewPillButton(symbol: "trash", title: "丢弃", style: .destructive) {
+        discardBtn = VideoPreviewPillButton(symbol: "trash", title: "丢弃", style: .destructive) {
             [weak self] in
             self?.performDiscard()
         }
-        disableDuringProcessing = [playPauseBtn, muteBtn, applyTrimBtn, copyBtn, finderBtn, discardBtn]
+        disableDuringProcessing = [
+            playPauseBtn, volumeControl, speedBtn, applyTrimBtn, copyBtn, finderBtn, discardBtn,
+        ]
 
         let spacer = NSView()
         spacer.translatesAutoresizingMaskIntoConstraints = false
@@ -805,7 +896,7 @@ final class VideoPreviewPanel: NSPanel {
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let footerStack = NSStackView(views: [
-            playPauseBtn, muteBtn, spacer, applyTrimBtn, gifBtn, copyBtn, finderBtn, discardBtn,
+            playPauseBtn, volumeControl, speedBtn, spacer, applyTrimBtn, gifBtn, copyBtn, finderBtn, discardBtn,
         ])
         footerStack.orientation = .horizontal
         footerStack.alignment = .centerY
@@ -939,16 +1030,16 @@ final class VideoPreviewPanel: NSPanel {
             return true
         }
         if isProcessing {
-            switch event.keyCode {
+            switch Int(event.keyCode) {
             case 49, 123, 124:
                 return true
-            case 46 where !event.modifierFlags.contains(.command):
+            case 46, kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket where !mods.contains(.command):
                 return true
             default:
                 return false
             }
         }
-        switch event.keyCode {
+        switch Int(event.keyCode) {
         case 49: // Space
             togglePlayPause()
             return true
@@ -958,8 +1049,14 @@ final class VideoPreviewPanel: NSPanel {
         case 124: // →
             seek(byDelta: 2)
             return true
-        case 46 where !event.modifierFlags.contains(.command): // M
+        case 46 where !mods.contains(.command): // M
             toggleMute()
+            return true
+        case kVK_ANSI_LeftBracket where mods.isEmpty: // [
+            stepPlaybackSpeed(delta: -1)
+            return true
+        case kVK_ANSI_RightBracket where mods.isEmpty: // ]
+            stepPlaybackSpeed(delta: 1)
             return true
         default:
             return false
@@ -1429,10 +1526,314 @@ private final class VideoPreviewCloseButton: NSView {
     }
 }
 
+// MARK: - 统一处理期禁用协议
+
+@MainActor
+private protocol VideoPreviewDisableable: AnyObject {
+    func setEnabled(_ enabled: Bool)
+}
+
+// MARK: - 一体化液态玻璃音量胶囊（扬声器静音钮 + 自绘细轨音量滑块）
+
+@MainActor
+private final class VideoPreviewVolumeControl: NSView, VideoPreviewDisableable {
+    private let speakerButton: VideoPreviewSpeakerButton
+    private let sliderTrack: VideoPreviewVolumeSliderTrack
+    private var tracking: NSTrackingArea?
+    private var isHovering = false
+    private(set) var isEnabled = true
+
+    init(onToggleMute: @escaping () -> Void, onVolumeChange: @escaping (Float) -> Void) {
+        self.speakerButton = VideoPreviewSpeakerButton(onTap: onToggleMute)
+        self.sliderTrack = VideoPreviewVolumeSliderTrack(onVolumeChange: onVolumeChange)
+        super.init(frame: .zero)
+
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        translatesAutoresizingMaskIntoConstraints = false
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        speakerButton.translatesAutoresizingMaskIntoConstraints = false
+        sliderTrack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(speakerButton)
+        addSubview(sliderTrack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 28),
+
+            speakerButton.leadingAnchor.constraint(equalTo: leadingAnchor),
+            speakerButton.topAnchor.constraint(equalTo: topAnchor),
+            speakerButton.bottomAnchor.constraint(equalTo: bottomAnchor),
+            speakerButton.widthAnchor.constraint(equalToConstant: 27),
+
+            sliderTrack.leadingAnchor.constraint(equalTo: speakerButton.trailingAnchor, constant: 2),
+            sliderTrack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            sliderTrack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            sliderTrack.widthAnchor.constraint(equalToConstant: 54),
+            sliderTrack.heightAnchor.constraint(equalToConstant: 28),
+        ])
+
+        updateLayerColors()
+    }
+
+    required init?(coder: NSCoder) { fatalError("VideoPreviewVolumeControl 只走代码创建") }
+
+    func update(volume: Float, isMuted: Bool) {
+        speakerButton.update(volume: volume, isMuted: isMuted)
+        sliderTrack.update(volume: volume, isMuted: isMuted)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
+        isEnabled = enabled
+        speakerButton.isEnabled = enabled
+        sliderTrack.setEnabled(enabled)
+        alphaValue = enabled ? 1 : 0.38
+        if !enabled {
+            isHovering = false
+        }
+        updateLayerColors()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateLayerColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateLayerColors()
+        sliderTrack.needsDisplay = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        isHovering = true
+        updateLayerColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovering = false
+        updateLayerColors()
+    }
+
+    private func updateLayerColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let bg = (isHovering && isEnabled) ? DesignTokens.fillHover : DesignTokens.fill
+            layer?.backgroundColor = bg.cgColor
+            layer?.borderColor = DesignTokens.stroke.cgColor
+        }
+    }
+}
+
+@MainActor
+private final class VideoPreviewSpeakerButton: NSView {
+    private let icon = NSImageView()
+    private let onTap: () -> Void
+    private var currentSymbol = ""
+    var isEnabled = true
+
+    init(onTap: @escaping () -> Void) {
+        self.onTap = onTap
+        super.init(frame: .zero)
+        icon.contentTintColor = DesignTokens.label1
+        icon.imageScaling = .scaleProportionallyDown
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(icon)
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15),
+        ])
+        update(volume: 1.0, isMuted: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError("VideoPreviewSpeakerButton 只走代码创建") }
+
+    func update(volume: Float, isMuted: Bool) {
+        let symbol: String
+        let mutedEffective = isMuted || volume <= 0.001
+        if mutedEffective {
+            symbol = "speaker.slash.fill"
+        } else if volume < 0.35 {
+            symbol = "speaker.wave.1.fill"
+        } else if volume < 0.75 {
+            symbol = "speaker.wave.2.fill"
+        } else {
+            symbol = "speaker.wave.3.fill"
+        }
+
+        if currentSymbol != symbol {
+            currentSymbol = symbol
+            icon.image = NSImage(
+                systemSymbolName: symbol,
+                accessibilityDescription: mutedEffective ? "取消静音" : "静音"
+            )?.withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+        }
+        icon.contentTintColor = mutedEffective ? DesignTokens.label2 : DesignTokens.label1
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        TactilePress.animate(view: self, pressed: true, scale: 0.92)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isEnabled else { return }
+        TactilePress.animate(view: self, pressed: false)
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap()
+        }
+    }
+}
+
+@MainActor
+private final class VideoPreviewVolumeSliderTrack: NSView {
+    private let onVolumeChange: (Float) -> Void
+    private var volume: Float = 1.0
+    private var isMuted = false
+    private var isDragging = false
+    private var isEnabled = true
+
+    init(onVolumeChange: @escaping (Float) -> Void) {
+        self.onVolumeChange = onVolumeChange
+        super.init(frame: .zero)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("VideoPreviewVolumeSliderTrack 只走代码创建") }
+
+    func update(volume: Float, isMuted: Bool) {
+        let clamped = min(max(volume, 0), 1)
+        guard abs(self.volume - clamped) > 0.0005 || self.isMuted != isMuted else { return }
+        self.volume = clamped
+        self.isMuted = isMuted
+        needsDisplay = true
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        isEnabled = enabled
+        if !enabled {
+            isDragging = false
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, bounds.width > 0 else { return }
+        isDragging = true
+        emitVolume(for: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isEnabled, isDragging else { return }
+        emitVolume(for: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        if isEnabled {
+            emitVolume(for: event)
+        }
+        isDragging = false
+    }
+
+    private func emitVolume(for event: NSEvent) {
+        let knobRadius: CGFloat = 5
+        let trackWidth = max(1, bounds.width - knobRadius * 2)
+        let point = convert(event.locationInWindow, from: nil)
+        let fraction = Float(min(max((point.x - knobRadius) / trackWidth, 0), 1))
+        onVolumeChange(fraction)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard bounds.width > 0 else { return }
+        let knobDiameter: CGFloat = 10
+        let knobRadius = knobDiameter / 2
+        let inset = knobRadius
+        let trackWidth = max(0, bounds.width - inset * 2)
+        guard trackWidth > 0 else { return }
+
+        let trackHeight: CGFloat = 3
+        let trackRadius = trackHeight / 2
+        let trackRect = NSRect(
+            x: inset,
+            y: (bounds.height - trackHeight) / 2,
+            width: trackWidth,
+            height: trackHeight
+        )
+
+        // 圆角底轨
+        DesignTokens.label3.withAlphaComponent(0.35).setFill()
+        NSBezierPath(roundedRect: trackRect, xRadius: trackRadius, yRadius: trackRadius).fill()
+
+        // 有效音量激活段
+        let level = CGFloat(isMuted ? 0 : min(max(volume, 0), 1))
+        if level > 0.001 {
+            let activeWidth = min(trackWidth, max(trackHeight, trackWidth * level))
+            let activeRect = NSRect(
+                x: inset,
+                y: trackRect.minY,
+                width: activeWidth,
+                height: trackHeight
+            )
+            DesignTokens.label1.setFill()
+            NSBezierPath(roundedRect: activeRect, xRadius: trackRadius, yRadius: trackRadius).fill()
+        }
+
+        // 10pt 圆形实白拖动手柄 + 微投影
+        let knobCenterX = inset + trackWidth * level
+        let knobRect = NSRect(
+            x: knobCenterX - knobRadius,
+            y: bounds.midY - knobRadius,
+            width: knobDiameter,
+            height: knobDiameter
+        )
+
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        shadow.shadowBlurRadius = 3
+        shadow.set()
+
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: knobRect).fill()
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
 // MARK: - 胶囊按钮（对齐 GIFPreviewPanel 的 PreviewPillButton 质感）
 
 @MainActor
-private final class VideoPreviewPillButton: NSView {
+private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
     @MainActor
     enum Style {
         case primary
@@ -1469,6 +1870,7 @@ private final class VideoPreviewPillButton: NSView {
     private let label = NSTextField(labelWithString: "")
     private let onTap: () -> Void
     private var tracking: NSTrackingArea?
+    private var isEmphasized = false
     /// 处理中置灰：不响应点击（防重入的第一道闸，面板里还有 `isProcessing` 守卫）
     private(set) var isEnabled = true
 
@@ -1512,6 +1914,14 @@ private final class VideoPreviewPillButton: NSView {
         icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
         label.stringValue = title
+    }
+
+    func setEmphasized(_ emphasized: Bool) {
+        guard isEmphasized != emphasized else { return }
+        isEmphasized = emphasized
+        let color = emphasized ? DesignTokens.accent : style.foreground
+        icon.contentTintColor = color
+        label.textColor = color
     }
 
     func setEnabled(_ enabled: Bool) {

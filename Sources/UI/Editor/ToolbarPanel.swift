@@ -2489,7 +2489,7 @@ private extension EditorSession.Tool {
         case .mosaic: return "checkerboard.rectangle"
         case .sequence: return "number.circle"
         case .highlight: return "highlighter"
-        case .spotlight: return "light.overhead.left"
+        case .spotlight: return "lamp.desk"
         }
     }
 

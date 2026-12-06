@@ -215,6 +215,9 @@ public protocol VideoPostProcessing: Sendable {
         destinationURL: URL
     ) async throws -> RecordingResult
 
+    /// 读取本地视频文件（MP4 / MOV 等）的元信息与首帧缩略图，供外部视频打开预览 / 裁剪 / 转 GIF
+    func describeVideo(url: URL) async throws -> RecordingResult
+
     /// 将 MP4（或其中指定裁剪区间）转为循环 GIF，回调进度 0...1
     func convertMP4ToGIF(
         sourceURL: URL,

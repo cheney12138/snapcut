@@ -4,7 +4,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-/// 录屏产物后处理适配器（AVFoundation 裁剪 + ImageIO 逐帧写 GIF）
+/// 录屏产物后处理适配器（AVFoundation 裁剪 + 纯 Swift 高压缩 GIF89a 编码，ImageIO 兜底）
 ///
 /// 关键设计：
 /// - **永不就地写**：无论目标是否等于源，都先写目标目录下的 `.UUID.tmp.<ext>`，
@@ -45,6 +45,17 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
 
     /// 缩略图长边上限（预览用，不必背回 4K 位图）
     private static let thumbnailMaxDimension: CGFloat = 1280
+
+    // MARK: - 读取外部视频元信息
+
+    func describeVideo(url: URL) async throws -> RecordingResult {
+        let asset = AVURLAsset(url: url)
+        try await Self.validateReadable(asset, sourceURL: url)
+        guard try await asset.loadTracks(withMediaType: .video).first != nil else {
+            throw PostProcessError.videoTrackMissing
+        }
+        return try await Self.describeVideo(url: url, fallbackDuration: 0, isTemporaryFile: false)
+    }
 
     // MARK: - 裁剪 MP4
 
@@ -171,33 +182,65 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
         let tempURL = try Self.makeTempURL(near: destinationURL, ext: "gif")
         defer { Self.discard(tempURL) }
 
-        let targetFrameCount = plan.entries.count
-        guard targetFrameCount >= 1,
-              let destination = CGImageDestinationCreateWithURL(
-                tempURL as CFURL,
-                UTType.gif.identifier as CFString,
-                targetFrameCount,
-                nil
-              ) else {
+        guard !plan.entries.isEmpty else {
             throw PostProcessError.gifEncodeFailed
         }
-        let fileProps: [CFString: Any] = [
-            kCGImagePropertyGIFDictionary: [
-                kCGImagePropertyGIFLoopCount: 0,
-            ],
-        ]
-        CGImageDestinationSetProperties(destination, fileProps as CFDictionary)
 
-        let writeStats = try Self.encodeGIFWithAssetReader(
-            asset: asset,
-            track: track,
-            plan: plan,
-            maxDimension: maxDimension,
-            destination: destination,
-            onProgress: onProgress
-        )
+        let writeStats: GIFWriteStats
+        var encoderUsed = "optimized"
+        var dedupedFrames = 0
 
-        guard writeStats.writtenFrames > 0, CGImageDestinationFinalize(destination) else {
+        do {
+            let optimized = try Self.encodeOptimizedGIFWithAssetReader(
+                asset: asset,
+                track: track,
+                plan: plan,
+                maxDimension: maxDimension,
+                outputURL: tempURL,
+                onProgress: onProgress
+            )
+            writeStats = optimized.stats
+            dedupedFrames = optimized.dedupedFrames
+        } catch {
+            if error is CancellationError { throw error }
+            Log.error(.recording, "recording.gif.optimizedFallback", [
+                "err": "\(error.localizedDescription)",
+            ])
+            Self.discard(tempURL)
+            encoderUsed = "imageio"
+
+            let targetFrameCount = plan.entries.count
+            guard let destination = CGImageDestinationCreateWithURL(
+                    tempURL as CFURL,
+                    UTType.gif.identifier as CFString,
+                    targetFrameCount,
+                    nil
+                  ) else {
+                throw PostProcessError.gifEncodeFailed
+            }
+            let fileProps: [CFString: Any] = [
+                kCGImagePropertyGIFDictionary: [
+                    kCGImagePropertyGIFLoopCount: 0,
+                ],
+            ]
+            CGImageDestinationSetProperties(destination, fileProps as CFDictionary)
+
+            let imageIOStats = try Self.encodeGIFWithAssetReader(
+                asset: asset,
+                track: track,
+                plan: plan,
+                maxDimension: maxDimension,
+                destination: destination,
+                onProgress: onProgress
+            )
+            guard imageIOStats.writtenFrames > 0, CGImageDestinationFinalize(destination) else {
+                throw PostProcessError.gifEncodeFailed
+            }
+            writeStats = imageIOStats
+            dedupedFrames = imageIOStats.writtenFrames
+        }
+
+        guard writeStats.writtenFrames > 0 else {
             throw PostProcessError.gifEncodeFailed
         }
         try Self.placeAtomically(tempURL, at: destinationURL)
@@ -215,8 +258,10 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
             isTemporaryFile: false
         )
         Log.event(.recording, "recording.gif.convert", [
+            "encoder": encoderUsed,
             "fps": "\(fps)",
             "frames": "\(writeStats.writtenFrames)",
+            "dedupedFrames": "\(dedupedFrames)",
             "step": String(format: "%.3f", frameStep),
             "duration": String(format: "%.2f", trimmed),
             "pxW": "\(writeStats.width)",
@@ -357,7 +402,100 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
         return GIFFramePlan(readRange: readRange, entries: entries)
     }
 
-    /// Pass 2：单次硬件解码流按显示序 PTS 匹配写帧进 GIF（O(1) 内存，零重建解码器）
+    /// Pass 2（主路径）：单次硬件解码流按 PTS 顺序抽取 BGRA 并流式去重，再交由纯 Swift 编码器写 GIF89a
+    private static func encodeOptimizedGIFWithAssetReader(
+        asset: AVURLAsset,
+        track: AVAssetTrack,
+        plan: GIFFramePlan,
+        maxDimension: Int,
+        outputURL: URL,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) throws -> (stats: GIFWriteStats, dedupedFrames: Int) {
+        let reader = try AVAssetReader(asset: asset)
+        reader.timeRange = plan.readRange
+        let outputSettings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw PostProcessError.gifEncodeFailed }
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? PostProcessError.gifEncodeFailed
+        }
+        defer { reader.cancelReading() }
+
+        let totalEntries = plan.entries.count
+        var planCursor = 0
+        var firstFrame: CGImage?
+        var outWidth = 0
+        var outHeight = 0
+        var session = OptimizedGIFEncoder.Session()
+
+        while planCursor < totalEntries, let sample = output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            guard pts.isFinite else { continue }
+            guard pts >= plan.entries[planCursor].targetPTS - 0.002 else { continue }
+
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
+                  let extracted = extractBGRA(
+                    from: pixelBuffer,
+                    maxDimension: maxDimension,
+                    captureCGImage: firstFrame == nil
+                  ) else {
+                continue
+            }
+
+            if outWidth == 0 {
+                outWidth = extracted.width
+                outHeight = extracted.height
+            }
+            if firstFrame == nil {
+                firstFrame = extracted.cgImage
+            }
+
+            var mergedDelay = 0.0
+            while planCursor < totalEntries && pts >= plan.entries[planCursor].targetPTS - 0.002 {
+                mergedDelay += plan.entries[planCursor].delay
+                planCursor += 1
+            }
+
+            let rawFrame = OptimizedGIFEncoder.RawFrame(
+                width: extracted.width,
+                height: extracted.height,
+                rgba: extracted.bgra,
+                channelOrder: .bgra,
+                delay: mergedDelay
+            )
+            try session.append(rawFrame)
+            onProgress?(0.55 * (Double(planCursor) / Double(totalEntries)))
+        }
+
+        // 若尾帧 PTS 漂移导致末尾剩 1-2 项未命中，合并剩余延迟到最后一帧
+        if planCursor < totalEntries, session.deduplicatedFrameCount > 0 {
+            var remainingDelay = 0.0
+            while planCursor < totalEntries {
+                remainingDelay += plan.entries[planCursor].delay
+                planCursor += 1
+            }
+            session.extendLastFrameDelay(by: remainingDelay)
+            onProgress?(0.55)
+        }
+
+        let encoded = try session.finalize(to: outputURL) { encodeProgress in
+            onProgress?(0.55 + 0.45 * encodeProgress)
+        }
+        let stats = GIFWriteStats(
+            writtenFrames: encoded.writtenFrames,
+            width: outWidth,
+            height: outHeight,
+            firstFrame: firstFrame
+        )
+        return (stats, encoded.dedupedFrames)
+    }
+
+    /// Pass 2（ImageIO 兜底路径）：单次硬件解码流按显示序 PTS 匹配写帧进 GIF
     private static func encodeGIFWithAssetReader(
         asset: AVURLAsset,
         track: AVAssetTrack,
@@ -445,6 +583,96 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
             height: outHeight,
             firstFrame: firstFrame
         )
+    }
+
+    /// CVPixelBuffer（32BGRA）→ 按需等比缩放并抽出紧凑 BGRA 缓冲（仅首帧按需生成 CGImage 缩略图）
+    private static func extractBGRA(
+        from pixelBuffer: CVPixelBuffer,
+        maxDimension: Int,
+        captureCGImage: Bool
+    ) -> (width: Int, height: Int, bgra: [UInt8], cgImage: CGImage?)? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let srcW = CVPixelBufferGetWidth(pixelBuffer)
+        let srcH = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let longest = max(srcW, srcH)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        if longest <= maxDimension {
+            let rowBytes = srcW * 4
+            var bgra = [UInt8](repeating: 0, count: srcH * rowBytes)
+            bgra.withUnsafeMutableBytes { dstBuf in
+                guard let dstBase = dstBuf.baseAddress else { return }
+                if bytesPerRow == rowBytes {
+                    memcpy(dstBase, base, srcH * rowBytes)
+                } else {
+                    for y in 0..<srcH {
+                        memcpy(
+                            dstBase.advanced(by: y * rowBytes),
+                            base.advanced(by: y * bytesPerRow),
+                            rowBytes
+                        )
+                    }
+                }
+            }
+            var image: CGImage?
+            if captureCGImage,
+               let ctx = CGContext(
+                data: base,
+                width: srcW,
+                height: srcH,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+               ) {
+                image = ctx.makeImage()
+            }
+            return (srcW, srcH, bgra, image)
+        }
+
+        guard let srcCtx = CGContext(
+            data: base,
+            width: srcW,
+            height: srcH,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ), let rawImage = srcCtx.makeImage() else {
+            return nil
+        }
+
+        let scale = Double(maxDimension) / Double(longest)
+        let dstW = max(2, Int((Double(srcW) * scale).rounded()) & ~1)
+        let dstH = max(2, Int((Double(srcH) * scale).rounded()) & ~1)
+        let dstRowBytes = dstW * 4
+        var bgra = [UInt8](repeating: 0, count: dstH * dstRowBytes)
+        let drawnImage: CGImage? = bgra.withUnsafeMutableBytes { dstBuf in
+            guard let dstBase = dstBuf.baseAddress,
+                  let dstCtx = CGContext(
+                    data: dstBase,
+                    width: dstW,
+                    height: dstH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: dstRowBytes,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else {
+                return nil
+            }
+            dstCtx.interpolationQuality = .high
+            dstCtx.draw(rawImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            return captureCGImage ? dstCtx.makeImage() : rawImage
+        }
+        guard drawnImage != nil else { return nil }
+        return (dstW, dstH, bgra, captureCGImage ? drawnImage : nil)
     }
 
     /// CVPixelBuffer（32BGRA）→ 按需等比缩放的 CGImage（纯 CoreGraphics，零额外内存滞留）

@@ -336,6 +336,17 @@ struct TrayMenuContent: View {
                     AppCoordinatorShared.coordinator?.toggleHistorySpotlight()
                 }
             }
+
+            TraySecondaryRowButton(
+                title: "打开视频裁剪 / 转 GIF…",
+                systemImage: "film.stack",
+                hotkeyCombo: nil
+            ) {
+                runImmediateAction {
+                    Log.event(.tray, "tray.action", ["item": "openExternalVideo"])
+                    AppCoordinatorShared.coordinator?.openLocalVideoForTrimOrGIF()
+                }
+            }
         }
     }
 

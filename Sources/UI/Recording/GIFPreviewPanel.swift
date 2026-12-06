@@ -75,23 +75,22 @@ final class GIFPreviewPanel: NSPanel {
 
         let headerH: CGFloat = 44
         let footerH: CGFloat = 50
-        let stagePad: CGFloat = 16
+        let stagePadX: CGFloat = 14
+        let stagePadY: CGFloat = 12
+        let imageInset: CGFloat = 6
         let maxStageW = visible.width * 0.68
         let maxStageH = visible.height * 0.64
-        let minCardW: CGFloat = 380
+        let minCardW: CGFloat = 420
         let minStageH: CGFloat = 180
 
         let fitScale = min(1.0, min(maxStageW / logicalW, maxStageH / logicalH))
-        let stageW = max(minCardW - stagePad * 2, (logicalW * fitScale).rounded())
-        let stageH = max(minStageH, (logicalH * fitScale).rounded())
+        let stageW = max(minCardW - stagePadX * 2, (logicalW * fitScale).rounded() + imageInset * 2)
+        let stageH = max(minStageH, (logicalH * fitScale).rounded() + imageInset * 2)
 
-        let cardW = max(minCardW, stageW + stagePad * 2)
-        let cardH = headerH + stageH + footerH + stagePad
+        let cardW = max(minCardW, stageW + stagePadX * 2)
+        let cardH = headerH + stagePadY * 2 + stageH + footerH
         let m = Self.shadowMargin
         let totalSize = CGSize(width: cardW + m * 2, height: cardH + m * 2)
-
-        let origin = DisplayRegistry.centerOrigin(for: totalSize, on: screen)
-        setFrame(CGRect(origin: origin, size: totalSize), display: true)
 
         titleLabel.stringValue = result.fileURL.lastPathComponent
         let frameInfo = result.frameCount > 0 ? " · \(result.frameCount) 帧" : ""
@@ -101,6 +100,9 @@ final class GIFPreviewPanel: NSPanel {
         gifImageView.image = gifImage
         gifImageView.animates = true
         syncPlayPauseButton()
+
+        let origin = DisplayRegistry.centerOrigin(for: totalSize, on: screen)
+        setFrame(CGRect(origin: origin, size: totalSize), display: true)
 
         installKeyMonitor()
         NSApp.activate(ignoringOtherApps: true)
@@ -177,6 +179,10 @@ final class GIFPreviewPanel: NSPanel {
         gifImageView.imageScaling = .scaleProportionallyUpOrDown
         gifImageView.animates = true
         gifImageView.translatesAutoresizingMaskIntoConstraints = false
+        gifImageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        gifImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        gifImageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        gifImageView.setContentHuggingPriority(.defaultLow, for: .vertical)
         gifImageView.onTap = { [weak self] in
             self?.togglePlayPause()
         }
@@ -340,6 +346,11 @@ private final class PreviewOuterView: NSView {
 @MainActor
 private final class ClickableGIFImageView: NSImageView {
     var onTap: (() -> Void)?
+
+    /// 禁止大图 GIF 的原始像素尺寸反向撑破预览窗（导致窗口以左下角为锚点向右上偏移）
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
 
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)

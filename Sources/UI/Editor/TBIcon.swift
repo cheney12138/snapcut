@@ -43,8 +43,8 @@ enum TBIcon {
         case .highlight:
             return Spec(symbol: "highlighter", pointSizeDelta: 0, weight: .medium, hierarchical: true)
         case .spotlight:
-            // 原生 SF Symbols 顶射聚光灯（灯座实线 + 3 条分层斜射光线），与 highlighter 等全栏按钮 100% 同源
-            return Spec(symbol: "light.overhead.left", pointSizeDelta: 0.5, weight: .medium, hierarchical: true)
+            // 原生 SF Symbols 皮克斯折臂台灯（平底座 + 关节折臂 + 斜照锥形灯罩），与全栏线性图标 100% 同源
+            return Spec(symbol: "lamp.desk", pointSizeDelta: 0, weight: .medium, hierarchical: true)
         case .scroll:
             return Spec(symbol: "rectangle.expand.vertical", pointSizeDelta: 0, weight: .medium, hierarchical: true)
         case .undo:

@@ -162,6 +162,15 @@ final class StatusItemController: NSObject {
         self.historySpotlightItem = historySpotlightItem
         menu.addItem(historySpotlightItem)
 
+        let openExternalVideoItem = NSMenuItem(
+            title: "打开视频裁剪 / 转 GIF…",
+            action: #selector(openExternalVideo(_:)),
+            keyEquivalent: ""
+        )
+        openExternalVideoItem.image = Self.symbolIcon("film.stack", accessibilityDescription: "打开视频裁剪或转 GIF")
+        openExternalVideoItem.target = self
+        menu.addItem(openExternalVideoItem)
+
         menu.addItem(.separator())
 
         let settingsItem = NSMenuItem(
@@ -286,6 +295,11 @@ final class StatusItemController: NSObject {
     @objc private func openHistorySpotlight(_ sender: Any?) {
         Log.event(.tray, "tray.action", ["item": "historySpotlight"])
         coordinator?.toggleHistorySpotlight()
+    }
+
+    @objc private func openExternalVideo(_ sender: Any?) {
+        Log.event(.tray, "tray.action", ["item": "openExternalVideo"])
+        coordinator?.openLocalVideoForTrimOrGIF()
     }
 
     @objc private func captureDelayed(_ sender: Any?) {
