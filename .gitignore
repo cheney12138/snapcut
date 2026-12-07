@@ -1,8 +1,29 @@
-# Snapcut 构建产物
+# Snapcut 构建与打包产物
 build/
+.build/
 DerivedData/
 Snapcut.xcodeproj
 *.xcodeproj
-.DS_Store
-.swiftpm
+*.xcworkspace
+*.xcuserstate
+*.dSYM/
+*.app/
+*.dmg
+*.zip
+.swiftpm/
 key.pem
+
+# 系统与临时中间文件
+.DS_Store
+*.log
+*.tmp
+*.bak
+*.swp
+e2e_*.swift
+
+# 本地 AI / 编辑器工作目录与锁文件
+.agents/
+.claude/
+.codex/
+.cursor/
+skills-lock.json
