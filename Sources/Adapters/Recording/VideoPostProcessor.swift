@@ -2,6 +2,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import os
 import UniformTypeIdentifiers
 
 /// 录屏产物后处理适配器（AVFoundation 裁剪 + 纯 Swift 高压缩 GIF89a 编码，ImageIO 兜底）
@@ -113,6 +114,269 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
             "from": String(format: "%.2f", effectiveRange.start),
             "to": String(format: "%.2f", effectiveRange.end),
             "total": String(format: "%.2f", effectiveRange.totalDuration),
+            "duration": String(format: "%.2f", result.duration),
+            "pxW": "\(result.pixelWidth)",
+            "pxH": "\(result.pixelHeight)",
+            "bytes": "\(result.fileSizeBytes)",
+        ])
+        return result
+    }
+
+    // MARK: - 压缩 / 变速 / 静音导出 MP4
+
+    func exportMP4(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        options: VideoExportOptions,
+        destinationURL: URL,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> RecordingResult {
+        try Task.checkCancellation()
+
+        let asset = AVURLAsset(url: sourceURL)
+        try await Self.validateReadable(asset, sourceURL: sourceURL)
+
+        let assetDuration = try await asset.load(.duration).seconds
+        guard let sourceVideoTrack = try await asset.loadTracks(withMediaType: .video).first else {
+            throw PostProcessError.videoTrackMissing
+        }
+        let naturalSize = try await sourceVideoTrack.load(.naturalSize)
+        let preferredTransform = try await sourceVideoTrack.load(.preferredTransform)
+        let nominalFrameRate = try await sourceVideoTrack.load(.nominalFrameRate)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+
+        let effectiveRange = VideoTrimRange(
+            start: range.start,
+            end: range.end,
+            totalDuration: (assetDuration.isFinite && assetDuration > 0) ? assetDuration : range.totalDuration
+        )
+        let trimmedDuration = effectiveRange.trimmedDuration
+        guard trimmedDuration > 0 else { throw PostProcessError.emptyTrimRange }
+
+        let composition = AVMutableComposition()
+        let sourceTimeRange = CMTimeRange(
+            start: CMTime(seconds: effectiveRange.start, preferredTimescale: 600),
+            duration: CMTime(seconds: trimmedDuration, preferredTimescale: 600)
+        )
+
+        guard let compVideoTrack = composition.addMutableTrack(
+            withMediaType: .video,
+            preferredTrackID: kCMPersistentTrackID_Invalid
+        ) else {
+            throw PostProcessError.exportSessionUnavailable
+        }
+        try compVideoTrack.insertTimeRange(sourceTimeRange, of: sourceVideoTrack, at: .zero)
+        compVideoTrack.preferredTransform = preferredTransform
+
+        var compAudioTracks: [AVMutableCompositionTrack] = []
+        if !options.stripAudio, !audioTracks.isEmpty {
+            for srcAudio in audioTracks {
+                guard let compAudio = composition.addMutableTrack(
+                    withMediaType: .audio,
+                    preferredTrackID: kCMPersistentTrackID_Invalid
+                ) else { continue }
+                do {
+                    try compAudio.insertTimeRange(sourceTimeRange, of: srcAudio, at: .zero)
+                    compAudioTracks.append(compAudio)
+                } catch {
+                    composition.removeTrack(compAudio)
+                }
+            }
+        }
+
+        let rawCompDuration = composition.duration
+        let rawSeconds = (rawCompDuration.seconds.isFinite && rawCompDuration.seconds > 0)
+            ? rawCompDuration.seconds
+            : trimmedDuration
+        let scaledSeconds = VideoExportPolicy.outputDuration(
+            sourceDuration: rawSeconds,
+            playbackRate: options.effectivePlaybackRate
+        )
+        if options.hasSpeedChange, rawCompDuration.isValid, rawCompDuration.seconds > 0 {
+            let scaledDuration = CMTime(seconds: scaledSeconds, preferredTimescale: 600)
+            composition.scaleTimeRange(
+                CMTimeRange(start: .zero, duration: rawCompDuration),
+                toDuration: scaledDuration
+            )
+        }
+
+        let finalDuration = composition.duration
+        let totalOutputSeconds = max(
+            0.001,
+            (finalDuration.seconds.isFinite && finalDuration.seconds > 0) ? finalDuration.seconds : scaledSeconds
+        )
+
+        let displaySize = Self.displaySize(naturalSize: naturalSize, transform: preferredTransform)
+        let targetSize = VideoExportPolicy.targetSize(
+            sourceWidth: Int(displaySize.width.rounded()),
+            sourceHeight: Int(displaySize.height.rounded()),
+            preset: options.preset
+        )
+        let targetFPS = VideoExportPolicy.targetFPS(
+            sourceFPS: Double(nominalFrameRate),
+            preset: options.preset
+        )
+        let targetBitRate = VideoExportPolicy.targetVideoBitRate(
+            width: targetSize.width,
+            height: targetSize.height,
+            fps: targetFPS,
+            preset: options.preset
+        )
+
+        // 构造合成变换：preferredTransform → 平移归一化（消除旋转负原点偏移）→ 等比缩放到 renderSize
+        let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
+        let sx = CGFloat(targetSize.width) / max(1.0, transformedRect.width)
+        let sy = CGFloat(targetSize.height) / max(1.0, transformedRect.height)
+        let finalTransform = preferredTransform
+            .concatenating(CGAffineTransform(translationX: -transformedRect.minX, y: -transformedRect.minY))
+            .concatenating(CGAffineTransform(scaleX: sx, y: sy))
+
+        let videoComposition = AVMutableVideoComposition()
+        videoComposition.renderSize = CGSize(width: targetSize.width, height: targetSize.height)
+        videoComposition.frameDuration = CMTime(value: 1, timescale: Int32(targetFPS))
+
+        let instruction = AVMutableVideoCompositionInstruction()
+        instruction.timeRange = CMTimeRange(start: .zero, duration: finalDuration)
+        let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideoTrack)
+        layerInstruction.setTransform(finalTransform, at: .zero)
+        instruction.layerInstructions = [layerInstruction]
+        videoComposition.instructions = [instruction]
+
+        let tempURL = try Self.makeTempURL(near: destinationURL, ext: "mp4")
+        defer { Self.discard(tempURL) }
+
+        let reader = try AVAssetReader(asset: composition)
+        let compVideoTracks = try await composition.loadTracks(withMediaType: .video)
+        let videoOutput = AVAssetReaderVideoCompositionOutput(
+            videoTracks: compVideoTracks,
+            videoSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            ]
+        )
+        videoOutput.videoComposition = videoComposition
+        videoOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(videoOutput) else {
+            throw PostProcessError.exportSessionUnavailable
+        }
+        reader.add(videoOutput)
+
+        let writer = try AVAssetWriter(outputURL: tempURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        let videoWriteSettings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: targetSize.width,
+            AVVideoHeightKey: targetSize.height,
+            AVVideoColorPropertiesKey: [
+                AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
+                AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
+                AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
+            ],
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: targetBitRate,
+                AVVideoExpectedSourceFrameRateKey: targetFPS,
+                AVVideoMaxKeyFrameIntervalKey: max(targetFPS, targetFPS * 2),
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+            ],
+        ]
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoWriteSettings)
+        videoInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(videoInput) else {
+            throw PostProcessError.exportSessionUnavailable
+        }
+        writer.add(videoInput)
+
+        var audioOutput: AVAssetReaderAudioMixOutput?
+        var audioInput: AVAssetWriterInput?
+        if !options.stripAudio, !compAudioTracks.isEmpty {
+            let audioReadSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsNonInterleaved: false,
+            ]
+            let aOutput = AVAssetReaderAudioMixOutput(
+                audioTracks: compAudioTracks,
+                audioSettings: audioReadSettings
+            )
+            aOutput.audioTimePitchAlgorithm = .timeDomain
+            aOutput.alwaysCopiesSampleData = false
+
+            let audioWriteSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatMPEG4AAC,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVEncoderBitRateKey: 128_000,
+                AVChannelLayoutKey: Self.stereoChannelLayoutData(),
+            ]
+            let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioWriteSettings)
+            aInput.expectsMediaDataInRealTime = false
+
+            if reader.canAdd(aOutput), writer.canAdd(aInput) {
+                reader.add(aOutput)
+                writer.add(aInput)
+                audioOutput = aOutput
+                audioInput = aInput
+            }
+        }
+
+        try Task.checkCancellation()
+        guard reader.startReading() else {
+            throw reader.error ?? PostProcessError.exportSessionUnavailable
+        }
+        guard writer.startWriting() else {
+            reader.cancelReading()
+            throw writer.error ?? PostProcessError.exportSessionUnavailable
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        let pump = MP4ExportPump(
+            reader: reader,
+            writer: writer,
+            videoOutput: videoOutput,
+            videoInput: videoInput,
+            audioOutput: audioOutput,
+            audioInput: audioInput,
+            totalOutputSeconds: totalOutputSeconds,
+            onProgress: onProgress
+        )
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pump.start { result in
+                    continuation.resume(with: result)
+                }
+            }
+        } onCancel: {
+            pump.cancel()
+        }
+
+        try Task.checkCancellation()
+        await writer.finishWriting()
+        try Task.checkCancellation()
+
+        guard writer.status == .completed else {
+            throw writer.error ?? PostProcessError.exportProducedNoFile
+        }
+        guard FileManager.default.fileExists(atPath: tempURL.path) else {
+            throw PostProcessError.exportProducedNoFile
+        }
+
+        try Self.placeAtomically(tempURL, at: destinationURL)
+        onProgress?(1.0)
+
+        let result = try await Self.describeVideo(
+            url: destinationURL,
+            fallbackDuration: totalOutputSeconds,
+            isTemporaryFile: false
+        )
+        Log.event(.recording, "recording.export.ok", [
+            "preset": options.preset.rawValue,
+            "rate": String(format: "%.2f", options.effectivePlaybackRate),
+            "stripAudio": "\(options.stripAudio)",
             "duration": String(format: "%.2f", result.duration),
             "pxW": "\(result.pixelWidth)",
             "pxH": "\(result.pixelHeight)",
@@ -844,6 +1108,192 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
         let playable = try? await asset.load(.isPlayable)
         guard playable == true else {
             throw PostProcessError.assetUnreadable(sourceURL.lastPathComponent)
+        }
+    }
+
+    private static func stereoChannelLayoutData() -> Data {
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+        layout.mNumberChannelDescriptions = 0
+        let headerSize = MemoryLayout<UInt32>.size * 3
+        return withUnsafeBytes(of: &layout) { Data($0.prefix(headerSize)) }
+    }
+}
+
+/// 双轨（视频 + 音频）异步泵：各走独立串行队列的 `requestMediaDataWhenReady`，
+/// 避免单循环串行读完一条轨导致内部缓冲阻塞死锁。
+private final class MP4ExportPump: @unchecked Sendable {
+    private struct State {
+        var cancelled = false
+        var failure: Error?
+        var lastReportedProgress: Double = -1
+        var videoFinished = false
+        var audioFinished = false
+    }
+
+    private let reader: AVAssetReader
+    private let writer: AVAssetWriter
+    private let videoOutput: AVAssetReaderVideoCompositionOutput
+    private let videoInput: AVAssetWriterInput
+    private let audioOutput: AVAssetReaderAudioMixOutput?
+    private let audioInput: AVAssetWriterInput?
+    private let totalOutputSeconds: Double
+    private let onProgress: (@Sendable (Double) -> Void)?
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let group = DispatchGroup()
+    private let videoQueue = DispatchQueue(label: "app.snapcut.export.video")
+    private let audioQueue = DispatchQueue(label: "app.snapcut.export.audio")
+
+    init(
+        reader: AVAssetReader,
+        writer: AVAssetWriter,
+        videoOutput: AVAssetReaderVideoCompositionOutput,
+        videoInput: AVAssetWriterInput,
+        audioOutput: AVAssetReaderAudioMixOutput?,
+        audioInput: AVAssetWriterInput?,
+        totalOutputSeconds: Double,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) {
+        self.reader = reader
+        self.writer = writer
+        self.videoOutput = videoOutput
+        self.videoInput = videoInput
+        self.audioOutput = audioOutput
+        self.audioInput = audioInput
+        self.totalOutputSeconds = totalOutputSeconds
+        self.onProgress = onProgress
+    }
+
+    func cancel() {
+        lock.withLock { $0.cancelled = true }
+    }
+
+    func start(onComplete: @escaping @Sendable (Result<Void, Error>) -> Void) {
+        if lock.withLock({ $0.cancelled }) || Task.isCancelled {
+            reader.cancelReading()
+            writer.cancelWriting()
+            onComplete(.failure(CancellationError()))
+            return
+        }
+
+        group.enter()
+        videoInput.requestMediaDataWhenReady(on: videoQueue) { [self] in
+            while videoInput.isReadyForMoreMediaData {
+                if shouldStop() {
+                    finishVideo()
+                    return
+                }
+                if let sample = videoOutput.copyNextSampleBuffer() {
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+                    if !videoInput.append(sample) {
+                        recordFailure(writer.error ?? VideoPostProcessor.PostProcessError.exportProducedNoFile)
+                        finishVideo()
+                        return
+                    }
+                    if pts.isFinite && totalOutputSeconds > 0 {
+                        let p = min(0.99, max(0, pts / totalOutputSeconds))
+                        let emit = lock.withLock { state -> Bool in
+                            guard p - state.lastReportedProgress >= 0.01 else { return false }
+                            state.lastReportedProgress = p
+                            return true
+                        }
+                        if emit {
+                            onProgress?(p)
+                        }
+                    }
+                } else {
+                    if reader.status == .failed {
+                        recordFailure(reader.error ?? VideoPostProcessor.PostProcessError.exportProducedNoFile)
+                    }
+                    finishVideo()
+                    return
+                }
+            }
+        }
+
+        if let audioInput {
+            group.enter()
+            audioInput.requestMediaDataWhenReady(on: audioQueue) { [self] in
+                pumpAudio()
+            }
+        }
+
+        group.notify(queue: DispatchQueue.global(qos: .userInitiated)) { [self] in
+            let state = lock.withLock { $0 }
+            if state.cancelled {
+                reader.cancelReading()
+                writer.cancelWriting()
+                onComplete(.failure(CancellationError()))
+            } else if let err = state.failure {
+                reader.cancelReading()
+                writer.cancelWriting()
+                onComplete(.failure(err))
+            } else {
+                onComplete(.success(()))
+            }
+        }
+    }
+
+    private func pumpAudio() {
+        guard let audioInput, let audioOutput else {
+            finishAudio()
+            return
+        }
+        while audioInput.isReadyForMoreMediaData {
+            if shouldStop() {
+                finishAudio()
+                return
+            }
+            if let sample = audioOutput.copyNextSampleBuffer() {
+                if !audioInput.append(sample) {
+                    recordFailure(writer.error ?? VideoPostProcessor.PostProcessError.exportProducedNoFile)
+                    finishAudio()
+                    return
+                }
+            } else {
+                if reader.status == .failed {
+                    recordFailure(reader.error ?? VideoPostProcessor.PostProcessError.exportProducedNoFile)
+                }
+                finishAudio()
+                return
+            }
+        }
+    }
+
+    private func finishVideo() {
+        let shouldLeave = lock.withLock { state -> Bool in
+            guard !state.videoFinished else { return false }
+            state.videoFinished = true
+            return true
+        }
+        if shouldLeave {
+            videoInput.markAsFinished()
+            group.leave()
+        }
+    }
+
+    private func finishAudio() {
+        let shouldLeave = lock.withLock { state -> Bool in
+            guard !state.audioFinished else { return false }
+            state.audioFinished = true
+            return true
+        }
+        if shouldLeave {
+            audioInput?.markAsFinished()
+            group.leave()
+        }
+    }
+
+    private func shouldStop() -> Bool {
+        lock.withLock { $0.cancelled || $0.failure != nil }
+    }
+
+    private func recordFailure(_ error: Error) {
+        lock.withLock { state in
+            if state.failure == nil {
+                state.failure = error
+            }
         }
     }
 }

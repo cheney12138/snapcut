@@ -245,7 +245,8 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
         alert.messageText = "放弃这张拼贴？"
         alert.informativeText = "关闭后合成图与标注将丢弃，成员贴图已收编、无法回到拼贴组。"
         alert.addButton(withTitle: "放弃并关闭")
-        alert.addButton(withTitle: "继续编辑")
+        let continueButton = alert.addButton(withTitle: "继续编辑")
+        continueButton.keyEquivalent = "\u{1b}"
         alert.alertStyle = .warning
         let response = alert.runModal()
         if response == .alertFirstButtonReturn {
@@ -701,6 +702,18 @@ final class CollageEditorContentView: NSView {
             || event.charactersIgnoringModifiers?.lowercased() == "w"
         if mods == .command, isW {
             controller?.toolbarAction(.cancel)
+            return true
+        }
+        // 正在打字时把 ⌘A/⌘C/⌘V/⌘Z 留给文字输入框自己处理
+        if textField != nil { return super.performKeyEquivalent(with: event) }
+        guard event.modifierFlags.contains(.command) else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if let actionKey = EditorKeyRouter.matchHotkey(event, ignoringScroll: true) {
+            EditorKeyRouter.perform(
+                actionKey,
+                actions: controller?.keyActions ?? EditorKeyRouter.Actions()
+            )
             return true
         }
         return super.performKeyEquivalent(with: event)

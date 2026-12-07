@@ -198,10 +198,9 @@ final class GIFPreviewPanel: NSPanel {
             self?.togglePlayPause()
         }
         let copyBtn = PreviewPillButton(symbol: "doc.on.doc", title: "复制文件", style: .primary) { [weak self] in
-            guard let self, let url = self.currentResult?.fileURL else { return }
-            self.callbacks?.onCopyFile(url)
-            self.dismiss()
+            self?.performCopyFile()
         }
+        copyBtn.toolTip = "复制文件 (Return / ⌘C)"
         let finderBtn = PreviewPillButton(symbol: "folder", title: "访达", style: .normal) { [weak self] in
             guard let self, let url = self.currentResult?.fileURL else { return }
             self.callbacks?.onRevealInFinder(url)
@@ -298,6 +297,12 @@ final class GIFPreviewPanel: NSPanel {
         playPauseBtn.update(symbol: playing ? "pause.fill" : "play.fill", title: playing ? "暂停" : "播放")
     }
 
+    private func performCopyFile() {
+        guard let url = currentResult?.fileURL else { return }
+        callbacks?.onCopyFile(url)
+        dismiss()
+    }
+
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -308,6 +313,15 @@ final class GIFPreviewPanel: NSPanel {
                     || event.charactersIgnoringModifiers?.lowercased() == "w"
                 if mods == .command, isW {
                     self.dismiss()
+                    return true
+                }
+                if mods == .command, Int(event.keyCode) == kVK_ANSI_C {
+                    self.performCopyFile()
+                    return true
+                }
+                if mods.isEmpty,
+                   Int(event.keyCode) == kVK_Return || Int(event.keyCode) == kVK_ANSI_KeypadEnter {
+                    self.performCopyFile()
                     return true
                 }
                 if event.keyCode == 53 { // Esc

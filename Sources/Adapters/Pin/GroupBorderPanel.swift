@@ -322,7 +322,36 @@ final class GroupBorderPanel: NSPanel {
             onCloseGroup?()
             return true
         }
+        let isC = Int(event.keyCode) == kVK_ANSI_C
+            || event.charactersIgnoringModifiers?.lowercased() == "c"
+        if mods == .command, isC, let onQuickCopy {
+            onQuickCopy()
+            return true
+        }
         return super.performKeyEquivalent(with: event)
+    }
+
+    func triggerPrimaryAction() -> Bool {
+        if let onAssemble {
+            onAssemble()
+            return true
+        }
+        if let onQuickCopy {
+            onQuickCopy()
+            return true
+        }
+        return false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 53 {
+            onCloseGroup?()
+        } else if (event.keyCode == 36 || event.keyCode == 76), mods.isEmpty, triggerPrimaryAction() {
+            return
+        } else {
+            super.keyDown(with: event)
+        }
     }
 
     override func performClose(_ sender: Any?) {
@@ -522,8 +551,12 @@ final class GroupBorderView: NSView {
     }
 
     override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if event.keyCode == 53 {
             panel?.onCloseGroup?()
+        } else if (event.keyCode == 36 || event.keyCode == 76), mods.isEmpty,
+                  panel?.triggerPrimaryAction() == true {
+            return
         } else {
             super.keyDown(with: event)
         }

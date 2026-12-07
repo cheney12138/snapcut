@@ -465,11 +465,16 @@ final class AppCoordinator {
     // MARK: - 屏幕录制与 GIF 录制
 
     private(set) var isRecordingActive = false
+    private(set) var isRecordingExporting = false
 
     /// 托盘/全局热键直接进入框选录制（再次触发热键可停止正在进行的录制）
     func beginRegionRecording(format: RecordingFormat) {
         if isRecordingActive {
             stopActiveRecording()
+            return
+        }
+        if isRecordingExporting {
+            CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
             return
         }
         guard state == .idle else {
@@ -509,10 +514,63 @@ final class AppCoordinator {
         UserDefaultsSettingsStore().save(settings)
     }
 
-    func handleRecordingCompleted(_ result: RecordingResult) {
+    private func resolvedRecordingSourceApp(override sourceAppOverride: String? = nil) -> String? {
+        if let override = sourceAppOverride?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty,
+           override != "Snapcut" {
+            return override
+        }
+        if let name = overlayController?.previousAppName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty,
+           name != "Snapcut" {
+            return name
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != NSRunningApplication.current.processIdentifier,
+           let name = front.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        return nil
+    }
+
+    /// 录屏点击停止后立刻接管后台异步收尾：台前边框与控制条已 0ms 撤场，
+    /// 仅在屏幕右下角展示不抢焦点的轻量状态胶囊，完成后自动弹通知并入库视觉记忆
+    func finalizeRecordingInBackground(
+        format: RecordingFormat,
+        sourceApp: String?,
+        stopAction: @escaping @MainActor () async throws -> RecordingResult
+    ) {
+        guard !isRecordingExporting else { return }
+        isRecordingExporting = true
+        setRecordingActiveState(false)
+        CaptureToast.showPending(message: format == .gif ? "正在后台导出 GIF…" : "正在后台保存视频…")
+
+        Task { @MainActor [weak self] in
+            defer { self?.isRecordingExporting = false }
+            do {
+                let result = try await stopAction()
+                guard let self else {
+                    CaptureToast.dismissCurrent()
+                    return
+                }
+                self.handleRecordingCompleted(result, sourceAppOverride: sourceApp)
+            } catch {
+                Log.error(.recording, "recording.stop.fail", ["err": error.localizedDescription])
+                CaptureToast.show(message: "录制导出失败：\(error.localizedDescription)", status: .warn)
+            }
+        }
+    }
+
+    func handleRecordingCompleted(_ result: RecordingResult, sourceAppOverride: String? = nil) {
+        let sourceApp = resolvedRecordingSourceApp(override: sourceAppOverride)
         exporter.finalizeAskEveryTimeRecording(result) { [weak self] finalResult in
-            guard let self, let finalResult else { return }
+            guard let self, let finalResult else {
+                CaptureToast.dismissCurrent()
+                return
+            }
             CaptureSoundPlayer.play()
+            HistoryStore.shared.recordMedia(finalResult, sourceApp: sourceApp)
 
             let copyFile: @MainActor (URL) -> Void = { [weak self] url in
                 self?.copyFileToClipboard(url)
@@ -631,6 +689,9 @@ final class AppCoordinator {
                 "duration": String(format: "%.2f", trimmed.duration),
                 "bytes": "\(trimmed.fileSizeBytes)",
             ])
+            await MainActor.run {
+                HistoryStore.shared.recordMedia(trimmed, sourceApp: nil)
+            }
             return trimmed
         }
         let onConvertToGIF: (
@@ -651,7 +712,38 @@ final class AppCoordinator {
                 "bytes": "\(gifResult.fileSizeBytes)",
                 "frames": "\(gifResult.frameCount)",
             ])
+            await MainActor.run {
+                HistoryStore.shared.recordMedia(gifResult, sourceApp: nil)
+            }
             return gifResult
+        }
+        let onExportMP4: (
+            RecordingResult, VideoTrimRange, VideoExportOptions, @escaping @Sendable (Double) -> Void
+        ) async throws -> RecordingResult = { current, range, options, progress in
+            let destination = Self.uniqueSiblingURL(
+                for: current.fileURL,
+                suffix: options.filenameSuffix,
+                fileExtension: "mp4"
+            )
+            let exported = try await deps.videoPostProcessor.exportMP4(
+                sourceURL: current.fileURL,
+                range: range,
+                options: options,
+                destinationURL: destination,
+                onProgress: progress
+            )
+            Log.event(.recording, "recording.exportMP4.ok", [
+                "preset": options.preset.rawValue,
+                "rate": String(format: "%.2f", options.effectivePlaybackRate),
+                "stripAudio": "\(options.stripAudio)",
+                "duration": String(format: "%.2f", exported.duration),
+                "bytes": "\(exported.fileSizeBytes)",
+            ])
+            await MainActor.run {
+                HistoryStore.shared.recordMedia(exported, sourceApp: nil)
+                CaptureToast.show(message: "已导出 MP4（\(exported.formattedSize)）", status: .ok)
+            }
+            return exported
         }
 
         let callbacks = VideoPreviewPanel.Callbacks(
@@ -660,6 +752,7 @@ final class AppCoordinator {
             onDiscard: onDiscard,
             onTrim: onTrim,
             onConvertToGIF: onConvertToGIF,
+            onExportMP4: onExportMP4,
             onOpenGIFPreview: openGIFPreview
         )
         VideoPreviewPanel.shared.show(result: result, callbacks: callbacks)
@@ -677,6 +770,7 @@ final class AppCoordinator {
     private func deleteFileWithToast(_ url: URL, successMessage: String) {
         do {
             try FileManager.default.removeItem(at: url)
+            HistoryStore.shared.removeMediaRecord(forFileURL: url)
             Log.event(.recording, "recording.discard.ok")
             CaptureToast.show(message: successMessage, status: .ok)
         } catch {
@@ -708,7 +802,27 @@ final class AppCoordinator {
             Log.event(.history, "history.spotlight.ignored", ["state": state.rawValue])
             return
         }
-        let callbacks = HistorySpotlightPanel.Callbacks(
+        HistorySpotlightPanel.shared.show(callbacks: makeHistorySpotlightCallbacks())
+    }
+
+    /// 直达「录屏 / GIF 历史」筛选视图（托盘快捷菜单 / ⌥⌘H / 设置面板共用）
+    func openRecordingsHistory() {
+        if HistorySpotlightPanel.shared.isVisible {
+            HistorySpotlightPanel.shared.setRecordingsFilter(true)
+            return
+        }
+        guard state == .idle else {
+            Log.event(.history, "history.spotlight.ignored", ["state": state.rawValue])
+            return
+        }
+        HistorySpotlightPanel.shared.show(
+            callbacks: makeHistorySpotlightCallbacks(),
+            initialRecordingsOnly: true
+        )
+    }
+
+    private func makeHistorySpotlightCallbacks() -> HistorySpotlightPanel.Callbacks {
+        HistorySpotlightPanel.Callbacks(
             loadRecords: {
                 HistoryStore.shared.records()
             },
@@ -795,7 +909,12 @@ final class AppCoordinator {
             },
             // 拖出到 Finder/飞书等：只给文件路径，UI 层不直连 HistoryStore
             fileURLForRecord: { record in
-                HistoryStore.shared.imageFileURL(for: record.id)
+                if record.isMediaRecording {
+                    guard let url = record.mediaFileURL,
+                          FileManager.default.fileExists(atPath: url.path) else { return nil }
+                    return url
+                }
+                return HistoryStore.shared.imageFileURL(for: record.id)
             },
             onToggleStar: { record in
                 HistoryStore.shared.toggleStar(id: record.id)
@@ -811,9 +930,76 @@ final class AppCoordinator {
             },
             onClearHistory: { includeStarred in
                 self.clearHistory(includeStarred: includeStarred)
+            },
+            onOpenMedia: { [weak self] record in
+                guard let self else { return }
+                guard let url = record.mediaFileURL,
+                      FileManager.default.fileExists(atPath: url.path) else {
+                    CaptureToast.show(message: "原视频文件已移动或删除", status: .warn)
+                    return
+                }
+                if record.mediaKind == .gif {
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                    let diskSize = (attrs?[.size] as? NSNumber)?.int64Value ?? record.mediaFileSizeBytes ?? 0
+                    let thumbCGImage = HistoryStore.shared.loadFullImage(for: record.id)
+                    let gifResult = RecordingResult(
+                        format: .gif,
+                        fileURL: url,
+                        pixelWidth: record.width,
+                        pixelHeight: record.height,
+                        duration: record.mediaDuration ?? 0,
+                        fileSizeBytes: diskSize,
+                        frameCount: 0,
+                        thumbnail: thumbCGImage
+                    )
+                    GIFPreviewPanel.shared.show(
+                        result: gifResult,
+                        callbacks: GIFPreviewPanel.Callbacks(
+                            onCopyFile: { [weak self] fileURL in
+                                self?.copyFileToClipboard(fileURL)
+                            },
+                            onRevealInFinder: { [weak self] fileURL in
+                                self?.revealFileInFinder(fileURL)
+                            },
+                            onDiscard: { [weak self] fileURL in
+                                self?.deleteFileWithToast(fileURL, successMessage: "已删除 GIF 文件")
+                            }
+                        )
+                    )
+                } else {
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        do {
+                            let described = try await self.deps.videoPostProcessor.describeVideo(url: url)
+                            self.presentVideoPreview(for: described, isExternal: true)
+                        } catch {
+                            Log.error(.recording, "recording.historyVideo.fail", [
+                                "err": error.localizedDescription,
+                            ])
+                            CaptureToast.show(message: "无法打开视频：\(error.localizedDescription)", status: .warn)
+                        }
+                    }
+                }
+            },
+            onCopyMediaFile: { [weak self] record in
+                guard let self else { return }
+                guard let url = record.mediaFileURL,
+                      FileManager.default.fileExists(atPath: url.path) else {
+                    CaptureToast.show(message: "原视频文件已移动或删除", status: .warn)
+                    return
+                }
+                self.copyFileToClipboard(url)
+            },
+            onRevealMediaInFinder: { [weak self] record in
+                guard let self else { return }
+                guard let url = record.mediaFileURL,
+                      FileManager.default.fileExists(atPath: url.path) else {
+                    CaptureToast.show(message: "原视频文件已移动或删除", status: .warn)
+                    return
+                }
+                self.revealFileInFinder(url)
             }
         )
-        HistorySpotlightPanel.shared.toggle(callbacks: callbacks)
     }
 
     // MARK: - 视觉记忆历史手动清理 / 自动清理（设置页与浮窗共用口径）

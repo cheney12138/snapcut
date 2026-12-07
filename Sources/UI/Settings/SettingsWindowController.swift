@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 /// 设置窗口（左栏导航 + 右侧晶透玻璃分组卡片体系）
 ///
@@ -21,6 +22,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     private var windowBuilt = false
     private var panesBuilt = false
+    private var keyMonitor: Any?
 
     private var tabRail: GlassTabRail!
     private let generalPane = NSView()
@@ -266,6 +268,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         win.contentView = container
         window = win
         selectTab(0, animated: false)
+        installKeyMonitor()
     }
 
     // MARK: - Tab 切换（0.15s ease-out 淡入 + 轻上浮）
@@ -310,6 +313,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     // MARK: - 窗口代理
 
     func windowDidBecomeKey(_ notification: Notification) {
+        installKeyMonitor()
         refreshPermissionStatus()
         refreshUpdateStatus()
         refreshLaunchAtLoginStatus()
@@ -317,6 +321,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        removeKeyMonitor()
         regionRecorder?.endRecordingIfNeeded()
         fullScreenRecorder?.endRecordingIfNeeded()
         recordVideoRecorder?.endRecordingIfNeeded()
@@ -326,6 +331,42 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         for r in spotlightRecorders.values { r.endRecordingIfNeeded() }
         NSApp.setActivationPolicy(.accessory)
         Log.event(.app, "settings.window.close")
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let win = self.window,
+                  win.isVisible,
+                  win.isKeyWindow,
+                  event.window === win else { return event }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            let isW = Int(event.keyCode) == kVK_ANSI_W
+                || event.charactersIgnoringModifiers?.lowercased() == "w"
+            if mods == .command, isW {
+                win.close()
+                return nil
+            }
+            if Int(event.keyCode) == kVK_Escape, mods.isEmpty {
+                if let recorder = win.firstResponder as? GlassHotkeyRecorderView, recorder.isRecording {
+                    return event
+                }
+                if win.firstResponder is NSTextView {
+                    return event
+                }
+                win.close()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
     }
 
     // MARK: - Panes 构建
@@ -454,6 +495,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 settingRow("历史保留数量", trailing: [historyStepper]),
                 autoCleanHistoryRow(),
                 manualCleanHistoryRow(),
+                recordingsHistoryRow(),
                 settingRow("后台自动识别文字", subtitle: "为截图建立本地 OCR 索引以便快速搜索", trailing: [autoIndexOCRSwitch]),
             ]
         )
@@ -1659,6 +1701,23 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             subtitleLines: 2,
             trailing: [segment]
         )
+    }
+
+    private func recordingsHistoryRow() -> NSView {
+        let button = GlassMiniButton(title: "查看历史")
+        button.target = self
+        button.action = #selector(openRecordingsHistoryFromSettings)
+        return settingRow(
+            "录屏 / GIF 历史",
+            subtitle: "在视觉记忆库中查看已保存的录屏与 GIF，支持预览、裁剪与导出",
+            subtitleLines: 2,
+            trailing: [button]
+        )
+    }
+
+    @objc private func openRecordingsHistoryFromSettings() {
+        window?.close()
+        AppCoordinatorShared.coordinator?.openRecordingsHistory()
     }
 
     private func manualCleanHistoryRow() -> NSView {

@@ -124,6 +124,11 @@ final class OverlayController {
     private var recordingOptions: RecordingOptions = RecordingOptions()
     private var recordingControlBar: RecordingControlBar?
     private var recordingDemoOverlay: RecordingDemoOverlayController?
+    private var recordingDrawOverlay: RecordingDrawOverlayController?
+    private var recordingStopHotKeyID: UInt32?
+    private var recordingStopKeypadHotKeyID: UInt32?
+    private var recordingPauseHotKeyID: UInt32?
+    private var recordingDrawHotKeyID: UInt32?
     private var isStoppingRecording = false
     /// 录前倒计时进行中（防重入：倒计时窗口内再次点「开始录制」直接忽略）
     private var isRecordingCountdownActive = false
@@ -134,6 +139,7 @@ final class OverlayController {
     /// 滚动会话专用热键（终止键 = settings.editorHotkeys["scroll"] + Enter；Esc 由会话级 overlayEscHotKey 统一路由）
     private var scrollFinishHotKey: UInt32?
     private var scrollFinishReturnHotKey: UInt32?
+    private var scrollKeypadEnterHotKeyID: UInt32?
     /// 收尾拼接进行中（stop 之后 → 合成结果回填编辑器之前的异步窗口期）：
     /// 此期间编辑器键全部吞掉（OverlayView.keyDown 检查）——editorSession 还挂着
     /// 旧单帧底图，Enter→done / Esc→cancel 会把会话销毁，合成结果将无处回填
@@ -370,6 +376,11 @@ final class OverlayController {
     }
 
     func beginForRecording(format: RecordingFormat, completion: @escaping (Result) -> Void) {
+        if AppCoordinatorShared.coordinator?.isRecordingExporting == true {
+            CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
+            completion(.cancelled)
+            return
+        }
         begin(recordingFormat: format, completion: completion, onShown: nil)
     }
 
@@ -987,8 +998,10 @@ final class OverlayController {
         let center = CarbonHotKeyCenter.shared
         center.unregister(scrollFinishHotKey)
         center.unregister(scrollFinishReturnHotKey)
+        center.unregister(scrollKeypadEnterHotKeyID)
         scrollFinishHotKey = nil
         scrollFinishReturnHotKey = nil
+        scrollKeypadEnterHotKeyID = nil
     }
 
     private func dismissAll() {
@@ -1835,6 +1848,9 @@ final class OverlayController {
         scrollFinishReturnHotKey = center.register(
             keyCode: kVK_Return, modifiers: []
         ) { [weak self] in self?.finishHotKeyFired() }
+        scrollKeypadEnterHotKeyID = center.register(
+            keyCode: kVK_ANSI_KeypadEnter, modifiers: []
+        ) { [weak self] in self?.finishHotKeyFired() }
     }
 
     /// 收尾热键公共入口：compose 期忽略，采集态手动收尾
@@ -2484,6 +2500,10 @@ final class OverlayController {
 
     /// 从静态编辑器切换进录制准备态：清空静态标注与冻结帧，保留当前选区框并展示录制控制栏
     func beginRecordingFromEditor(format: RecordingFormat) {
+        if AppCoordinatorShared.coordinator?.isRecordingExporting == true {
+            CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
+            return
+        }
         guard let session = editorSession else { return }
         let rect = session.selectionGlobal
         let screen = session.screen
@@ -2497,6 +2517,11 @@ final class OverlayController {
     }
 
     private func enterRecordingPreparing(format: RecordingFormat, rect: CGRect, screen: NSScreen) {
+        if AppCoordinatorShared.coordinator?.isRecordingExporting == true {
+            CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
+            perform(action: .cancel)
+            return
+        }
         stopCursorScreenFollow()
         // 录屏准备态不再需要智能框选：释放 AX 会话租约
         endSmartSessionIfNeeded()
@@ -2510,10 +2535,12 @@ final class OverlayController {
         selectionRectGlobal = rect
         selectionScreen = screen
 
+        ensureActivation(reason: "recording.prepare")
         for win in windows where win.owningScreen == screen {
             win.enterRecordingPreparingMode(globalRect: rect)
             win.orderFrontRegardless()
             win.makeKey()
+            _ = win.makeFirstResponder(win.overlayView)
         }
         // 其他屏蒙层如有残留则撤掉
         for win in windows where win.owningScreen != screen {
@@ -2526,6 +2553,7 @@ final class OverlayController {
                 onOptionsChanged: { [weak self] updated in
                     self?.recordingOptions = updated
                     AppCoordinatorShared.coordinator?.updateRecordingOptions(updated)
+                    self?.focusRecordingPreparingWindowIfNeeded()
                 },
                 onStart: { [weak self] in
                     self?.startRecordingFromBar()
@@ -2542,6 +2570,21 @@ final class OverlayController {
                 onKeystrokePermissionNeeded: {
                     CaptureToast.show(message: "按键浮标需要辅助功能权限（不影响鼠标涟漪）", status: .warn)
                     AccessibilityPermission.requestAndOpenSettings()
+                },
+                onToggleDrawMode: { [weak self] in
+                    self?.toggleRecordingDrawMode()
+                },
+                onSelectDrawTool: { [weak self] tool in
+                    self?.recordingDrawOverlay?.setTool(tool)
+                },
+                onSelectDrawColor: { [weak self] color in
+                    self?.recordingDrawOverlay?.setColor(color)
+                },
+                onDrawUndo: { [weak self] in
+                    self?.recordingDrawOverlay?.undo()
+                },
+                onDrawClear: { [weak self] in
+                    self?.recordingDrawOverlay?.clear()
                 }
             )
         )
@@ -2549,11 +2592,27 @@ final class OverlayController {
         bar.place(nearGlobalRect: rect, on: screen)
         bar.orderFrontRegardless()
         recordingControlBar = bar
+        focusRecordingPreparingWindowIfNeeded()
         Log.event(.recording, "recording.prepare", [
             "format": format.rawValue,
             "ptW": "\(Int(rect.width))",
             "ptH": "\(Int(rect.height))",
         ])
+    }
+
+    /// 准备态焦点兜底：在控制栏（nonactivatingPanel）调整选项后确保选区窗保持 keyWindow 与 firstResponder，
+    /// 保证任何时候按 Return / KeypadEnter / Esc 都能稳定生效
+    func focusRecordingPreparingWindowIfNeeded() {
+        guard case .preparing = recordingPhase,
+              let screen = recordingScreen,
+              let win = windows.first(where: { $0.owningScreen == screen }) else { return }
+        ensureActivation(reason: "recording.prepare.focus")
+        if !win.isKeyWindow {
+            win.makeKey()
+        }
+        if win.firstResponder !== win.overlayView {
+            _ = win.makeFirstResponder(win.overlayView)
+        }
     }
 
     /// 准备态调整选区框时同步更新控制栏像素尺寸与位置
@@ -2639,6 +2698,7 @@ final class OverlayController {
             win.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
             win.makeKey()
+            _ = win.makeFirstResponder(win.overlayView)
         }
         recordingControlBar?.updateSelectionSize(rect.size, backingScale: screen.backingScaleFactor)
         recordingControlBar?.place(nearGlobalRect: rect, on: screen)
@@ -2665,17 +2725,41 @@ final class OverlayController {
         // 把其 CGWindowID 放入 SCContentFilter.exceptingWindows 白名单，实现所见即所得录制。
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
+        recordingDrawOverlay?.stop()
+        recordingDrawOverlay = nil
+        unregisterRecordingActiveHotKeys()
         var includedOverlayWindowIDs: [CGWindowID] = []
-        if effectiveOptions.showClickRipple || effectiveOptions.showKeystrokeHUD {
-            let demoOverlay = RecordingDemoOverlayController(
-                regionGlobal: rect,
-                showClickRipple: effectiveOptions.showClickRipple,
-                showKeystrokeHUD: effectiveOptions.showKeystrokeHUD
-            )
-            if let windowID = demoOverlay.start() {
-                includedOverlayWindowIDs.append(windowID)
+        let isMP4 = effectiveOptions.format == .mp4
+        if isMP4 {
+            if effectiveOptions.showClickRipple || effectiveOptions.showKeystrokeHUD {
+                let demoOverlay = RecordingDemoOverlayController(
+                    regionGlobal: rect,
+                    showClickRipple: effectiveOptions.showClickRipple,
+                    showKeystrokeHUD: effectiveOptions.showKeystrokeHUD
+                )
+                if let windowID = demoOverlay.start() {
+                    includedOverlayWindowIDs.append(windowID)
+                }
+                recordingDemoOverlay = demoOverlay
             }
-            recordingDemoOverlay = demoOverlay
+            let drawOverlay = RecordingDrawOverlayController(regionGlobal: rect)
+            if let drawWindowID = drawOverlay.start() {
+                includedOverlayWindowIDs.append(drawWindowID)
+            }
+            drawOverlay.onStateChanged = { [weak self] state in
+                guard let self else { return }
+                self.recordingControlBar?.updateLiveAnnotationState(state, animated: true)
+                if let screen = self.recordingScreen {
+                    for win in self.windows where win.owningScreen == screen {
+                        win.setRecordingDrawingMode(state.isDrawingMode)
+                    }
+                }
+            }
+            drawOverlay.onExitDrawingModeRequested = { [weak self] in
+                self?.setRecordingDrawMode(false)
+            }
+            recordingDrawOverlay = drawOverlay
+            recordingControlBar?.updateLiveAnnotationState(drawOverlay.state, animated: false)
         }
 
         let request = ScreenRecordingRequest(
@@ -2716,6 +2800,7 @@ final class OverlayController {
                 }
                 guard let self, self.overlaySessionEpoch == epoch else { return }
                 AppCoordinatorShared.coordinator?.setRecordingActiveState(true)
+                self.registerRecordingActiveHotKeys(isMP4: isMP4)
             } catch {
                 guard let self, self.overlaySessionEpoch == epoch else { return }
                 if error is CancellationError {
@@ -2745,12 +2830,18 @@ final class OverlayController {
         case .paused(let elapsed):
             recordingPhase = .paused(elapsed: elapsed)
             recordingDemoOverlay?.setPaused(true)
+            let wasDrawing = recordingDrawOverlay?.state.isDrawingMode ?? false
+            recordingDrawOverlay?.setPaused(true)
             for win in windows where win.owningScreen == screen {
                 win.setRecordingPaused(true)
             }
             recordingControlBar?.updatePhase(.paused(elapsed: elapsed), anchorGlobalRect: rect, on: screen)
+            if wasDrawing {
+                restoreFocusRobust()
+            }
         case .resumed:
             recordingDemoOverlay?.setPaused(false)
+            recordingDrawOverlay?.setPaused(false)
             for win in windows where win.owningScreen == screen {
                 win.setRecordingPaused(false)
             }
@@ -2776,38 +2867,109 @@ final class OverlayController {
         }
     }
 
+    /// 录制进行中动态全局热键：仅录制期注册，停止/取消/teardown 严格注销，平时零占用
+    /// - ⌘↵（Return / KeypadEnter）：停止并保存（避免劫持底层 App 裸 Enter）
+    /// - ⌥P：暂停 / 继续
+    /// - ⌥D（仅 MP4）：开关屏幕实时标注画笔
+    private func registerRecordingActiveHotKeys(isMP4: Bool) {
+        unregisterRecordingActiveHotKeys()
+        let center = CarbonHotKeyCenter.shared
+        recordingStopHotKeyID = center.register(
+            keyCode: kVK_Return,
+            modifiers: [.command]
+        ) { [weak self] in
+            self?.stopRecordingFromBar()
+        }
+        recordingStopKeypadHotKeyID = center.register(
+            keyCode: kVK_ANSI_KeypadEnter,
+            modifiers: [.command]
+        ) { [weak self] in
+            self?.stopRecordingFromBar()
+        }
+        recordingPauseHotKeyID = center.register(
+            keyCode: kVK_ANSI_P,
+            modifiers: [.option]
+        ) { [weak self] in
+            self?.togglePauseRecording()
+        }
+        if isMP4 {
+            recordingDrawHotKeyID = center.register(
+                keyCode: kVK_ANSI_D,
+                modifiers: [.option]
+            ) { [weak self] in
+                self?.toggleRecordingDrawMode()
+            }
+        }
+    }
+
+    private func unregisterRecordingActiveHotKeys() {
+        let center = CarbonHotKeyCenter.shared
+        center.unregister(recordingStopHotKeyID)
+        center.unregister(recordingStopKeypadHotKeyID)
+        center.unregister(recordingPauseHotKeyID)
+        center.unregister(recordingDrawHotKeyID)
+        recordingStopHotKeyID = nil
+        recordingStopKeypadHotKeyID = nil
+        recordingPauseHotKeyID = nil
+        recordingDrawHotKeyID = nil
+    }
+
+    func toggleRecordingDrawMode() {
+        guard let drawOverlay = recordingDrawOverlay else { return }
+        setRecordingDrawMode(!drawOverlay.state.isDrawingMode)
+    }
+
+    func setRecordingDrawMode(_ active: Bool) {
+        guard let drawOverlay = recordingDrawOverlay else { return }
+        if active {
+            guard case .recording = recordingPhase, !isStoppingRecording else { return }
+            // 若用户录屏途中切换过其他 App，进入画板前刷新焦点归还目标，退出画板时准确还回当前被录 App
+            if !NSApp.isActive,
+               let front = NSWorkspace.shared.frontmostApplication,
+               front.processIdentifier != NSRunningApplication.current.processIdentifier {
+                previousApp = front
+                previousAppPID = Int(front.processIdentifier)
+            }
+            drawOverlay.setDrawingActive(true)
+        } else {
+            let wasActive = drawOverlay.state.isDrawingMode
+            drawOverlay.setDrawingActive(false)
+            if wasActive {
+                restoreFocusRobust()
+            }
+        }
+    }
+
     func stopRecordingFromBar() {
         guard !isStoppingRecording,
               let recorder = AppCoordinatorShared.deps?.recording,
               recorder.isRecording else { return }
         isStoppingRecording = true
-        recordingPhase = .finalizing
+        let format = recordingOptions.format
+        let sourceApp = previousAppName
+        let completion = self.completion
+
+        // 0ms 撤除台前视野（先清录制热键与叠加窗，再调 end() 撤掉选区边框与控制条，
+        // 绝不阻塞等待 recorder.stop() 完成；teardownRecordingSession 仅清 UI，绝不调 recorder.cancel()）
+        unregisterRecordingActiveHotKeys()
+        recordingDrawOverlay?.stop()
+        recordingDrawOverlay = nil
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
-        if let rect = recordingRegionGlobal, let screen = recordingScreen {
-            recordingControlBar?.updatePhase(.finalizing, anchorGlobalRect: rect, on: screen)
-        }
+        self.completion = nil
+        self.end()
+        completion?(.cancelled)
 
-        let epoch = overlaySessionEpoch
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.isStoppingRecording = false }
-            do {
-                let result = try await recorder.stop()
-                guard self.overlaySessionEpoch == epoch else { return }
-                AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
-                let completion = self.completion
-                self.end()
-                self.completion = nil
-                completion?(.cancelled)
-                AppCoordinatorShared.coordinator?.handleRecordingCompleted(result)
-            } catch {
-                Log.error(.recording, "recording.stop.fail", ["err": error.localizedDescription])
-                CaptureToast.show(message: "录制导出失败：\(error.localizedDescription)", status: .warn)
-                AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
-                if self.overlaySessionEpoch == epoch {
-                    self.perform(action: .cancel)
-                }
+        if let coordinator = AppCoordinatorShared.coordinator {
+            coordinator.finalizeRecordingInBackground(
+                format: format,
+                sourceApp: sourceApp
+            ) {
+                try await recorder.stop()
+            }
+        } else {
+            Task { @MainActor in
+                _ = try? await recorder.stop()
             }
         }
     }
@@ -2838,6 +3000,9 @@ final class OverlayController {
         recordingScreen = nil
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
+        unregisterRecordingActiveHotKeys()
+        recordingDrawOverlay?.stop()
+        recordingDrawOverlay = nil
         recordingControlBar?.dismiss()
         recordingControlBar = nil
         for win in windows {

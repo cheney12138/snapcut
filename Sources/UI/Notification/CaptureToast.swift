@@ -326,6 +326,88 @@ enum CaptureToast {
         Log.event(.app, "toast.show", ["kind": "text", "msg": message])
     }
 
+    /// 后台异步处理轻提示（右下角紧凑暗玻璃胶囊 + 微型旋转指示器，ignoresMouseEvents = true 不抢焦点，
+    /// 驻留直至后续 showRecording / show / dismissCurrent 无缝替换，避免占用屏幕台前视野）
+    static func showPending(message: String) {
+        dismissWork?.cancel()
+        dismissWork = nil
+        retireCurrentToast()
+
+        guard let screen = DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let visible = screen.visibleFrame
+
+        let probe = NSTextField(labelWithString: message)
+        probe.font = .systemFont(ofSize: 12, weight: .medium)
+        let spinnerSpace: CGFloat = 14 + 10
+        let textWidth = probe.intrinsicContentSize.width + 32 + spinnerSpace
+        let width = min(max(180, textWidth), visible.width - 40)
+        let height: CGFloat = DesignTokens.Toast.textHeight
+        let m = shadowMargin
+
+        let panel = makePanel(width: width, height: height, ignoresMouseEvents: true)
+
+        let (outer, effect) = makeCardContainer(
+            cardWidth: width, cardHeight: height, cornerRadius: DesignTokens.Radius.lg
+        )
+
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.translatesAutoresizingMaskIntoConstraints = false
+        spinner.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        spinner.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        spinner.startAnimation(nil)
+
+        let label = NSTextField(labelWithString: message)
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.textColor = DesignTokens.label1
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [spinner, label])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: effect.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: effect.centerYAnchor),
+            stack.leadingAnchor.constraint(greaterThanOrEqualTo: effect.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: effect.trailingAnchor, constant: -14),
+        ])
+
+        let restOrigin = CGPoint(
+            x: visible.maxX - width - DesignTokens.Toast.screenMargin - m,
+            y: visible.minY + DesignTokens.Toast.screenMargin - m
+        )
+        panel.contentView = outer
+
+        let reduce = DesignTokens.Motion.reduceMotion
+        panel.setFrameOrigin(CGPoint(x: restOrigin.x, y: restOrigin.y - (reduce ? 0 : 10)))
+        panel.alphaValue = 0
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = DesignTokens.Motion.enterDuration
+            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+            panel.animator().alphaValue = 1
+            if !reduce { panel.animator().setFrameOrigin(restOrigin) }
+        }
+        current = panel
+
+        Log.event(.app, "toast.show", ["kind": "pending", "msg": message])
+    }
+
+    /// 兜底安全关闭当前展示中的 Toast（若导出取消或异常结束无 Toast 替换时收起）
+    static func dismissCurrent() {
+        dismissWork?.cancel()
+        dismissWork = nil
+        guard let panel = current else { return }
+        dismissImmediately(panel: panel)
+    }
+
     /// 取色完成反馈（功能 #3 一键取色闭环的收尾一拍）：色卡芯片 + 当前格式色值 + 右上角关闭钮 + 右滑移除
     static func showColorCopied(
         formatted: String,

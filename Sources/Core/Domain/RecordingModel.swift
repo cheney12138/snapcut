@@ -388,3 +388,201 @@ public enum RecordingGeometry {
         }
     }
 }
+
+// MARK: - 视频导出预设 / 参数 / 纯估算策略
+
+/// 预览导出画质预设（纯领域模型，决定最大边长、帧率上限与目标码率）
+public enum VideoExportPreset: String, CaseIterable, Codable, Sendable {
+    case original
+    case compact1080p
+    case mini720p
+
+    public var displayName: String {
+        switch self {
+        case .original: return "原画"
+        case .compact1080p: return "1080p 轻量"
+        case .mini720p: return "720p 极小"
+        }
+    }
+
+    public var shortTag: String {
+        switch self {
+        case .original: return "export"
+        case .compact1080p: return "1080p"
+        case .mini720p: return "720p"
+        }
+    }
+
+    public var maxLongEdge: Int? {
+        switch self {
+        case .original: return nil
+        case .compact1080p: return 1920
+        case .mini720p: return 1280
+        }
+    }
+
+    public var maxFPS: Int? {
+        switch self {
+        case .original: return nil
+        case .compact1080p: return 30
+        case .mini720p: return 30
+        }
+    }
+}
+
+/// 视频导出参数（压缩预设 + 倍速 + 是否移除音轨）
+public struct VideoExportOptions: Equatable, Codable, Sendable {
+    public var preset: VideoExportPreset
+    public var playbackRate: Double
+    public var stripAudio: Bool
+
+    public init(
+        preset: VideoExportPreset = .compact1080p,
+        playbackRate: Double = 1.0,
+        stripAudio: Bool = false
+    ) {
+        self.preset = preset
+        self.playbackRate = Self.clampRate(playbackRate)
+        self.stripAudio = stripAudio
+    }
+
+    public var effectivePlaybackRate: Double {
+        Self.clampRate(playbackRate)
+    }
+
+    public var hasSpeedChange: Bool {
+        abs(effectivePlaybackRate - 1.0) > 0.01
+    }
+
+    public var formattedRateTag: String {
+        let hundredths = Int((effectivePlaybackRate * 100).rounded())
+        if hundredths % 100 == 0 {
+            return "\(hundredths / 100)x"
+        }
+        if hundredths % 10 == 0 {
+            return "\(hundredths / 100).\((hundredths % 100) / 10)x"
+        }
+        return String(format: "%d.%02dx", hundredths / 100, hundredths % 100)
+    }
+
+    public var filenameSuffix: String {
+        var parts: [String] = []
+        if preset != .original {
+            parts.append(preset.shortTag)
+        }
+        if hasSpeedChange {
+            parts.append(formattedRateTag)
+        }
+        if stripAudio {
+            parts.append("muted")
+        }
+        if parts.isEmpty {
+            parts.append("export")
+        }
+        return "-" + parts.joined(separator: "-")
+    }
+
+    private static func clampRate(_ rate: Double) -> Double {
+        guard rate.isFinite else { return 1.0 }
+        return min(2.0, max(0.5, rate))
+    }
+}
+
+/// 视频导出几何、码率、时长与体积估算纯算法
+public enum VideoExportPolicy {
+    public static func targetSize(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        preset: VideoExportPreset
+    ) -> (width: Int, height: Int) {
+        let srcW = max(16, sourceWidth)
+        let srcH = max(16, sourceHeight)
+        var w = srcW
+        var h = srcH
+        if let limit = preset.maxLongEdge {
+            let longest = max(srcW, srcH)
+            if longest > limit {
+                let ratio = Double(limit) / Double(longest)
+                w = max(16, Int((Double(srcW) * ratio).rounded()))
+                h = max(16, Int((Double(srcH) * ratio).rounded()))
+            }
+        }
+        return (evenDown(w, min: 16), evenDown(h, min: 16))
+    }
+
+    public static func targetFPS(sourceFPS: Double, preset: VideoExportPreset) -> Int {
+        let base: Int
+        if sourceFPS.isFinite, sourceFPS > 0 {
+            base = min(60, max(15, Int(sourceFPS.rounded())))
+        } else {
+            base = 30
+        }
+        if let cap = preset.maxFPS {
+            return min(base, cap)
+        }
+        return base
+    }
+
+    public static func targetVideoBitRate(
+        width: Int,
+        height: Int,
+        fps: Int,
+        preset: VideoExportPreset
+    ) -> Int {
+        let pps = Double(max(1, width) * max(1, height) * max(1, fps))
+        switch preset {
+        case .original:
+            return min(24_000_000, max(4_000_000, Int(pps * 0.08)))
+        case .compact1080p:
+            return min(5_500_000, max(1_500_000, Int(pps * 0.045)))
+        case .mini720p:
+            return min(2_400_000, max(800_000, Int(pps * 0.032)))
+        }
+    }
+
+    public static func outputDuration(
+        sourceDuration: TimeInterval,
+        playbackRate: Double
+    ) -> TimeInterval {
+        guard sourceDuration.isFinite, sourceDuration > 0 else { return 0 }
+        let clampedRate = playbackRate.isFinite ? min(2.0, max(0.5, playbackRate)) : 1.0
+        return sourceDuration / clampedRate
+    }
+
+    public static func estimatedFileSizeBytes(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        sourceFPS: Double,
+        sourceDuration: TimeInterval,
+        options: VideoExportOptions,
+        hasAudio: Bool
+    ) -> Int64 {
+        let outDuration = outputDuration(
+            sourceDuration: sourceDuration,
+            playbackRate: options.effectivePlaybackRate
+        )
+        guard outDuration > 0 else { return 0 }
+        let size = targetSize(
+            sourceWidth: sourceWidth,
+            sourceHeight: sourceHeight,
+            preset: options.preset
+        )
+        let fps = targetFPS(sourceFPS: sourceFPS, preset: options.preset)
+        let videoBitRate = targetVideoBitRate(
+            width: size.width,
+            height: size.height,
+            fps: fps,
+            preset: options.preset
+        )
+        let audioBitRate = (!options.stripAudio && hasAudio) ? 128_000 : 0
+        let totalBitRate = Double(videoBitRate + audioBitRate)
+        let estimated = (totalBitRate * outDuration / 8.0) * 1.04
+        guard estimated.isFinite, estimated > 0 else { return 0 }
+        return max(0, Int64(estimated.rounded()))
+    }
+
+    private static func evenDown(_ value: Int, min minValue: Int) -> Int {
+        let clamped = max(minValue, value)
+        return clamped - (clamped % 2)
+    }
+}

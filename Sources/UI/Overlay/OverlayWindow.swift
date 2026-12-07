@@ -160,6 +160,10 @@ final class OverlayWindow: NSWindow {
         overlayView.setRecordingPaused(paused)
     }
 
+    func setRecordingDrawingMode(_ active: Bool) {
+        overlayView.setRecordingDrawingMode(active)
+    }
+
     func exitRecordingMode() {
         ignoresMouseEvents = false
         overlayView.exitRecordingMode()
@@ -272,6 +276,7 @@ final class OverlayView: NSView {
         case active(paused: Bool)
     }
     private var recordingMode: RecordingOverlayMode = .none
+    private var isRecordingDrawingMode = false
     private var recordingRectLocal: CGRect = .zero
     private var recordingBorderView: RecordingRegionBorderView?
 
@@ -437,6 +442,7 @@ final class OverlayView: NSView {
         recordingBorderView?.removeFromSuperview()
         recordingBorderView = nil
         recordingMode = .none
+        isRecordingDrawingMode = false
         recordingRectLocal = .zero
         phase = .waitingForDrag
         selectionLocal = .zero
@@ -545,6 +551,7 @@ final class OverlayView: NSView {
             height: globalRect.height
         )
         recordingMode = .preparing
+        isRecordingDrawingMode = false
         phase = .confirmed
         needsDisplay = true
     }
@@ -560,6 +567,7 @@ final class OverlayView: NSView {
             height: globalRect.height
         )
         recordingRectLocal = local
+        isRecordingDrawingMode = false
         recordingMode = .active(paused: paused)
         if recordingBorderView == nil {
             let border = RecordingRegionBorderView(frame: bounds)
@@ -568,18 +576,39 @@ final class OverlayView: NSView {
             recordingBorderView = border
         }
         recordingBorderView?.update(rect: local)
-        recordingBorderView?.setRecordingActive(paused)
+        updateRecordingBorderMode()
         needsDisplay = true
     }
 
     func setRecordingPaused(_ paused: Bool) {
         guard case .active = recordingMode else { return }
+        if paused {
+            isRecordingDrawingMode = false
+        }
         recordingMode = .active(paused: paused)
-        recordingBorderView?.setRecordingActive(paused)
+        updateRecordingBorderMode()
+    }
+
+    func setRecordingDrawingMode(_ active: Bool) {
+        guard case .active(let paused) = recordingMode else { return }
+        isRecordingDrawingMode = active && !paused
+        updateRecordingBorderMode()
+    }
+
+    private func updateRecordingBorderMode() {
+        guard case .active(let paused) = recordingMode else { return }
+        if paused {
+            recordingBorderView?.setBorderMode(.paused)
+        } else if isRecordingDrawingMode {
+            recordingBorderView?.setBorderMode(.annotating)
+        } else {
+            recordingBorderView?.setBorderMode(.recording)
+        }
     }
 
     func exitRecordingMode() {
         recordingMode = .none
+        isRecordingDrawingMode = false
         recordingRectLocal = .zero
         editGesture = .none
         hoverEdge = nil

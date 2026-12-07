@@ -162,6 +162,15 @@ final class StatusItemController: NSObject {
         self.historySpotlightItem = historySpotlightItem
         menu.addItem(historySpotlightItem)
 
+        let recordingsHistoryItem = NSMenuItem(
+            title: "录屏 / GIF 历史",
+            action: #selector(openRecordingsHistory(_:)),
+            keyEquivalent: ""
+        )
+        recordingsHistoryItem.image = Self.symbolIcon("play.rectangle.on.rectangle", accessibilityDescription: "录屏 / GIF 历史")
+        recordingsHistoryItem.target = self
+        menu.addItem(recordingsHistoryItem)
+
         let openExternalVideoItem = NSMenuItem(
             title: "打开视频裁剪 / 转 GIF…",
             action: #selector(openExternalVideo(_:)),
@@ -295,6 +304,11 @@ final class StatusItemController: NSObject {
     @objc private func openHistorySpotlight(_ sender: Any?) {
         Log.event(.tray, "tray.action", ["item": "historySpotlight"])
         coordinator?.toggleHistorySpotlight()
+    }
+
+    @objc private func openRecordingsHistory(_ sender: Any?) {
+        Log.event(.tray, "tray.action", ["item": "recordingsHistory"])
+        coordinator?.openRecordingsHistory()
     }
 
     @objc private func openExternalVideo(_ sender: Any?) {

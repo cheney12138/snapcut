@@ -58,6 +58,13 @@ public struct HistoryCaptureMetadata: Sendable {
     }
 }
 
+/// 历史条目媒体类型（向后兼容：旧版 index.json 缺此字段默认 `.image`）
+public enum HistoryMediaKind: String, Codable, Sendable {
+    case image
+    case video
+    case gif
+}
+
 /// 历史条目元数据（可持久化索引与跨会话搜索的纯领域模型）
 public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
     public let id: String
@@ -70,6 +77,17 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
     public var hasEditableAnnotations: Bool
     /// 星标置顶（v0.5 #9）：星标条目永久免于普通 LRU 淘汰，并在浏览态严格置顶
     public var isStarred: Bool = false
+    /// 媒体类型（截图 / MP4 录屏 / GIF 动图）
+    public var mediaKind: HistoryMediaKind = .image
+    /// 录屏 / GIF 在用户磁盘上的原文件路径（绝不拷贝原视频进 history 目录）
+    public var mediaFilePath: String? = nil
+    /// 媒体时长（秒）
+    public var mediaDuration: TimeInterval? = nil
+    /// 媒体文件体积（字节）
+    public var mediaFileSizeBytes: Int64? = nil
+
+    public var isMediaRecording: Bool { mediaKind != .image }
+    public var mediaFileURL: URL? { mediaFilePath.map { URL(fileURLWithPath: $0) } }
 
     public init(
         id: String,
@@ -80,7 +98,11 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         windowTitle: String? = nil,
         ocrText: String = "",
         hasEditableAnnotations: Bool = false,
-        isStarred: Bool = false
+        isStarred: Bool = false,
+        mediaKind: HistoryMediaKind = .image,
+        mediaFilePath: String? = nil,
+        mediaDuration: TimeInterval? = nil,
+        mediaFileSizeBytes: Int64? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -91,6 +113,10 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         self.ocrText = ocrText
         self.hasEditableAnnotations = hasEditableAnnotations
         self.isStarred = isStarred
+        self.mediaKind = mediaKind
+        self.mediaFilePath = mediaFilePath
+        self.mediaDuration = mediaDuration
+        self.mediaFileSizeBytes = mediaFileSizeBytes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -103,6 +129,10 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         case ocrText
         case hasEditableAnnotations
         case isStarred
+        case mediaKind
+        case mediaFilePath
+        case mediaDuration
+        case mediaFileSizeBytes
     }
 
     public init(from decoder: Decoder) throws {
@@ -117,6 +147,11 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
         // 旧版 index.json 无此字段：缺省即未星标（100% 向后兼容）
         isStarred = try container.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+        // 旧版 index.json 无媒体字段：缺省即普通截图（100% 向后兼容）
+        mediaKind = try container.decodeIfPresent(HistoryMediaKind.self, forKey: .mediaKind) ?? .image
+        mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
+        mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
+        mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
     }
 }
 
@@ -141,19 +176,27 @@ public struct HistorySearchMatch: Identifiable, Equatable, Sendable {
     }
 }
 
-/// 视觉记忆库结构化过滤条件（v0.5 #9：胶囊栏 + `@App` / `@star` 语法双轨合一）
+/// 视觉记忆库结构化过滤条件（v0.5 #9：胶囊栏 + `@App` / `@star` 语法双轨合一；M10 增加录屏过滤）
 public struct HistoryFilterCriteria: Equatable, Sendable {
-    /// 搜索框原始文本（可含 `@App` / `@star` / `@星标` 前缀 token）
+    /// 搜索框原始文本（可含 `@App` / `@star` / `@星标` / `@rec` / `@录屏` 前缀 token）
     public var query: String
     /// 胶囊栏「★ 星标」开关
     public var starredOnly: Bool
     /// 胶囊栏选中的精确来源 App（大小写不敏感全等匹配）
     public var sourceApp: String?
+    /// 胶囊栏「录屏」开关（仅看 MP4 录屏与 GIF 动图）
+    public var recordingsOnly: Bool
 
-    public init(query: String = "", starredOnly: Bool = false, sourceApp: String? = nil) {
+    public init(
+        query: String = "",
+        starredOnly: Bool = false,
+        sourceApp: String? = nil,
+        recordingsOnly: Bool = false
+    ) {
         self.query = query
         self.starredOnly = starredOnly
         self.sourceApp = sourceApp
+        self.recordingsOnly = recordingsOnly
     }
 }
 
@@ -190,6 +233,8 @@ public enum HistorySearch {
         let trimmed = criteria.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsed = parse(query: trimmed)
         let starredOnly = criteria.starredOnly || parsed.starredOnly
+        let recordingsOnly = criteria.recordingsOnly || parsed.recordingsOnly
+        let gifOnly = parsed.gifOnly
         let sourceApp = normalized(criteria.sourceApp)
         let appFilters = parsed.appFilters
         let plainWords = parsed.plainWords
@@ -205,6 +250,8 @@ public enum HistorySearch {
             for record in records where matchesFilters(
                 record,
                 starredOnly: starredOnly,
+                recordingsOnly: recordingsOnly,
+                gifOnly: gifOnly,
                 sourceApp: sourceApp,
                 appFilters: appFilters
             ) {
@@ -240,6 +287,8 @@ public enum HistorySearch {
             guard matchesFilters(
                 record,
                 starredOnly: starredOnly,
+                recordingsOnly: recordingsOnly,
+                gifOnly: gifOnly,
                 sourceApp: sourceApp,
                 appFilters: appFilters
             ) else { continue }
@@ -258,6 +307,19 @@ public enum HistorySearch {
                 comps.month ?? 0,
                 comps.day ?? 0
             )
+            let mediaFileName = record.mediaFileURL?.lastPathComponent
+            let mediaKeywords: [String] = {
+                guard record.isMediaRecording else { return [] }
+                var tags: [String] = record.mediaKind == .gif
+                    ? ["gif", "动图", "录屏"]
+                    : ["mp4", "video", "录屏", "视频"]
+                if let ext = record.mediaFileURL?.pathExtension.lowercased(),
+                   !ext.isEmpty,
+                   !tags.contains(ext) {
+                    tags.append(ext)
+                }
+                return tags
+            }()
 
             var allMatched = true
             var score = 0
@@ -267,25 +329,31 @@ public enum HistorySearch {
                 let hitOCR = record.ocrText.localizedCaseInsensitiveContains(token)
                 let hitApp = record.sourceApp?.localizedCaseInsensitiveContains(token) ?? false
                 let hitTitle = record.windowTitle?.localizedCaseInsensitiveContains(token) ?? false
+                let hitFileName = mediaFileName?.localizedCaseInsensitiveContains(token) ?? false
+                let hitMediaKeyword = mediaKeywords.contains { tag in
+                    tag.caseInsensitiveCompare(token) == .orderedSame
+                        || (token.count >= 2 && tag.localizedCaseInsensitiveContains(token))
+                }
                 let hitMeta = sizeText.localizedCaseInsensitiveContains(token)
                     || sizeCrossText.localizedCaseInsensitiveContains(token)
                     || dateFull.localizedCaseInsensitiveContains(token)
                     || dateShort.localizedCaseInsensitiveContains(token)
+                    || hitMediaKeyword
 
-                guard hitOCR || hitApp || hitTitle || hitMeta else {
+                guard hitOCR || hitApp || hitTitle || hitFileName || hitMeta else {
                     allMatched = false
                     break
                 }
 
                 if hitOCR { anyOCRHit = true; score += 20 }
                 if hitApp { score += 30 }
-                if hitTitle { score += 25 }
+                if hitTitle || hitFileName { score += 25 }
                 if hitMeta { score += 10 }
             }
 
             guard allMatched else { continue }
 
-            // 全串精确命中加分（sourceApp / windowTitle / ocrText）
+            // 全串精确命中加分（sourceApp / windowTitle / mediaFileName / ocrText）
             if let app = record.sourceApp {
                 if app.caseInsensitiveCompare(fullStringProbe) == .orderedSame {
                     score += 120
@@ -293,7 +361,10 @@ public enum HistorySearch {
                     score += 80
                 }
             }
-            if let title = record.windowTitle, title.localizedCaseInsensitiveContains(fullStringProbe) {
+            if let titleOrFile = record.windowTitle ?? mediaFileName,
+               titleOrFile.localizedCaseInsensitiveContains(fullStringProbe) {
+                score += 60
+            } else if let mediaFileName, mediaFileName.localizedCaseInsensitiveContains(fullStringProbe) {
                 score += 60
             }
             if record.ocrText.localizedCaseInsensitiveContains(fullStringProbe) {
@@ -306,6 +377,9 @@ public enum HistorySearch {
             } else if let title = record.windowTitle,
                       let titleSnippet = extractSnippet(from: title, terms: tokens) {
                 snippet = titleSnippet
+            } else if let mediaFileName,
+                      let fileSnippet = extractSnippet(from: mediaFileName, terms: tokens) {
+                snippet = fileSnippet
             } else if let app = record.sourceApp,
                       let appSnippet = extractSnippet(from: app, terms: tokens) {
                 snippet = appSnippet
@@ -366,12 +440,14 @@ public enum HistorySearch {
 
     // MARK: - 私有：`@token` 解析与结构化过滤
 
-    /// `@App` / `@star` 解析结果（纯内部形态，不外泄）
+    /// `@App` / `@star` / `@rec` 解析结果（纯内部形态，不外泄）
     private struct ParsedQuery {
         var starredOnly = false
+        var recordingsOnly = false
+        var gifOnly = false
         var appFilters: [String] = []
         var plainWords: [String] = []
-        var hasFilterTokens: Bool { starredOnly || !appFilters.isEmpty }
+        var hasFilterTokens: Bool { starredOnly || recordingsOnly || !appFilters.isEmpty }
     }
 
     private static func parse(query: String) -> ParsedQuery {
@@ -385,8 +461,14 @@ public enum HistorySearch {
             let name = raw.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
             // 裸 `@`（用户刚敲下还没输 App 名）忽略，不当作过滤词把结果清零
             guard !name.isEmpty else { continue }
-            if name.lowercased() == "star" || name == "星标" {
+            let lower = name.lowercased()
+            if lower == "star" || name == "星标" {
                 parsed.starredOnly = true
+            } else if lower == "rec" || name == "录屏" || lower == "video" {
+                parsed.recordingsOnly = true
+            } else if lower == "gif" {
+                parsed.recordingsOnly = true
+                parsed.gifOnly = true
             } else if !parsed.appFilters.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
                 parsed.appFilters.append(name)
             }
@@ -397,10 +479,14 @@ public enum HistorySearch {
     private static func matchesFilters(
         _ record: HistoryRecord,
         starredOnly: Bool,
+        recordingsOnly: Bool,
+        gifOnly: Bool,
         sourceApp: String?,
         appFilters: [String]
     ) -> Bool {
         if starredOnly, !record.isStarred { return false }
+        if recordingsOnly, !record.isMediaRecording { return false }
+        if gifOnly, record.mediaKind != .gif { return false }
         let recordApp = normalized(record.sourceApp)
         if let sourceApp {
             guard let recordApp, recordApp.caseInsensitiveCompare(sourceApp) == .orderedSame else {

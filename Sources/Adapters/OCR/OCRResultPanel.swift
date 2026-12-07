@@ -634,14 +634,14 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
                 self.textView.selectAll(nil)
                 return nil
             }
-            if event.modifierFlags.contains(.command),
-               event.charactersIgnoringModifiers?.lowercased() == "c" {
+            if mods == .command,
+               (Int(event.keyCode) == kVK_ANSI_C || event.charactersIgnoringModifiers?.lowercased() == "c") {
                 self.copyCurrentSelectionOrAll(closeAfter: false)
                 return nil
             }
             // ⌘M：仅在存在语义结构时于「排版 ↔ Markdown」间切换
-            if event.modifierFlags.contains(.command),
-               event.charactersIgnoringModifiers?.lowercased() == "m",
+            if mods == .command,
+               (Int(event.keyCode) == kVK_ANSI_M || event.charactersIgnoringModifiers?.lowercased() == "m"),
                self.hasRichDocument {
                 self.toggleMode()
                 return nil
@@ -662,7 +662,11 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
 
     @objc private func copyAndClose() {
         guard !isTextEmpty else {
-            close()
+            if let qrPayload = primaryQR?.payload, !qrPayload.isEmpty {
+                copyText(qrPayload, closeAfter: true, scope: "qr")
+            } else {
+                close()
+            }
             return
         }
         if hasRichDocument {

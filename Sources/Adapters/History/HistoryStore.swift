@@ -17,6 +17,26 @@ private enum HistoryPaths {
         directory.appendingPathComponent("\(id).png")
     }
 
+    static func mediaThumbnailURL(for id: String) -> URL {
+        directory.appendingPathComponent("\(id).jpg")
+    }
+
+    static func thumbnailStorageURL(for id: String, mediaKind: HistoryMediaKind) -> URL {
+        mediaKind == .image ? imageURL(for: id) : mediaThumbnailURL(for: id)
+    }
+
+    static func resolvedThumbnailURL(for id: String) -> URL? {
+        let jpg = mediaThumbnailURL(for: id)
+        if FileManager.default.fileExists(atPath: jpg.path) {
+            return jpg
+        }
+        let png = imageURL(for: id)
+        if FileManager.default.fileExists(atPath: png.path) {
+            return png
+        }
+        return nil
+    }
+
     static func baseImageURL(for id: String) -> URL {
         directory.appendingPathComponent("\(id).base.png")
     }
@@ -38,6 +58,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
     var ocrText: String
     var hasEditableAnnotations: Bool
     var isStarred: Bool
+    var mediaKind: HistoryMediaKind
+    var mediaFilePath: String?
+    var mediaDuration: TimeInterval?
+    var mediaFileSizeBytes: Int64?
 
     init(
         id: String,
@@ -48,7 +72,11 @@ private struct HistoryIndexEntry: Codable, Sendable {
         windowTitle: String? = nil,
         ocrText: String = "",
         hasEditableAnnotations: Bool = false,
-        isStarred: Bool = false
+        isStarred: Bool = false,
+        mediaKind: HistoryMediaKind = .image,
+        mediaFilePath: String? = nil,
+        mediaDuration: TimeInterval? = nil,
+        mediaFileSizeBytes: Int64? = nil
     ) {
         self.id = id
         self.date = date
@@ -59,6 +87,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
         self.ocrText = ocrText
         self.hasEditableAnnotations = hasEditableAnnotations
         self.isStarred = isStarred
+        self.mediaKind = mediaKind
+        self.mediaFilePath = mediaFilePath
+        self.mediaDuration = mediaDuration
+        self.mediaFileSizeBytes = mediaFileSizeBytes
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -71,6 +103,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
         case ocrText
         case hasEditableAnnotations
         case isStarred
+        case mediaKind
+        case mediaFilePath
+        case mediaDuration
+        case mediaFileSizeBytes
     }
 
     init(from decoder: Decoder) throws {
@@ -85,10 +121,15 @@ private struct HistoryIndexEntry: Codable, Sendable {
         hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
         // 旧版 index.json 无此字段：缺省即未星标
         isStarred = try container.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+        // 旧版 index.json 无媒体字段：缺省即普通截图
+        mediaKind = try container.decodeIfPresent(HistoryMediaKind.self, forKey: .mediaKind) ?? .image
+        mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
+        mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
+        mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
     }
 
     var pixelSize: CGSize { CGSize(width: width, height: height) }
-    var fileURL: URL { HistoryPaths.imageURL(for: id) }
+    var fileURL: URL { HistoryPaths.thumbnailStorageURL(for: id, mediaKind: mediaKind) }
 }
 
 /// 历史记录（docs/03 §10 + v0.3 M2 视觉记忆库）：
@@ -109,15 +150,19 @@ final class HistoryStore {
 
     struct Item: Identifiable, Sendable {
         let id: String
-        let date: Date
-        let pixelSize: CGSize
-        let url: URL
+        var date: Date
+        var pixelSize: CGSize
+        var url: URL
         var sourceApp: String? = nil
         var windowTitle: String? = nil
         var ocrText: String = ""
         var hasEditableAnnotations: Bool = false
         /// 星标置顶：星标条目免于普通 LRU 淘汰（index.json 兼容旧版缺字段）
         var isStarred: Bool = false
+        var mediaKind: HistoryMediaKind = .image
+        var mediaFilePath: String? = nil
+        var mediaDuration: TimeInterval? = nil
+        var mediaFileSizeBytes: Int64? = nil
 
         var record: HistoryRecord {
             HistoryRecord(
@@ -129,7 +174,11 @@ final class HistoryStore {
                 windowTitle: windowTitle,
                 ocrText: ocrText,
                 hasEditableAnnotations: hasEditableAnnotations,
-                isStarred: isStarred
+                isStarred: isStarred,
+                mediaKind: mediaKind,
+                mediaFilePath: mediaFilePath,
+                mediaDuration: mediaDuration,
+                mediaFileSizeBytes: mediaFileSizeBytes
             )
         }
     }
@@ -164,6 +213,7 @@ final class HistoryStore {
 
     /// 缩略图缓存（key = id#maxSize）
     private let thumbnailCache = NSCache<NSString, NSImage>()
+    private var cachedThumbnailKeysByID: [String: Set<NSString>] = [:]
 
     /// index.json 后台写回的串行链（后一次写等前一次完成，快照永不乱序）
     private var indexWriteTask: Task<Void, Never>?
@@ -181,10 +231,13 @@ final class HistoryStore {
         thumbnailCache.countLimit = max(1, maxItems * 2)
         if let entries = Self.readIndexEntries() {
             // 索引可用：同步读保证 items() 首次调用即有数据；
-            // png 已被用户手动删掉的条目直接丢弃并回写索引；
+            // 普通截图 png 已被用户手动删掉的条目直接丢弃并回写索引；
+            // 录屏/GIF 条目原文件在外部路径，保留索引由 UI 优雅处理失效状态；
             // sidecar 被删的条目自动修正 hasEditableAnnotations
             var needsPersist = false
-            let valid = entries.filter { FileManager.default.fileExists(atPath: $0.fileURL.path) }
+            let valid = entries.filter { entry in
+                entry.mediaKind != .image || FileManager.default.fileExists(atPath: HistoryPaths.imageURL(for: entry.id).path)
+            }
             if valid.count != entries.count { needsPersist = true }
 
             itemsCache = valid.map { entry in
@@ -287,6 +340,73 @@ final class HistoryStore {
         }
     }
 
+    /// 记录一张录屏 / GIF 产物（仅写轻量首帧 JPEG 缩略图与磁盘原文件路径，绝不拷贝原视频）
+    func recordMedia(_ result: RecordingResult, sourceApp: String?) {
+        let standardizedPath = result.fileURL.standardizedFileURL.path
+        let existingID = itemsCache.first(where: { item in
+            guard let path = item.mediaFilePath else { return false }
+            return URL(fileURLWithPath: path).standardizedFileURL.path == standardizedPath
+        })?.id
+        let date = Date()
+        let id = existingID ?? Self.makeID(date: date)
+        let mediaKind: HistoryMediaKind = result.format == .gif ? .gif : .video
+        let cleanSourceApp = Self.normalizedOptionalText(sourceApp)
+        let windowTitle = Self.normalizedOptionalText(result.fileURL.lastPathComponent)
+        let width = max(0, result.pixelWidth)
+        let height = max(0, result.pixelHeight)
+        let duration = result.duration
+        let fileSizeBytes = result.fileSizeBytes
+        let thumbnail = result.thumbnail
+        let thumbURL = HistoryPaths.mediaThumbnailURL(for: id)
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var thumbBytes = 0
+            if let thumbnail,
+               let jpegData = Self.encodeMediaThumbnailJPEG(thumbnail, maxLongEdge: 640, quality: 0.78) {
+                do {
+                    try FileManager.default.createDirectory(
+                        at: HistoryPaths.directory, withIntermediateDirectories: true)
+                    try jpegData.write(to: thumbURL, options: .atomic)
+                    thumbBytes = jpegData.count
+                } catch {
+                    Log.error(.history, "history.media.thumb_write_fail", [
+                        "id": id, "err": error.localizedDescription,
+                    ])
+                }
+            }
+
+            await self?.commitMedia(
+                id: id,
+                date: date,
+                width: width,
+                height: height,
+                mediaKind: mediaKind,
+                mediaFilePath: standardizedPath,
+                mediaDuration: duration,
+                mediaFileSizeBytes: fileSizeBytes,
+                thumbBytes: thumbBytes,
+                sourceApp: cleanSourceApp,
+                windowTitle: windowTitle
+            )
+        }
+    }
+
+    /// 按媒体文件路径移除历史索引（用户在通知/预览窗点击「丢弃」时同步清理，绝不删外部原文件）
+    func removeMediaRecord(forFileURL url: URL) {
+        let targetPath = url.standardizedFileURL.path
+        let matchingIDs = itemsCache
+            .filter { item in
+                guard let path = item.mediaFilePath else { return false }
+                return URL(fileURLWithPath: path).standardizedFileURL.path == targetPath
+            }
+            .map(\.id)
+        guard !matchingIDs.isEmpty else { return }
+        for id in matchingIDs {
+            _ = delete(id: id)
+        }
+        Log.event(.history, "history.media.removed_by_url", ["count": "\(matchingIDs.count)"])
+    }
+
     /// 当前历史（新 → 旧）
     func items() -> [Item] {
         itemsCache
@@ -345,11 +465,19 @@ final class HistoryStore {
         onItemsChanged?()
     }
 
-    /// 从 `<id>.png` 解码完整原图
+    /// 从 `<id>.png`（或录屏缩略图 `<id>.jpg`）解码完整图
     func loadFullImage(for id: String) -> CGImage? {
-        let url = HistoryPaths.imageURL(for: id)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        guard let image = Self.decodeCGImage(at: url) else {
+        let pngURL = HistoryPaths.imageURL(for: id)
+        if FileManager.default.fileExists(atPath: pngURL.path) {
+            guard let image = Self.decodeCGImage(at: pngURL) else {
+                Log.error(.history, "history.load_image.fail", ["id": id])
+                return nil
+            }
+            return image
+        }
+        let jpgURL = HistoryPaths.mediaThumbnailURL(for: id)
+        guard FileManager.default.fileExists(atPath: jpgURL.path) else { return nil }
+        guard let image = Self.decodeCGImage(at: jpgURL) else {
             Log.error(.history, "history.load_image.fail", ["id": id])
             return nil
         }
@@ -381,8 +509,16 @@ final class HistoryStore {
         return (baseImage, payload)
     }
 
-    /// 把指定历史条目复制到系统剪贴板（PNG + TIFF 双表示，对齐 ClipboardWriter）
+    /// 把指定历史条目复制到系统剪贴板（截图为 PNG+TIFF，录屏/GIF 为文件引用）
     func copyToPasteboard(_ item: Item) -> Bool {
+        if item.mediaKind != .image {
+            guard let path = item.mediaFilePath,
+                  FileManager.default.fileExists(atPath: path) else {
+                Log.error(.history, "history.copy.media_missing", ["id": item.id])
+                return false
+            }
+            return ClipboardWriter.writeFileURL(URL(fileURLWithPath: path))
+        }
         guard let pngData = try? Data(contentsOf: item.url),
               let rep = NSBitmapImageRep(data: pngData) else {
             Log.error(.history, "history.copy.read_fail", ["id": item.id])
@@ -470,9 +606,11 @@ final class HistoryStore {
         prewarmTask?.cancel()
         prewarmTask = nil
         var urls: [URL] = []
-        urls.reserveCapacity(removedItems.count * 3)
+        urls.reserveCapacity(removedItems.count * 5)
         for item in removedItems {
             urls.append(item.url)
+            urls.append(HistoryPaths.imageURL(for: item.id))
+            urls.append(HistoryPaths.mediaThumbnailURL(for: item.id))
             urls.append(HistoryPaths.baseImageURL(for: item.id))
             urls.append(HistoryPaths.annotationsURL(for: item.id))
         }
@@ -509,6 +647,8 @@ final class HistoryStore {
         onItemsChanged?()
         deleteFiles([
             item.url,
+            HistoryPaths.imageURL(for: id),
+            HistoryPaths.mediaThumbnailURL(for: id),
             HistoryPaths.baseImageURL(for: id),
             HistoryPaths.annotationsURL(for: id),
         ])
@@ -535,9 +675,11 @@ final class HistoryStore {
         itemsCache.removeAll { expiredIDs.contains($0.id) }
 
         var urls: [URL] = []
-        urls.reserveCapacity(removedItems.count * 3)
+        urls.reserveCapacity(removedItems.count * 5)
         for item in removedItems {
             urls.append(item.url)
+            urls.append(HistoryPaths.imageURL(for: item.id))
+            urls.append(HistoryPaths.mediaThumbnailURL(for: item.id))
             urls.append(HistoryPaths.baseImageURL(for: item.id))
             urls.append(HistoryPaths.annotationsURL(for: item.id))
         }
@@ -571,16 +713,19 @@ final class HistoryStore {
         let key = Self.thumbnailCacheKey(id: id, maxSize: maxSize)
         if let cached = thumbnailCache.object(forKey: key) { return cached }
 
-        guard let decoded = Self.decodeThumbnailCGImage(
-            url: HistoryPaths.imageURL(for: id),
-            pixelSize: pixelSize,
-            maxSize: maxSize
-        ) else {
-            Log.error(.history, "history.thumb.fail", ["id": id])
+        guard let url = HistoryPaths.resolvedThumbnailURL(for: id),
+              let decoded = Self.decodeThumbnailCGImage(
+                url: url,
+                pixelSize: pixelSize,
+                maxSize: maxSize
+              ) else {
+            if item(for: id)?.mediaKind == .image {
+                Log.error(.history, "history.thumb.fail", ["id": id])
+            }
             return nil
         }
         let image = NSImage(cgImage: decoded.cgImage, size: decoded.targetSize)
-        thumbnailCache.setObject(image, forKey: key)
+        storeCachedThumbnail(image, forID: id, key: key)
         return image
     }
 
@@ -595,11 +740,13 @@ final class HistoryStore {
         if let cached = cachedThumbnail(forRecordID: id, maxSize: maxSize) { return cached }
 
         guard let decoded = await Self.decodeThumbnailOffMain(
-            url: HistoryPaths.imageURL(for: id),
+            id: id,
             pixelSize: pixelSize,
             maxSize: maxSize
         ) else {
-            Log.error(.history, "history.thumb.fail", ["id": id, "async": "1"])
+            if item(for: id)?.mediaKind == .image {
+                Log.error(.history, "history.thumb.fail", ["id": id, "async": "1"])
+            }
             return nil
         }
         guard !Task.isCancelled else { return nil }
@@ -607,7 +754,7 @@ final class HistoryStore {
         if let existing = cachedThumbnail(forRecordID: id, maxSize: maxSize) { return existing }
 
         let image = NSImage(cgImage: decoded.cgImage, size: decoded.targetSize)
-        thumbnailCache.setObject(image, forKey: Self.thumbnailCacheKey(id: id, maxSize: maxSize))
+        storeCachedThumbnail(image, forID: id, key: Self.thumbnailCacheKey(id: id, maxSize: maxSize))
         return image
     }
 
@@ -640,16 +787,17 @@ final class HistoryStore {
                 if Task.isCancelled { break }
             }
             guard let decoded = await Self.decodeThumbnailOffMain(
-                url: HistoryPaths.imageURL(for: candidate.id),
+                id: candidate.id,
                 pixelSize: candidate.pixelSize,
                 maxSize: maxSize
             ) else { continue }
             guard !Task.isCancelled else { break }
 
             let image = NSImage(cgImage: decoded.cgImage, size: decoded.targetSize)
-            thumbnailCache.setObject(
+            storeCachedThumbnail(
                 image,
-                forKey: Self.thumbnailCacheKey(id: candidate.id, maxSize: maxSize)
+                forID: candidate.id,
+                key: Self.thumbnailCacheKey(id: candidate.id, maxSize: maxSize)
             )
             await Task.yield()
         }
@@ -657,13 +805,13 @@ final class HistoryStore {
         if !Task.isCancelled { prewarmTask = nil }
     }
 
-    /// 启动后低优先级懒补齐尚未有 OCR 文本的存量记录（逐条串行、间隔 150ms、可中途取消）
+    /// 启动后低优先级懒补齐尚未有 OCR 文本的存量记录（逐条串行、间隔 150ms、可中途取消；跳过录屏/GIF）
     func backfillMissingOCRIfNeeded() {
         guard autoIndexOCREnabled, let recognizer = textRecognizer else { return }
         guard backfillTask == nil else { return }
 
         let candidateIDs = itemsCache
-            .filter { $0.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .filter { $0.mediaKind == .image && $0.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .map(\.id)
         guard !candidateIDs.isEmpty else { return }
 
@@ -694,7 +842,8 @@ final class HistoryStore {
 
                 let stillNeedsOCR = await MainActor.run {
                     guard self.autoIndexOCREnabled,
-                          let item = self.itemsCache.first(where: { $0.id == id }) else {
+                          let item = self.itemsCache.first(where: { $0.id == id }),
+                          item.mediaKind == .image else {
                         return false
                     }
                     return item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -721,6 +870,99 @@ final class HistoryStore {
     }
 
     // MARK: - 私有：索引状态维护（MainActor）
+
+    /// 录屏 / GIF 缩略图写入成功后并入内存索引（同路径原地覆盖，不重复入库，不跑 OCR）
+    private func commitMedia(
+        id: String,
+        date: Date,
+        width: Int,
+        height: Int,
+        mediaKind: HistoryMediaKind,
+        mediaFilePath: String,
+        mediaDuration: TimeInterval,
+        mediaFileSizeBytes: Int64,
+        thumbBytes: Int,
+        sourceApp: String?,
+        windowTitle: String?
+    ) {
+        let thumbURL = HistoryPaths.mediaThumbnailURL(for: id)
+        let pixelSize = CGSize(width: CGFloat(width), height: CGFloat(height))
+
+        if let idx = itemsCache.firstIndex(where: { item in
+            if item.id == id { return true }
+            guard let existingPath = item.mediaFilePath else { return false }
+            return URL(fileURLWithPath: existingPath).standardizedFileURL.path == mediaFilePath
+        }) {
+            let existingID = itemsCache[idx].id
+            invalidateCachedThumbnails(forID: existingID)
+            itemsCache[idx].date = date
+            itemsCache[idx].pixelSize = pixelSize
+            itemsCache[idx].url = thumbURL
+            itemsCache[idx].mediaKind = mediaKind
+            itemsCache[idx].mediaFilePath = mediaFilePath
+            itemsCache[idx].mediaDuration = mediaDuration
+            itemsCache[idx].mediaFileSizeBytes = mediaFileSizeBytes
+            if let sourceApp {
+                itemsCache[idx].sourceApp = sourceApp
+            }
+            if let windowTitle {
+                itemsCache[idx].windowTitle = windowTitle
+            }
+            itemsCache.sort { $0.date > $1.date }
+        } else {
+            let item = Item(
+                id: id,
+                date: date,
+                pixelSize: pixelSize,
+                url: thumbURL,
+                sourceApp: sourceApp,
+                windowTitle: windowTitle,
+                ocrText: "",
+                hasEditableAnnotations: false,
+                isStarred: false,
+                mediaKind: mediaKind,
+                mediaFilePath: mediaFilePath,
+                mediaDuration: mediaDuration,
+                mediaFileSizeBytes: mediaFileSizeBytes
+            )
+            itemsCache.insert(item, at: 0)
+            itemsCache.sort { $0.date > $1.date }
+        }
+
+        let evicted = pruneIfNeeded()
+        let evictedSidecars = pruneEditableSidecarsIfNeeded()
+        Log.event(.history, "history.media.record", [
+            "id": id,
+            "kind": mediaKind.rawValue,
+            "count": "\(itemsCache.count)",
+            "thumbBytes": "\(thumbBytes)",
+            "mediaBytes": "\(mediaFileSizeBytes)",
+        ])
+        if !evicted.isEmpty {
+            Log.event(.history, "history.pruned", ["removed": "\(evicted.count)"])
+        }
+        if !evictedSidecars.isEmpty {
+            Log.event(.history, "history.sidecar.pruned", ["removed": "\(evictedSidecars.count)"])
+        }
+        deleteFiles(evicted + evictedSidecars)
+        persistIndex()
+        onItemsChanged?()
+        pruneExpiredIfNeeded()
+    }
+
+    private func storeCachedThumbnail(_ image: NSImage, forID id: String, key: NSString) {
+        thumbnailCache.setObject(image, forKey: key)
+        var keys = cachedThumbnailKeysByID[id] ?? []
+        keys.insert(key)
+        cachedThumbnailKeysByID[id] = keys
+    }
+
+    private func invalidateCachedThumbnails(forID id: String) {
+        guard let keys = cachedThumbnailKeysByID.removeValue(forKey: id) else { return }
+        for key in keys {
+            thumbnailCache.removeObject(forKey: key)
+        }
+    }
 
     /// 落盘成功后并入内存索引（后台任务完成顺序不定，按时间排序兜底）
     private func commit(
@@ -824,9 +1066,10 @@ final class HistoryStore {
         let evictedIDs = Set(evictedRecords.map(\.id))
         itemsCache.removeAll { evictedIDs.contains($0.id) }
         var evicted: [URL] = []
-        evicted.reserveCapacity(evictedRecords.count * 3)
+        evicted.reserveCapacity(evictedRecords.count * 4)
         for record in evictedRecords {
             evicted.append(HistoryPaths.imageURL(for: record.id))
+            evicted.append(HistoryPaths.mediaThumbnailURL(for: record.id))
             evicted.append(HistoryPaths.baseImageURL(for: record.id))
             evicted.append(HistoryPaths.annotationsURL(for: record.id))
         }
@@ -873,7 +1116,11 @@ final class HistoryStore {
                 windowTitle: $0.windowTitle,
                 ocrText: $0.ocrText,
                 hasEditableAnnotations: $0.hasEditableAnnotations,
-                isStarred: $0.isStarred
+                isStarred: $0.isStarred,
+                mediaKind: $0.mediaKind,
+                mediaFilePath: $0.mediaFilePath,
+                mediaDuration: $0.mediaDuration,
+                mediaFileSizeBytes: $0.mediaFileSizeBytes
             )
         }
         let previous = indexWriteTask
@@ -910,7 +1157,11 @@ final class HistoryStore {
             windowTitle: entry.windowTitle,
             ocrText: entry.ocrText,
             hasEditableAnnotations: entry.hasEditableAnnotations,
-            isStarred: entry.isStarred
+            isStarred: entry.isStarred,
+            mediaKind: entry.mediaKind,
+            mediaFilePath: entry.mediaFilePath,
+            mediaDuration: entry.mediaDuration,
+            mediaFileSizeBytes: entry.mediaFileSizeBytes
         )
     }
 
@@ -1013,12 +1264,13 @@ final class HistoryStore {
 
     /// 把上面的同步解码丢到 detached 任务里执行（调用方保持在 MainActor）
     private nonisolated static func decodeThumbnailOffMain(
-        url: URL,
+        id: String,
         pixelSize: CGSize,
         maxSize: CGFloat
     ) async -> (cgImage: CGImage, targetSize: NSSize)? {
         await Task.detached(priority: .userInitiated) {
-            decodeThumbnailCGImage(url: url, pixelSize: pixelSize, maxSize: maxSize)
+            guard let url = HistoryPaths.resolvedThumbnailURL(for: id) else { return nil }
+            return decodeThumbnailCGImage(url: url, pixelSize: pixelSize, maxSize: maxSize)
         }.value
     }
 
@@ -1103,6 +1355,62 @@ final class HistoryStore {
         CGImageDestinationAddImage(destination, image, props as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return out as Data
+    }
+
+    /// 录屏首帧缩略图：等比压到长边 `<= 640px` 并编码为轻量 JPEG（绝不把大视频拷进 history 目录）
+    private nonisolated static func encodeMediaThumbnailJPEG(
+        _ image: CGImage,
+        maxLongEdge: CGFloat = 640,
+        quality: CGFloat = 0.78
+    ) -> Data? {
+        let targetImage = downscaledCGImage(image, maxLongEdge: maxLongEdge) ?? image
+        let out = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            out, UTType.jpeg.identifier as CFString, 1, nil
+        ) else { return nil }
+        let props: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+        ]
+        CGImageDestinationAddImage(destination, targetImage, props as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return out as Data
+    }
+
+    private nonisolated static func downscaledCGImage(_ image: CGImage, maxLongEdge: CGFloat) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let limit = max(64, Int(maxLongEdge.rounded()))
+        let longest = max(width, height)
+        guard longest > limit else { return image }
+
+        let ratio = CGFloat(limit) / CGFloat(longest)
+        let targetW = max(1, Int((CGFloat(width) * ratio).rounded()))
+        let targetH = max(1, Int((CGFloat(height) * ratio).rounded()))
+
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ) ?? CGContext(
+            data: nil,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+        return ctx.makeImage()
     }
 
     private static func preferredRetinaDPI(forCanvasWidth canvasWidth: CGFloat?, pixelWidth: Int) -> CGFloat {

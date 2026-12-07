@@ -137,6 +137,27 @@ enum OptimizedGIFEncoder: Sendable {
 
         var deduplicatedFrameCount: Int { dedupedFrames.count }
 
+        /// 2× 均匀抽稀：每 2 帧合并为第 1 帧并累加第 2 帧的 `delay`，
+        /// 保持总时长与首尾完整，同时将内存占用减半（防超长动态 GIF 录制 OOM）
+        mutating func thinByHalf() {
+            guard dedupedFrames.count >= 2 else { return }
+            var thinned = [RawFrame]()
+            thinned.reserveCapacity((dedupedFrames.count + 1) / 2)
+            var index = 0
+            while index < dedupedFrames.count {
+                var kept = dedupedFrames[index]
+                if index + 1 < dedupedFrames.count {
+                    kept.delay = min(
+                        OptimizedGIFEncoder.maxFrameDelay,
+                        kept.delay + dedupedFrames[index + 1].delay
+                    )
+                }
+                thinned.append(kept)
+                index += 2
+            }
+            dedupedFrames = thinned
+        }
+
         /// 执行全局调色板量化、脏矩形透明差分与 LZW 编码落盘
         func finalize(
             to url: URL,
@@ -173,11 +194,12 @@ enum OptimizedGIFEncoder: Sendable {
 
             // 步骤 3 & 4：脏矩形透明差分 + LZW 编码
             let pixelCount = width * height
+            let canvasOrder = dedupedFrames[0].channelOrder
+            let (canvasROff, canvasGOff, canvasBOff) = OptimizedGIFEncoder.channelOffsets(for: canvasOrder)
             var prevIndexed = [UInt8](repeating: 0, count: pixelCount)
-            var prevRGB = [UInt8](repeating: 0, count: pixelCount * 3)
+            var prevRGBA = [UInt8](repeating: 0, count: pixelCount * 4)
             var scratchIndices = [UInt8](repeating: 0, count: pixelCount)
-            var subPixels = [UInt8]()
-            subPixels.reserveCapacity(pixelCount)
+            var subPixels = [UInt8](repeating: 0, count: pixelCount)
             var lzw = LZWCompressor()
 
             var pendingFrameBytes: [UInt8]?
@@ -187,23 +209,44 @@ enum OptimizedGIFEncoder: Sendable {
             for frameIdx in 0..<dedupedCount {
                 try Task.checkCancellation()
                 let frame = dedupedFrames[frameIdx]
-                let (rOff, gOff, bOff) = OptimizedGIFEncoder.channelOffsets(for: frame.channelOrder)
 
                 if frameIdx == 0 {
                     // 第 0 帧：全画布编码，transparent = 0
-                    frame.rgba.withUnsafeBufferPointer { src in
-                        for p in 0..<pixelCount {
-                            let base = p * 4
-                            let r = src[base + rOff]
-                            let g = src[base + gOff]
-                            let b = src[base + bOff]
-                            let idx = lut.index(r: r, g: g, b: b)
-                            scratchIndices[p] = idx
-                            prevIndexed[p] = idx
-                            let rgbBase = p * 3
-                            prevRGB[rgbBase] = r
-                            prevRGB[rgbBase + 1] = g
-                            prevRGB[rgbBase + 2] = b
+                    frame.rgba.withUnsafeBufferPointer { srcBuf in
+                        scratchIndices.withUnsafeMutableBufferPointer { scratchBuf in
+                            prevIndexed.withUnsafeMutableBufferPointer { prevIdxBuf in
+                                prevRGBA.withUnsafeMutableBufferPointer { prevRGBABuf in
+                                    lut.withUnsafeLUTPointers { palPtr, palCount, lutPtr in
+                                        let srcBase = srcBuf.baseAddress!
+                                        let scratchBase = scratchBuf.baseAddress!
+                                        let prevIdxBase = prevIdxBuf.baseAddress!
+                                        let prevRGBABase = prevRGBABuf.baseAddress!
+
+                                        memcpy(prevRGBABase, srcBase, pixelCount * 4)
+
+                                        var byteIdx = 0
+                                        for p in 0..<pixelCount {
+                                            let r = srcBase[byteIdx + canvasROff]
+                                            let g = srcBase[byteIdx + canvasGOff]
+                                            let b = srcBase[byteIdx + canvasBOff]
+                                            byteIdx += 4
+
+                                            let bucket = (Int(r >> 3) << 10) | (Int(g >> 3) << 5) | Int(b >> 3)
+                                            var idx = lutPtr[bucket]
+                                            if idx == OptimizedGIFEncoder.transparentIndex {
+                                                idx = PaletteLUT.computeAndCache(
+                                                    bucket: bucket,
+                                                    paletteRGB: palPtr,
+                                                    paletteCount: palCount,
+                                                    table: lutPtr
+                                                )
+                                            }
+                                            scratchBase[p] = idx
+                                            prevIdxBase[p] = idx
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -224,48 +267,162 @@ enum OptimizedGIFEncoder: Sendable {
                     pendingFrameBytes = encoded
                     pendingDelay = frame.delay
                 } else {
-                    // 第 k >= 1 帧：计算变化像素最小外接矩形并过滤轻微压缩噪点
+                    // 第 k >= 1 帧：预填透明索引 + UInt64 双像素静止跳过 + 脏矩形定位
                     var minX = width
                     var minY = height
                     var maxX = -1
                     var maxY = -1
 
-                    frame.rgba.withUnsafeBufferPointer { src in
-                        for y in 0..<height {
-                            let rowStart = y * width
-                            for x in 0..<width {
-                                let p = rowStart + x
-                                let base = p * 4
-                                let r = src[base + rOff]
-                                let g = src[base + gOff]
-                                let b = src[base + bOff]
-                                let curIdx = lut.index(r: r, g: g, b: b)
+                    let sameOrder = frame.channelOrder == canvasOrder
+                    let (srcROff, srcGOff, srcBOff) = OptimizedGIFEncoder.channelOffsets(for: frame.channelOrder)
 
-                                if curIdx == prevIndexed[p] {
-                                    scratchIndices[p] = OptimizedGIFEncoder.transparentIndex
-                                    continue
+                    frame.rgba.withUnsafeBufferPointer { srcBuf in
+                        scratchIndices.withUnsafeMutableBufferPointer { scratchBuf in
+                            prevIndexed.withUnsafeMutableBufferPointer { prevIdxBuf in
+                                prevRGBA.withUnsafeMutableBufferPointer { prevRGBABuf in
+                                    lut.withUnsafeLUTPointers { palPtr, palCount, lutPtr in
+                                        let srcBase = srcBuf.baseAddress!
+                                        let scratchBase = scratchBuf.baseAddress!
+                                        let prevIdxBase = prevIdxBuf.baseAddress!
+                                        let prevRGBABase = prevRGBABuf.baseAddress!
+                                        let srcRaw = UnsafeRawPointer(srcBase)
+                                        let prevRaw = UnsafeRawPointer(prevRGBABase)
+
+                                        memset(scratchBase, Int32(OptimizedGIFEncoder.transparentIndex), pixelCount)
+
+                                        let pairLimit = width - 1
+                                        let rowBytes = width * 4
+
+                                        if sameOrder {
+                                            for y in 0..<height {
+                                                let rowPixelStart = y * width
+                                                let rowByteStart = y * rowBytes
+                                                var x = 0
+                                                var byteOffset = rowByteStart
+
+                                                while x < width {
+                                                    if x < pairLimit {
+                                                        if srcRaw.loadUnaligned(fromByteOffset: byteOffset, as: UInt64.self)
+                                                            == prevRaw.loadUnaligned(fromByteOffset: byteOffset, as: UInt64.self) {
+                                                            x += 2
+                                                            byteOffset += 8
+                                                            continue
+                                                        }
+                                                    }
+
+                                                    if srcRaw.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self)
+                                                        == prevRaw.loadUnaligned(fromByteOffset: byteOffset, as: UInt32.self) {
+                                                        x += 1
+                                                        byteOffset += 4
+                                                        continue
+                                                    }
+
+                                                    let r = srcBase[byteOffset + canvasROff]
+                                                    let g = srcBase[byteOffset + canvasGOff]
+                                                    let b = srcBase[byteOffset + canvasBOff]
+                                                    let pr = prevRGBABase[byteOffset + canvasROff]
+                                                    let pg = prevRGBABase[byteOffset + canvasGOff]
+                                                    let pb = prevRGBABase[byteOffset + canvasBOff]
+
+                                                    let dr = r >= pr ? Int(r &- pr) : Int(pr &- r)
+                                                    let dg = g >= pg ? Int(g &- pg) : Int(pg &- g)
+                                                    let db = b >= pb ? Int(b &- pb) : Int(pb &- b)
+                                                    if dr <= 4 && dg <= 4 && db <= 4 {
+                                                        // 过滤视频轻微压缩噪点，保留 prevIndexed[p] 与 prevRGBA
+                                                        x += 1
+                                                        byteOffset += 4
+                                                        continue
+                                                    }
+
+                                                    let bucket = (Int(r >> 3) << 10) | (Int(g >> 3) << 5) | Int(b >> 3)
+                                                    var curIdx = lutPtr[bucket]
+                                                    if curIdx == OptimizedGIFEncoder.transparentIndex {
+                                                        curIdx = PaletteLUT.computeAndCache(
+                                                            bucket: bucket,
+                                                            paletteRGB: palPtr,
+                                                            paletteCount: palCount,
+                                                            table: lutPtr
+                                                        )
+                                                    }
+
+                                                    let p = rowPixelStart + x
+                                                    if curIdx == prevIdxBase[p] {
+                                                        x += 1
+                                                        byteOffset += 4
+                                                        continue
+                                                    }
+
+                                                    scratchBase[p] = curIdx
+                                                    prevIdxBase[p] = curIdx
+                                                    prevRGBABase[byteOffset] = srcBase[byteOffset]
+                                                    prevRGBABase[byteOffset + 1] = srcBase[byteOffset + 1]
+                                                    prevRGBABase[byteOffset + 2] = srcBase[byteOffset + 2]
+                                                    prevRGBABase[byteOffset + 3] = srcBase[byteOffset + 3]
+
+                                                    if x < minX { minX = x }
+                                                    if x > maxX { maxX = x }
+                                                    if y < minY { minY = y }
+                                                    if y > maxY { maxY = y }
+
+                                                    x += 1
+                                                    byteOffset += 4
+                                                }
+                                            }
+                                        } else {
+                                            // 跨字节序回落路径（罕见混合 BGRA/RGBA 会话）
+                                            for y in 0..<height {
+                                                let rowPixelStart = y * width
+                                                var byteOffset = y * rowBytes
+                                                for x in 0..<width {
+                                                    let r = srcBase[byteOffset + srcROff]
+                                                    let g = srcBase[byteOffset + srcGOff]
+                                                    let b = srcBase[byteOffset + srcBOff]
+                                                    let pr = prevRGBABase[byteOffset + canvasROff]
+                                                    let pg = prevRGBABase[byteOffset + canvasGOff]
+                                                    let pb = prevRGBABase[byteOffset + canvasBOff]
+
+                                                    let dr = r >= pr ? Int(r &- pr) : Int(pr &- r)
+                                                    let dg = g >= pg ? Int(g &- pg) : Int(pg &- g)
+                                                    let db = b >= pb ? Int(b &- pb) : Int(pb &- b)
+                                                    if dr <= 4 && dg <= 4 && db <= 4 {
+                                                        byteOffset += 4
+                                                        continue
+                                                    }
+
+                                                    let bucket = (Int(r >> 3) << 10) | (Int(g >> 3) << 5) | Int(b >> 3)
+                                                    var curIdx = lutPtr[bucket]
+                                                    if curIdx == OptimizedGIFEncoder.transparentIndex {
+                                                        curIdx = PaletteLUT.computeAndCache(
+                                                            bucket: bucket,
+                                                            paletteRGB: palPtr,
+                                                            paletteCount: palCount,
+                                                            table: lutPtr
+                                                        )
+                                                    }
+
+                                                    let p = rowPixelStart + x
+                                                    if curIdx == prevIdxBase[p] {
+                                                        byteOffset += 4
+                                                        continue
+                                                    }
+
+                                                    scratchBase[p] = curIdx
+                                                    prevIdxBase[p] = curIdx
+                                                    prevRGBABase[byteOffset + canvasROff] = r
+                                                    prevRGBABase[byteOffset + canvasGOff] = g
+                                                    prevRGBABase[byteOffset + canvasBOff] = b
+
+                                                    if x < minX { minX = x }
+                                                    if x > maxX { maxX = x }
+                                                    if y < minY { minY = y }
+                                                    if y > maxY { maxY = y }
+
+                                                    byteOffset += 4
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-
-                                let rgbBase = p * 3
-                                let dr = abs(Int(r) - Int(prevRGB[rgbBase]))
-                                let dg = abs(Int(g) - Int(prevRGB[rgbBase + 1]))
-                                let db = abs(Int(b) - Int(prevRGB[rgbBase + 2]))
-                                if dr <= 4 && dg <= 4 && db <= 4 {
-                                    // 过滤视频轻微压缩噪点，保留 prevIndexed[p]
-                                    scratchIndices[p] = OptimizedGIFEncoder.transparentIndex
-                                    continue
-                                }
-
-                                scratchIndices[p] = curIdx
-                                prevIndexed[p] = curIdx
-                                prevRGB[rgbBase] = r
-                                prevRGB[rgbBase + 1] = g
-                                prevRGB[rgbBase + 2] = b
-
-                                if x < minX { minX = x }
-                                if x > maxX { maxX = x }
-                                if y < minY { minY = y }
-                                if y > maxY { maxY = y }
                             }
                         }
                     }
@@ -284,13 +441,18 @@ enum OptimizedGIFEncoder: Sendable {
                         let subW = maxX - minX + 1
                         let subH = maxY - minY + 1
                         let subCount = subW * subH
-                        subPixels.removeAll(keepingCapacity: true)
-                        if subPixels.capacity < subCount {
-                            subPixels.reserveCapacity(subCount)
-                        }
-                        for y in minY...maxY {
-                            let start = y * width + minX
-                            subPixels.append(contentsOf: scratchIndices[start..<(start + subW)])
+                        scratchIndices.withUnsafeBufferPointer { scratchBuf in
+                            subPixels.withUnsafeMutableBufferPointer { dstBuf in
+                                let scratchBase = scratchBuf.baseAddress!
+                                let dstBase = dstBuf.baseAddress!
+                                if subW == width {
+                                    _ = memcpy(dstBase, scratchBase + minY * width, subCount)
+                                } else {
+                                    for row in 0..<subH {
+                                        _ = memcpy(dstBase + row * subW, scratchBase + (minY + row) * width + minX, subW)
+                                    }
+                                }
+                            }
                         }
 
                         var encoded = [UInt8]()
@@ -367,6 +529,7 @@ enum OptimizedGIFEncoder: Sendable {
         private static func areFramesNearlyIdentical(_ a: RawFrame, _ b: RawFrame) -> Bool {
             let w = a.width
             let h = a.height
+            let sameOrder = a.channelOrder == b.channelOrder
             let (ar, ag, ab) = OptimizedGIFEncoder.channelOffsets(for: a.channelOrder)
             let (br, bg, bb) = OptimizedGIFEncoder.channelOffsets(for: b.channelOrder)
 
@@ -377,6 +540,10 @@ enum OptimizedGIFEncoder: Sendable {
 
             a.rgba.withUnsafeBufferPointer { bufA in
                 b.rgba.withUnsafeBufferPointer { bufB in
+                    let ptrA = bufA.baseAddress!
+                    let ptrB = bufB.baseAddress!
+                    let rawA = UnsafeRawPointer(ptrA)
+                    let rawB = UnsafeRawPointer(ptrB)
                     let yStep = h >= 4 ? 2 : 1
                     let xStep = w >= 4 ? 2 : 1
                     var y = 0
@@ -385,9 +552,23 @@ enum OptimizedGIFEncoder: Sendable {
                         var x = (y & 2) == 0 ? 0 : (xStep > 1 ? 1 : 0)
                         while x < w {
                             let base = (rowBase + x) * 4
-                            let dr = abs(Int(bufA[base + ar]) - Int(bufB[base + br]))
-                            let dg = abs(Int(bufA[base + ag]) - Int(bufB[base + bg]))
-                            let db = abs(Int(bufA[base + ab]) - Int(bufB[base + bb]))
+                            if sameOrder {
+                                if rawA.loadUnaligned(fromByteOffset: base, as: UInt32.self)
+                                    == rawB.loadUnaligned(fromByteOffset: base, as: UInt32.self) {
+                                    sampledCount += 1
+                                    x += xStep
+                                    continue
+                                }
+                            }
+                            let aR = ptrA[base + ar]
+                            let bR = ptrB[base + br]
+                            let aG = ptrA[base + ag]
+                            let bG = ptrB[base + bg]
+                            let aB = ptrA[base + ab]
+                            let bB = ptrB[base + bb]
+                            let dr = aR >= bR ? Int(aR &- bR) : Int(bR &- aR)
+                            let dg = aG >= bG ? Int(aG &- bG) : Int(bG &- aG)
+                            let db = aB >= bB ? Int(aB &- bB) : Int(bB &- aB)
                             sumAbsDiff += dr + dg + db
                             let maxDiff = max(dr, max(dg, db))
                             if maxDiff > 6 {
@@ -472,13 +653,23 @@ enum OptimizedGIFEncoder: Sendable {
             self.table = table
         }
 
-        mutating func index(r: UInt8, g: UInt8, b: UInt8) -> UInt8 {
-            let bucket = (Int(r >> 3) << 10) | (Int(g >> 3) << 5) | Int(b >> 3)
-            let cached = table[bucket]
-            if cached != OptimizedGIFEncoder.transparentIndex {
-                return cached
+        mutating func withUnsafeLUTPointers<R>(
+            _ body: (UnsafePointer<UInt8>, Int, UnsafeMutablePointer<UInt8>) throws -> R
+        ) rethrows -> R {
+            let count = paletteCount
+            return try paletteRGB.withUnsafeBufferPointer { palBuf in
+                try table.withUnsafeMutableBufferPointer { tableBuf in
+                    try body(palBuf.baseAddress!, count, tableBuf.baseAddress!)
+                }
             }
+        }
 
+        static func computeAndCache(
+            bucket: Int,
+            paletteRGB: UnsafePointer<UInt8>,
+            paletteCount: Int,
+            table: UnsafeMutablePointer<UInt8>
+        ) -> UInt8 {
             // 未出现在采样帧里的空桶：按人眼视觉感知加权 RGB 距离映射到 255 色之一并缓存（之后 O(1)）
             let r5 = bucket >> 10
             let g5 = (bucket >> 5) & 0x1F
@@ -489,18 +680,16 @@ enum OptimizedGIFEncoder: Sendable {
 
             var bestIdx: UInt8 = 0
             var bestDist = Int.max
-            paletteRGB.withUnsafeBufferPointer { pal in
-                for i in 0..<paletteCount {
-                    let base = i * 3
-                    let dr = br - Int(pal[base])
-                    let dg = bg - Int(pal[base + 1])
-                    let db = bb - Int(pal[base + 2])
-                    let dist = 2 * dr * dr + 4 * dg * dg + 3 * db * db
-                    if dist < bestDist {
-                        bestDist = dist
-                        bestIdx = UInt8(i)
-                        if dist == 0 { break }
-                    }
+            for i in 0..<paletteCount {
+                let base = i * 3
+                let dr = br - Int(paletteRGB[base])
+                let dg = bg - Int(paletteRGB[base + 1])
+                let db = bb - Int(paletteRGB[base + 2])
+                let dist = 2 * dr * dr + 4 * dg * dg + 3 * db * db
+                if dist < bestDist {
+                    bestDist = dist
+                    bestIdx = UInt8(i)
+                    if dist == 0 { break }
                 }
             }
             table[bucket] = bestIdx
@@ -531,48 +720,64 @@ enum OptimizedGIFEncoder: Sendable {
             }
         }
 
-        for frameIdx in sampleIndices {
-            try Task.checkCancellation()
-            let frame = frames[frameIdx]
-            let pixelCount = frame.width * frame.height
-            let step = pixelCount > 300_000 ? 2 : 1
-            let (rOff, gOff, bOff) = channelOffsets(for: frame.channelOrder)
-
-            frame.rgba.withUnsafeBufferPointer { src in
-                var p = 0
-                while p < pixelCount {
-                    let base = p * 4
-                    let r = Int(src[base + rOff])
-                    let g = Int(src[base + gOff])
-                    let b = Int(src[base + bOff])
-                    let bucket = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
-                    sumR[bucket] += r
-                    sumG[bucket] += g
-                    sumB[bucket] += b
-                    counts[bucket] += 1
-                    p += step
-                }
-            }
-        }
-
         var activeBuckets = [HistogramBucket]()
         activeBuckets.reserveCapacity(2048)
-        for bucket in 0..<bucketCount {
-            let c = counts[bucket]
-            guard c > 0 else { continue }
-            let sr = sumR[bucket]
-            let sg = sumG[bucket]
-            let sb = sumB[bucket]
-            activeBuckets.append(HistogramBucket(
-                bucketIndex: bucket,
-                sumR: sr,
-                sumG: sg,
-                sumB: sb,
-                count: c,
-                meanR: (sr + c / 2) / c,
-                meanG: (sg + c / 2) / c,
-                meanB: (sb + c / 2) / c
-            ))
+
+        try sumR.withUnsafeMutableBufferPointer { srBuf in
+            try sumG.withUnsafeMutableBufferPointer { sgBuf in
+                try sumB.withUnsafeMutableBufferPointer { sbBuf in
+                    try counts.withUnsafeMutableBufferPointer { cBuf in
+                        let srPtr = srBuf.baseAddress!
+                        let sgPtr = sgBuf.baseAddress!
+                        let sbPtr = sbBuf.baseAddress!
+                        let cPtr = cBuf.baseAddress!
+
+                        for frameIdx in sampleIndices {
+                            try Task.checkCancellation()
+                            let frame = frames[frameIdx]
+                            let pixelCount = frame.width * frame.height
+                            let step = pixelCount > 300_000 ? 4 : 1
+                            let (rOff, gOff, bOff) = channelOffsets(for: frame.channelOrder)
+
+                            frame.rgba.withUnsafeBufferPointer { srcBuf in
+                                let src = srcBuf.baseAddress!
+                                let byteEnd = pixelCount * 4
+                                let byteStep = step * 4
+                                var byteIdx = 0
+                                while byteIdx < byteEnd {
+                                    let r = Int(src[byteIdx + rOff])
+                                    let g = Int(src[byteIdx + gOff])
+                                    let b = Int(src[byteIdx + bOff])
+                                    let bucket = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
+                                    srPtr[bucket] += r
+                                    sgPtr[bucket] += g
+                                    sbPtr[bucket] += b
+                                    cPtr[bucket] += 1
+                                    byteIdx += byteStep
+                                }
+                            }
+                        }
+
+                        for bucket in 0..<bucketCount {
+                            let c = cPtr[bucket]
+                            guard c > 0 else { continue }
+                            let sr = srPtr[bucket]
+                            let sg = sgPtr[bucket]
+                            let sb = sbPtr[bucket]
+                            activeBuckets.append(HistogramBucket(
+                                bucketIndex: bucket,
+                                sumR: sr,
+                                sumG: sg,
+                                sumB: sb,
+                                count: c,
+                                meanR: (sr + c / 2) / c,
+                                meanG: (sg + c / 2) / c,
+                                meanB: (sb + c / 2) / c
+                            ))
+                        }
+                    }
+                }
+            }
         }
 
         var paletteRGB = [UInt8](repeating: 0, count: 256 * 3)
@@ -805,26 +1010,46 @@ enum OptimizedGIFEncoder: Sendable {
         private static let eoiCode = 257
         private static let maxCode = 4096
 
+        private struct BitWriter {
+            var bitBuffer: UInt32 = 0
+            var bitCount: Int = 0
+            var subLen: Int = 0
+            let subPtr: UnsafeMutablePointer<UInt8>
+
+            mutating func emit(_ code: Int, size: Int, to out: inout [UInt8]) {
+                bitBuffer |= UInt32(code) << bitCount
+                bitCount += size
+                while bitCount >= 8 {
+                    subPtr[subLen] = UInt8(truncatingIfNeeded: bitBuffer)
+                    subLen += 1
+                    bitBuffer >>= 8
+                    bitCount -= 8
+                    if subLen == 255 {
+                        out.append(255)
+                        out.append(contentsOf: UnsafeBufferPointer(start: subPtr, count: 255))
+                        subLen = 0
+                    }
+                }
+            }
+
+            mutating func finish(to out: inout [UInt8]) {
+                if bitCount > 0 {
+                    subPtr[subLen] = UInt8(truncatingIfNeeded: bitBuffer)
+                    subLen += 1
+                }
+                if subLen > 0 {
+                    out.append(UInt8(subLen))
+                    out.append(contentsOf: UnsafeBufferPointer(start: subPtr, count: subLen))
+                    subLen = 0
+                }
+            }
+        }
+
         private var keys = [Int32](repeating: 0, count: tableCapacity)
         private var codes = [UInt16](repeating: 0, count: tableCapacity)
         private var gens = [Int32](repeating: 0, count: tableCapacity)
         private var currentGen: Int32 = 1
-        private var subBlock = [UInt8]()
-
-        init() {
-            subBlock.reserveCapacity(255)
-        }
-
-        private mutating func resetDictionary() {
-            if currentGen == Int32.max - 1 {
-                for i in 0..<Self.tableCapacity {
-                    gens[i] = 0
-                }
-                currentGen = 1
-            } else {
-                currentGen &+= 1
-            }
-        }
+        private var subBlock = [UInt8](repeating: 0, count: 255)
 
         mutating func compress(pixels: [UInt8], count: Int, into out: inout [UInt8]) {
             out.append(Self.minCodeSize)
@@ -834,93 +1059,104 @@ enum OptimizedGIFEncoder: Sendable {
                 return
             }
 
-            resetDictionary()
-            var codeSize = 9
-            var nextCode = Self.eoiCode + 1 // 258
+            let tableMask = Self.tableMask
+            let tableCapacity = Self.tableCapacity
+            let clearCode = Self.clearCode
+            let eoiCode = Self.eoiCode
+            let maxCode = Self.maxCode
 
-            var bitBuffer: UInt32 = 0
-            var bitCount = 0
-            subBlock.removeAll(keepingCapacity: true)
+            var gen = currentGen
+            keys.withUnsafeMutableBufferPointer { keysBuf in
+                codes.withUnsafeMutableBufferPointer { codesBuf in
+                    gens.withUnsafeMutableBufferPointer { gensBuf in
+                        subBlock.withUnsafeMutableBufferPointer { subBuf in
+                            pixels.withUnsafeBufferPointer { pxBuf in
+                                let keysPtr = keysBuf.baseAddress!
+                                let codesPtr = codesBuf.baseAddress!
+                                let gensPtr = gensBuf.baseAddress!
+                                let pxPtr = pxBuf.baseAddress!
 
-            func emit(_ code: Int, size: Int) {
-                bitBuffer |= UInt32(code) << bitCount
-                bitCount += size
-                while bitCount >= 8 {
-                    subBlock.append(UInt8(bitBuffer & 0xFF))
-                    bitBuffer >>= 8
-                    bitCount -= 8
-                    if subBlock.count == 255 {
-                        out.append(255)
-                        out.append(contentsOf: subBlock)
-                        subBlock.removeAll(keepingCapacity: true)
-                    }
-                }
-            }
+                                if gen == Int32.max - 1 {
+                                    _ = memset(gensPtr, 0, tableCapacity * MemoryLayout<Int32>.stride)
+                                    gen = 1
+                                } else {
+                                    gen &+= 1
+                                }
 
-            emit(Self.clearCode, size: codeSize)
+                                var writer = BitWriter(subPtr: subBuf.baseAddress!)
+                                var codeSize = 9
+                                var codeLimit = 512
+                                var nextCode = eoiCode + 1 // 258
 
-            pixels.withUnsafeBufferPointer { buf in
-                var prefix = Int(buf[0])
+                                writer.emit(clearCode, size: codeSize, to: &out)
 
-                for i in 1..<count {
-                    let k = Int(buf[i])
-                    let key = Int32((prefix << 8) | k)
-                    var slot = ((prefix << 4) ^ k ^ (prefix >> 5)) & Self.tableMask
+                                var prefix = Int(pxPtr[0])
 
-                    var found = false
-                    while gens[slot] == currentGen {
-                        if keys[slot] == key {
-                            prefix = Int(codes[slot])
-                            found = true
-                            break
+                                for i in 1..<count {
+                                    let k = Int(pxPtr[i])
+                                    let key = Int32((prefix << 8) | k)
+                                    var slot = ((prefix << 4) ^ k ^ (prefix >> 5)) & tableMask
+
+                                    var found = false
+                                    while gensPtr[slot] == gen {
+                                        if keysPtr[slot] == key {
+                                            prefix = Int(codesPtr[slot])
+                                            found = true
+                                            break
+                                        }
+                                        slot = (slot + 1) & tableMask
+                                    }
+
+                                    if !found {
+                                        if nextCode > codeLimit && codeSize < 12 {
+                                            codeSize += 1
+                                            codeLimit <<= 1
+                                        }
+                                        writer.emit(prefix, size: codeSize, to: &out)
+
+                                        if nextCode < maxCode {
+                                            gensPtr[slot] = gen
+                                            keysPtr[slot] = key
+                                            codesPtr[slot] = UInt16(nextCode)
+                                            nextCode += 1
+                                        } else {
+                                            writer.emit(clearCode, size: codeSize, to: &out)
+                                            if gen == Int32.max - 1 {
+                                                _ = memset(gensPtr, 0, tableCapacity * MemoryLayout<Int32>.stride)
+                                                gen = 1
+                                            } else {
+                                                gen &+= 1
+                                            }
+                                            codeSize = 9
+                                            codeLimit = 512
+                                            nextCode = eoiCode + 1
+                                        }
+                                        prefix = k
+                                    }
+                                }
+
+                                if nextCode > codeLimit && codeSize < 12 {
+                                    codeSize += 1
+                                    codeLimit <<= 1
+                                }
+                                writer.emit(prefix, size: codeSize, to: &out)
+                                // 解码器读取完最后一个 prefix 后会再追加一条字典项，提前同步 EOI 码位宽
+                                if nextCode < maxCode {
+                                    nextCode += 1
+                                    if nextCode > codeLimit && codeSize < 12 {
+                                        codeSize += 1
+                                    }
+                                }
+
+                                writer.emit(eoiCode, size: codeSize, to: &out)
+                                writer.finish(to: &out)
+                            }
                         }
-                        slot = (slot + 1) & Self.tableMask
-                    }
-
-                    if !found {
-                        if nextCode > (1 << codeSize) && codeSize < 12 {
-                            codeSize += 1
-                        }
-                        emit(prefix, size: codeSize)
-
-                        if nextCode < Self.maxCode {
-                            gens[slot] = currentGen
-                            keys[slot] = key
-                            codes[slot] = UInt16(nextCode)
-                            nextCode += 1
-                        } else {
-                            emit(Self.clearCode, size: codeSize)
-                            resetDictionary()
-                            codeSize = 9
-                            nextCode = Self.eoiCode + 1
-                        }
-                        prefix = k
-                    }
-                }
-
-                if nextCode > (1 << codeSize) && codeSize < 12 {
-                    codeSize += 1
-                }
-                emit(prefix, size: codeSize)
-                // 解码器读取完最后一个 prefix 后会再追加一条字典项，提前同步 EOI 码位宽
-                if nextCode < Self.maxCode {
-                    nextCode += 1
-                    if nextCode > (1 << codeSize) && codeSize < 12 {
-                        codeSize += 1
                     }
                 }
             }
 
-            emit(Self.eoiCode, size: codeSize)
-
-            if bitCount > 0 {
-                subBlock.append(UInt8(bitBuffer & 0xFF))
-            }
-            if !subBlock.isEmpty {
-                out.append(UInt8(subBlock.count))
-                out.append(contentsOf: subBlock)
-                subBlock.removeAll(keepingCapacity: true)
-            }
+            currentGen = gen
             out.append(0x00) // Image Data Block Terminator
         }
     }

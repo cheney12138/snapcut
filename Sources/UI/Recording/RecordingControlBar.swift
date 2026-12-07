@@ -18,6 +18,11 @@ final class RecordingControlBar: NSPanel {
         var onCancel: () -> Void = {}
         /// 打开「按键浮标」但辅助功能未授权时的引导回呼（**不影响点击涟漪**，两者彼此独立）
         var onKeystrokePermissionNeeded: () -> Void = {}
+        var onToggleDrawMode: () -> Void = {}
+        var onSelectDrawTool: (LiveAnnotationTool) -> Void = { _ in }
+        var onSelectDrawColor: (LiveAnnotationColor) -> Void = { _ in }
+        var onDrawUndo: () -> Void = {}
+        var onDrawClear: () -> Void = {}
     }
 
     private static let shadowMargin: CGFloat = 28
@@ -81,6 +86,13 @@ final class RecordingControlBar: NSPanel {
     private var pauseButton: BarIconButton!
     private var stopButton: BarStopRecordButton!
     private var recCancelButton: BarIconButton!
+    private var drawToggleButton: BarToggleIconButton!
+    private var drawToolsGroup: NSStackView!
+    private var drawToolButtons: [LiveAnnotationTool: BarToggleIconButton] = [:]
+    private var drawColorButtons: [LiveAnnotationColor: BarColorDotButton] = [:]
+    private var drawUndoButton: BarIconButton!
+    private var drawClearButton: BarIconButton!
+    private var liveAnnotationState = LiveAnnotationBoardState()
 
     private var tooltipWindow: BarTooltipWindow?
     /// tooltip 当前是否在展示（用于点击切换后原地刷新文案）
@@ -319,6 +331,19 @@ final class RecordingControlBar: NSPanel {
         }
         recSystemAudioBadge?.updateLevel(system)
         recMicBadge?.updateLevel(microphone)
+    }
+
+    /// 同步录制期实时画板状态并驱动控制条弹簧展开/收起
+    func updateLiveAnnotationState(_ state: LiveAnnotationBoardState, animated: Bool) {
+        let wasDrawing = liveAnnotationState.isDrawingMode
+        liveAnnotationState = state
+        let visibilityChanged = syncLiveAnnotationUI(animated: animated)
+        if tooltipVisible, wasDrawing != state.isDrawingMode {
+            hideTooltip()
+        }
+        if visibilityChanged, recorderActionsRow != nil {
+            relayoutToFitCurrentContent(animated: animated)
+        }
     }
 
     // MARK: - UI 构建
@@ -736,14 +761,14 @@ final class RecordingControlBar: NSPanel {
                 if case .paused = self.phase { return true }
                 return false
             }()
-            self.handleHover(inside, target: self.pauseButton, text: isPaused ? "继续录制" : "暂停录制")
+            self.handleHover(inside, target: self.pauseButton, text: isPaused ? "继续录制 (⌥P)" : "暂停录制 (⌥P)")
         }
 
         stopButton = BarStopRecordButton(geom: geom) { [weak self] in
             self?.callbacks.onStop()
         }
         stopButton.onHover = { [weak self] inside in
-            self?.handleHover(inside, target: self?.stopButton, text: "停止并保存")
+            self?.handleHover(inside, target: self?.stopButton, text: "停止并保存 (⌘↵)")
         }
 
         recCancelButton = BarIconButton(symbol: "xmark", geom: geom) { [weak self] in
@@ -752,6 +777,97 @@ final class RecordingControlBar: NSPanel {
         recCancelButton.onHover = { [weak self] inside in
             self?.handleHover(inside, target: self?.recCancelButton, text: "放弃本次录制")
         }
+
+        buildDrawSubcontrols()
+    }
+
+    private func buildDrawSubcontrols() {
+        drawToggleButton = BarToggleIconButton(
+            onSymbol: "pencil.tip.crop.circle.fill",
+            offSymbol: "pencil.tip.crop.circle",
+            geom: geom,
+            onTap: { [weak self] in
+                self?.callbacks.onToggleDrawMode()
+            }
+        )
+        drawToggleButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            let tip = self.liveAnnotationState.isDrawingMode ? "退出实时画板 (⌥D)" : "实时画板 (⌥D)"
+            self.handleHover(inside, target: self.drawToggleButton, text: tip)
+        }
+
+        let toolSpecs: [(LiveAnnotationTool, String, String)] = [
+            (.laser, "wand.and.rays", "激光笔 · 实时指示不留痕 (1)"),
+            (.pen, "scribble.variable", "画笔 · 松手留痕 (2)"),
+            (.arrow, "arrow.up.right", "箭头 · 松手留痕 (3)"),
+            (.rect, "rectangle", "矩形 · 松手留痕 (4)"),
+        ]
+        var toolViews: [NSView] = []
+        for (tool, symbol, tip) in toolSpecs {
+            let btn = BarToggleIconButton(
+                onSymbol: symbol,
+                offSymbol: symbol,
+                geom: geom,
+                onTap: { [weak self] in
+                    self?.callbacks.onSelectDrawTool(tool)
+                }
+            )
+            btn.onHover = { [weak self] inside in
+                self?.handleHover(inside, target: btn, text: tip)
+            }
+            drawToolButtons[tool] = btn
+            toolViews.append(btn)
+        }
+
+        var colorViews: [NSView] = []
+        for color in LiveAnnotationColor.allCases {
+            let dot = BarColorDotButton(color: color, geom: geom) { [weak self] in
+                self?.callbacks.onSelectDrawColor(color)
+            }
+            dot.onHover = { [weak self] inside in
+                self?.handleHover(inside, target: dot, text: color.displayName)
+            }
+            drawColorButtons[color] = dot
+            colorViews.append(dot)
+        }
+        let colorsStack = NSStackView(views: colorViews)
+        colorsStack.orientation = .horizontal
+        colorsStack.alignment = .centerY
+        colorsStack.spacing = geom.dotGap
+        colorsStack.edgeInsets = NSEdgeInsets(top: 0, left: 3, bottom: 0, right: 3)
+        colorsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        drawUndoButton = BarIconButton(symbol: "arrow.uturn.backward", geom: geom) { [weak self] in
+            self?.callbacks.onDrawUndo()
+        }
+        drawUndoButton.onHover = { [weak self] inside in
+            self?.handleHover(inside, target: self?.drawUndoButton, text: "撤销笔迹 (⌘Z)")
+        }
+
+        drawClearButton = BarIconButton(symbol: "trash", geom: geom) { [weak self] in
+            self?.callbacks.onDrawClear()
+        }
+        drawClearButton.onHover = { [weak self] inside in
+            self?.handleHover(inside, target: self?.drawClearButton, text: "清屏 (⌥X)")
+        }
+
+        var groupViews: [NSView] = [makeSeparator()]
+        groupViews.append(contentsOf: toolViews)
+        groupViews.append(makeSeparator())
+        groupViews.append(colorsStack)
+        groupViews.append(makeSeparator())
+        groupViews.append(drawUndoButton)
+        groupViews.append(drawClearButton)
+        groupViews.append(makeSeparator())
+
+        drawToolsGroup = NSStackView(views: groupViews)
+        drawToolsGroup.orientation = .horizontal
+        drawToolsGroup.alignment = .centerY
+        drawToolsGroup.spacing = 2
+        drawToolsGroup.detachesHiddenViews = true
+        drawToolsGroup.wantsLayer = true
+        drawToolsGroup.translatesAutoresizingMaskIntoConstraints = false
+        drawToolsGroup.isHidden = true
     }
 
     private func rebuildStack(for phase: RecordingPhase) {
@@ -813,10 +929,17 @@ final class RecordingControlBar: NSPanel {
 
             let sep = makeSeparator()
 
-            let actionsRow = NSStackView(views: [pauseButton, stopButton, recCancelButton])
+            var actionViews: [NSView] = []
+            if options.format == .mp4 {
+                actionViews.append(drawToggleButton)
+                actionViews.append(drawToolsGroup)
+            }
+            actionViews.append(contentsOf: [pauseButton, stopButton, recCancelButton])
+            let actionsRow = NSStackView(views: actionViews)
             actionsRow.orientation = .horizontal
             actionsRow.alignment = .centerY
             actionsRow.spacing = 2
+            actionsRow.detachesHiddenViews = true
 
             add(statusRow)
             add(sep)
@@ -836,7 +959,9 @@ final class RecordingControlBar: NSPanel {
     /// - 新出现的那组控件播 0.18s 轻浮入，宽度形变交给 `relayoutToFitCurrentContent(animated:)`。
     private func applyPreparingFormat(animated: Bool) {
         let isVideo = options.format == .mp4
-        let videoOnly: [NSView] = [fpsButton, qualityButton, systemAudioButton, micButton]
+        let videoOnly: [NSView] = [
+            fpsButton, qualityButton, systemAudioButton, micButton, clickRippleButton, keystrokeHUDButton,
+        ]
         let gifOnly: [NSView] = [fpsSliderGroup, gifScaleButton]
         let appearing = isVideo ? videoOnly : gifOnly
         let disappearing = isVideo ? gifOnly : videoOnly
@@ -922,15 +1047,18 @@ final class RecordingControlBar: NSPanel {
         case .recording(let elapsed):
             timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
             setStateTag(options.format.displayName)
+            drawToggleButton.isEnabled = true
             pauseButton.setSymbol("pause.fill", animated: true)
             pauseButton.isEnabled = true
             stopButton.isEnabled = true
             recCancelButton.isEnabled = true
             syncAudioBadgePhase(paused: false)
             updateDotAnimation(paused: false)
+            _ = syncLiveAnnotationUI(animated: false)
         case .paused(let elapsed):
             timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
             setStateTag("已暂停")
+            drawToggleButton.isEnabled = false
             pauseButton.setSymbol("play.fill", animated: true)
             pauseButton.isEnabled = true
             stopButton.isEnabled = true
@@ -939,8 +1067,10 @@ final class RecordingControlBar: NSPanel {
             recSystemAudioBadge?.updateLevel(0)
             recMicBadge?.updateLevel(0)
             updateDotAnimation(paused: true)
+            _ = syncLiveAnnotationUI(animated: false)
         case .finalizing:
             setStateTag("正在导出…")
+            drawToggleButton.isEnabled = false
             pauseButton.isEnabled = false
             stopButton.isEnabled = false
             recCancelButton.isEnabled = false
@@ -948,7 +1078,34 @@ final class RecordingControlBar: NSPanel {
             recSystemAudioBadge?.updateLevel(0)
             recMicBadge?.updateLevel(0)
             updateDotAnimation(paused: true)
+            _ = syncLiveAnnotationUI(animated: false)
         }
+    }
+
+    @discardableResult
+    private func syncLiveAnnotationUI(animated: Bool) -> Bool {
+        let isRecordingActive: Bool = {
+            if case .recording = phase { return true }
+            return false
+        }()
+        let showTools = options.format == .mp4 && isRecordingActive && liveAnnotationState.isDrawingMode
+        drawToggleButton.setOn(showTools, animated: animated)
+        for (tool, btn) in drawToolButtons {
+            btn.setOn(tool == liveAnnotationState.selectedTool, animated: animated)
+        }
+        for (color, dot) in drawColorButtons {
+            dot.setSelected(color == liveAnnotationState.selectedColor, animated: animated)
+        }
+        drawUndoButton.isEnabled = liveAnnotationState.hasStrokes
+        drawClearButton.isEnabled = liveAnnotationState.hasStrokes
+
+        let shouldHide = !showTools
+        guard drawToolsGroup.isHidden != shouldHide else { return false }
+        drawToolsGroup.isHidden = shouldHide
+        if !shouldHide, animated, !DesignTokens.Motion.reduceMotion {
+            BarMotion.appearPop(drawToolsGroup)
+        }
+        return true
     }
 
     /// 状态标签文案（MP4 ↔ 已暂停 ↔ 正在导出…）：仅在真正变化时 0.15s 淡变
@@ -1425,12 +1582,17 @@ private struct BarGeometry {
     let innerRadius: CGFloat
     /// 基准图标字号
     let iconPointSize: CGFloat
+    /// 色点直径与间距
+    let dotSide: CGFloat
+    let dotGap: CGFloat
 
     init(_ metrics: DesignTokens.Toolbar.Metrics) {
         buttonSide = metrics.buttonSide
         pillHeight = metrics.buttonSide - 4
         innerRadius = metrics.innerPillRadius
         iconPointSize = metrics.iconPointSize
+        dotSide = metrics.dotSide
+        dotGap = metrics.dotGap
     }
 }
 
@@ -1628,6 +1790,16 @@ private final class BarToggleIconButton: NSView {
     private var isOn = false
     private var isHovered = false
     private var tracking: NSTrackingArea?
+    var isEnabled = true {
+        didSet {
+            alphaValue = isEnabled ? 1.0 : 0.4
+            if !isEnabled, isHovered {
+                isHovered = false
+                refreshAppearance(animated: false)
+                onHover?(false)
+            }
+        }
+    }
     var onHover: ((Bool) -> Void)?
 
     init(onSymbol: String, offSymbol: String, geom: BarGeometry, onTap: @escaping () -> Void) {
@@ -1772,7 +1944,7 @@ private final class BarToggleIconButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !isEffectivelyHidden else { return }
+        guard isEnabled, !isEffectivelyHidden else { return }
         isHovered = true
         refreshAppearance(animated: true)
         onHover?(true)
@@ -1782,6 +1954,152 @@ private final class BarToggleIconButton: NSView {
         guard !isEffectivelyHidden else { return }
         isHovered = false
         refreshAppearance(animated: true)
+        onHover?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, !isEffectivelyHidden else { return }
+        TactilePress.animate(view: self, pressed: true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
+        TactilePress.animate(view: self, pressed: false)
+        guard isEnabled else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if bounds.contains(pt) {
+            onTap()
+        }
+    }
+}
+
+/// 实时画板色点按钮（红 / 蓝 / 黄，选中态带白环突出反馈）
+@MainActor
+private final class BarColorDotButton: NSView {
+    private let dotLayer = CALayer()
+    private let ringLayer = CALayer()
+    private let onTap: () -> Void
+    private let dotSide: CGFloat
+    private var isSelected = false
+    private var isHovered = false
+    private var tracking: NSTrackingArea?
+    var onHover: ((Bool) -> Void)?
+
+    init(color: LiveAnnotationColor, geom: BarGeometry, onTap: @escaping () -> Void) {
+        self.onTap = onTap
+        self.dotSide = geom.dotSide
+        super.init(frame: .zero)
+        wantsLayer = true
+
+        let rgb = color.rgb
+        let fill = CGColor(srgbRed: rgb.r, green: rgb.g, blue: rgb.b, alpha: 1.0)
+
+        ringLayer.borderWidth = 1.75
+        ringLayer.borderColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        ringLayer.shadowColor = NSColor.black.cgColor
+        ringLayer.shadowOpacity = 0.28
+        ringLayer.shadowRadius = 1.5
+        ringLayer.shadowOffset = .zero
+        ringLayer.opacity = 0
+        layer?.addSublayer(ringLayer)
+
+        dotLayer.backgroundColor = fill
+        dotLayer.borderWidth = 0.75
+        dotLayer.borderColor = NSColor.black.withAlphaComponent(0.18).cgColor
+        layer?.addSublayer(dotLayer)
+
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: dotSide + 6),
+            heightAnchor.constraint(equalToConstant: geom.pillHeight),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let ringSize = dotSide + 4
+        ringLayer.frame = CGRect(
+            x: (bounds.width - ringSize) / 2,
+            y: (bounds.height - ringSize) / 2,
+            width: ringSize,
+            height: ringSize
+        )
+        ringLayer.cornerRadius = ringSize / 2
+        dotLayer.frame = CGRect(
+            x: (bounds.width - dotSide) / 2,
+            y: (bounds.height - dotSide) / 2,
+            width: dotSide,
+            height: dotSide
+        )
+        dotLayer.cornerRadius = dotSide / 2
+        CATransaction.commit()
+    }
+
+    func setSelected(_ selected: Bool, animated: Bool = false) {
+        let changed = isSelected != selected
+        isSelected = selected
+        let targetOpacity: Float = selected ? 1.0 : 0.0
+        let scale: CGFloat = selected ? 1.0 : (isHovered ? 1.08 : 0.92)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(!animated || DesignTokens.Motion.reduceMotion)
+        if animated, !DesignTokens.Motion.reduceMotion {
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(DesignTokens.Motion.easeOutStrong)
+        }
+        ringLayer.opacity = targetOpacity
+        dotLayer.transform = CATransform3DMakeScale(scale, scale, 1)
+        CATransaction.commit()
+
+        if changed, selected, animated, !DesignTokens.Motion.reduceMotion {
+            BarMotion.springPop(self, peak: 1.12, stiffness: 460, damping: 22)
+        }
+    }
+
+    private var isEffectivelyHidden: Bool { isHiddenOrHasHiddenAncestor }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isEffectivelyHidden else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
+        isHovered = true
+        if !isSelected {
+            setSelected(false, animated: true)
+        }
+        onHover?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
+        isHovered = false
+        if !isSelected {
+            setSelected(false, animated: true)
+        }
         onHover?(false)
     }
 

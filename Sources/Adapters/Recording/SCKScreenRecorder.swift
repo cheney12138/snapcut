@@ -3,17 +3,15 @@ import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
-import ImageIO
 import os
 import QuartzCore
 @preconcurrency import ScreenCaptureKit
-import UniformTypeIdentifiers
 
-/// 屏幕录制适配器（ScreenCaptureKit `SCStream` + `AVAssetWriter` / `CGImageDestination`）
+/// 屏幕录制适配器（ScreenCaptureKit `SCStream` + `AVAssetWriter` / `OptimizedGIFEncoder`）
 ///
 /// 关键设计：
 /// - 进程级排除 Snapcut 自身浮层（选区框、控制条、倒计时 HUD 永不入镜）；
-/// - 支持 MP4（H.264 硬件加速 + 可选系统声音 & 麦克风）与 GIF（O(1) 内存流式增量写盘 + 真实帧间时长）；
+/// - 支持 MP4（H.264 硬件加速 + 可选系统声音 & 麦克风）与 GIF（纯 Swift 6 实时静止帧去重 + 全局调色板脏矩形 LZW）；
 /// - 支持无缝暂停/继续（统一偏移媒体时间戳，输出连续无跳变时间轴）。
 @MainActor
 final class SCKScreenRecorder: ScreenRecording {
@@ -334,11 +332,29 @@ private final class ActiveSession: @unchecked Sendable {
     }
     private let audioLevelLock = OSAllocatedUnfairLock(initialState: AudioLevelState())
 
-    // GIF 写入器（仅 gifEncodeQueue 独占，O(1) 内存流式增量写入）
-    private var gifDestination: CGImageDestination?
-    private var pendingGIFFrame: (image: CGImage, adjustedPTS: CMTime)?
+    // GIF 写入器（仅 gifEncodeQueue 独占，纯 Swift 实时静止帧去重 + Median-Cut 全局调色板 + 脏矩形 LZW）
+    private static let gifMaxLongEdge = 1280
+    private static let gifMemoryBudgetBytes = 512 * 1024 * 1024
+    private static let gifMaxFramesHardCap = 360
+    private static let gifMinFramesCap = 60
+
+    private struct PendingGIFFrame: Sendable {
+        let rgba: [UInt8]
+        let width: Int
+        let height: Int
+        let adjustedPTS: CMTime
+    }
+
+    private var gifSession: OptimizedGIFEncoder.Session?
+    private var pendingGIFFrame: PendingGIFFrame?
+    private var gifMaxWidth = 0
+    private var gifMaxHeight = 0
+    private var gifMaxDedupedFrames = 148
+    private var gifStride = 1
+    private var gifSkippedSinceAccept = 0
     private var gifMinDelay: Double = 1.0 / 15.0
-    private var gifWrittenFrames = 0
+    private var gifAppendedFrames = 0
+    private var gifThinCount = 0
     private var gifCancelled = false
     private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
@@ -427,8 +443,10 @@ private final class ActiveSession: @unchecked Sendable {
             backingScale: safeScale,
             options: request.options
         )
-        let width = targetSize.width
-        let height = targetSize.height
+        let (width, height, gifDownscaled) = Self.cappedGIFSizeIfNeeded(
+            targetSize,
+            format: request.options.format
+        )
         let fps = request.options.effectiveFPS
 
         let config = SCStreamConfiguration()
@@ -436,13 +454,13 @@ private final class ActiveSession: @unchecked Sendable {
         config.sourceRect = sourceRect
         config.width = width
         config.height = height
-        // 缩放铺满策略：GIF 1x 模式下 sourceRect 是点、输出是像素，必须缩放；MP4 的 width/height 经偶数对齐后
-        // 与 sourceRect 的宽高比存在 ≤1px 差异，同样按 fit 铺满，避免边缘出现黑边/绿边
+        // 缩放铺满策略：GIF 1x 模式或超长边硬件缩放时 sourceRect 与目标像素尺寸不同，必须 scalesToFit；
+        // MP4 的 width/height 经偶数对齐后与 sourceRect 的宽高比存在 ≤1px 差异，同样按 fit 铺满，避免黑边/绿边
         switch request.options.format {
         case .mp4:
             config.scalesToFit = true
         case .gif:
-            config.scalesToFit = (request.options.gifScale1x && safeScale > 1)
+            config.scalesToFit = gifDownscaled || (request.options.gifScale1x && safeScale > 1)
         }
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.queueDepth = 8
@@ -478,7 +496,7 @@ private final class ActiveSession: @unchecked Sendable {
                     case .mp4:
                         try self.setupMP4Writer(width: width, height: height, fps: fps)
                     case .gif:
-                        try self.setupGIFDestination()
+                        self.setupGIFSession(width: width, height: height)
                     }
                     cont.resume()
                 } catch {
@@ -647,7 +665,7 @@ private final class ActiveSession: @unchecked Sendable {
                 micAudioNormalizer.reset()
                 gifEncodeQueue.async { [self] in
                     gifCancelled = true
-                    gifDestination = nil
+                    gifSession = nil
                     pendingGIFFrame = nil
                     try? FileManager.default.removeItem(at: request.outputURL)
                     cont.resume()
@@ -660,6 +678,9 @@ private final class ActiveSession: @unchecked Sendable {
 
     private func setupMP4Writer(width: Int, height: Int, fps: Int) throws {
         let writer = try AVAssetWriter(outputURL: request.outputURL, fileType: .mp4)
+        // 每 5 秒写入一段 moof + mdat 分片，异常强退或断电仍可正常播放前段画面
+        writer.movieFragmentInterval = CMTime(seconds: 5, preferredTimescale: 600)
+        writer.shouldOptimizeForNetworkUse = false
         let bitRate = RecordingGeometry.targetMP4BitRate(
             width: width,
             height: height,
@@ -764,22 +785,40 @@ private final class ActiveSession: @unchecked Sendable {
         return withUnsafeBytes(of: &layout) { Data($0.prefix(headerSize)) }
     }
 
-    private func setupGIFDestination() throws {
-        guard let dest = CGImageDestinationCreateWithURL(
-            request.outputURL as CFURL,
-            UTType.gif.identifier as CFString,
-            0,
-            nil
-        ) else {
-            throw SCKScreenRecorder.RecorderError.invalidWriter("无法创建 GIF 写入目标")
+    /// GIF 最长边限制为 1280px（偶数对齐，最小 16px），由 SCStream 硬件等比缩放，
+    /// 避免超高分选区单帧内存与收尾编码体积爆炸
+    private static func cappedGIFSizeIfNeeded(
+        _ size: (width: Int, height: Int),
+        format: RecordingFormat
+    ) -> (width: Int, height: Int, didDownscale: Bool) {
+        guard format == .gif else { return (size.width, size.height, false) }
+        let longest = max(size.width, size.height)
+        guard longest > gifMaxLongEdge else { return (size.width, size.height, false) }
+        let ratio = Double(gifMaxLongEdge) / Double(longest)
+        let scaledW = max(16, Int((Double(size.width) * ratio).rounded()))
+        let scaledH = max(16, Int((Double(size.height) * ratio).rounded()))
+        let evenW = max(16, scaledW - (scaledW % 2))
+        let evenH = max(16, scaledH - (scaledH % 2))
+        return (evenW, evenH, true)
+    }
+
+    private func setupGIFSession(width: Int, height: Int) {
+        gifMaxWidth = width
+        gifMaxHeight = height
+        let frameBytes = max(1, width * height * 4)
+        let adaptiveCap = Self.gifMemoryBudgetBytes / frameBytes
+        let maxFrames = max(Self.gifMinFramesCap, min(Self.gifMaxFramesHardCap, adaptiveCap))
+
+        gifEncodeQueue.sync {
+            self.gifSession = OptimizedGIFEncoder.Session()
+            self.pendingGIFFrame = nil
+            self.gifMaxDedupedFrames = maxFrames
+            self.gifStride = 1
+            self.gifSkippedSinceAccept = 0
+            self.gifAppendedFrames = 0
+            self.gifThinCount = 0
+            self.gifCancelled = false
         }
-        let fileProps: [CFString: Any] = [
-            kCGImagePropertyGIFDictionary: [
-                kCGImagePropertyGIFLoopCount: 0,
-            ],
-        ]
-        CGImageDestinationSetProperties(dest, fileProps as CFDictionary)
-        gifDestination = dest
     }
 
     // MARK: - 样本处理（mediaQueue）
@@ -849,7 +888,7 @@ private final class ActiveSession: @unchecked Sendable {
             micAudioNormalizer.reset()
             gifEncodeQueue.async { [self] in
                 gifCancelled = true
-                gifDestination = nil
+                gifSession = nil
                 pendingGIFFrame = nil
                 try? FileManager.default.removeItem(at: request.outputURL)
             }
@@ -1170,20 +1209,131 @@ private final class ActiveSession: @unchecked Sendable {
     }
 
     private func appendGIFFrame(imageBuffer: CVImageBuffer, adjustedPTS: CMTime) {
-        guard let image = copyCGImage(from: imageBuffer) else { return }
-        if firstThumbnail == nil {
-            firstThumbnail = image
+        guard let extracted = copyCompactBGRA(
+            from: imageBuffer,
+            maxWidth: gifMaxWidth,
+            maxHeight: gifMaxHeight,
+            captureThumbnail: firstThumbnail == nil
+        ) else { return }
+
+        if firstThumbnail == nil, let thumb = extracted.thumbnail {
+            firstThumbnail = thumb
         }
         if firstAdjustedPTS == nil {
             firstAdjustedPTS = adjustedPTS
         }
         lastAdjustedVideoPTS = adjustedPTS
-        // 立刻脱离 SCStream 回调队列与 IOSurface，把耗时的 GIF 量化写盘丢给独立串行队列
+
+        let rgba = extracted.rgba
+        let frameWidth = extracted.width
+        let frameHeight = extracted.height
+        // 立刻脱离 SCStream 回调队列与 IOSurface，把实时去重、抽稀与收尾编码丢给独立串行队列
         gifEncodeQueue.async { [self] in
             guard !gifCancelled else { return }
-            flushPendingGIF(upTo: adjustedPTS)
-            pendingGIFFrame = (image, adjustedPTS)
+            acceptGIFFrame(rgba: rgba, width: frameWidth, height: frameHeight, adjustedPTS: adjustedPTS)
         }
+    }
+
+    /// 立刻拷贝紧凑 BGRA 像素并解锁 IOSurface（绝不保留行尾 stride padding），防止占满 SCStream queueDepth 缓冲池导致掉帧
+    private func copyCompactBGRA(
+        from pixelBuffer: CVPixelBuffer,
+        maxWidth: Int,
+        maxHeight: Int,
+        captureThumbnail: Bool
+    ) -> (rgba: [UInt8], width: Int, height: Int, thumbnail: CGImage?)? {
+        guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
+            return nil
+        }
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let srcWidth = CVPixelBufferGetWidth(pixelBuffer)
+        let srcHeight = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard srcWidth > 0, srcHeight > 0, bytesPerRow >= srcWidth * 4 else { return nil }
+
+        let targetW = maxWidth > 0 ? maxWidth : srcWidth
+        let targetH = maxHeight > 0 ? maxHeight : srcHeight
+
+        if srcWidth == targetW && srcHeight == targetH {
+            let rowBytes = srcWidth * 4
+            var rgba = [UInt8](repeating: 0, count: srcHeight * rowBytes)
+            rgba.withUnsafeMutableBytes { dstBuf in
+                guard let dstBase = dstBuf.baseAddress else { return }
+                if bytesPerRow == rowBytes {
+                    memcpy(dstBase, baseAddress, srcHeight * rowBytes)
+                } else {
+                    for y in 0..<srcHeight {
+                        memcpy(
+                            dstBase.advanced(by: y * rowBytes),
+                            baseAddress.advanced(by: y * bytesPerRow),
+                            rowBytes
+                        )
+                    }
+                }
+            }
+            let thumb = captureThumbnail
+                ? makeBGRAImage(rgba: rgba, width: srcWidth, height: srcHeight)
+                : nil
+            return (rgba, srcWidth, srcHeight, thumb)
+        }
+
+        // 兜底：若送来的帧尺寸与目标尺寸不一致，等比缩放到目标尺寸以保证 Session 帧尺寸严格一致
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        guard let srcCtx = CGContext(
+            data: baseAddress,
+            width: srcWidth,
+            height: srcHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: srgbColorSpace,
+            bitmapInfo: bitmapInfo
+        ), let srcImage = srcCtx.makeImage() else {
+            return nil
+        }
+
+        let dstRowBytes = targetW * 4
+        var rgba = [UInt8](repeating: 0, count: targetH * dstRowBytes)
+        let drawnThumb: CGImage? = rgba.withUnsafeMutableBytes { dstBuf in
+            guard let dstBase = dstBuf.baseAddress,
+                  let dstCtx = CGContext(
+                    data: dstBase,
+                    width: targetW,
+                    height: targetH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: dstRowBytes,
+                    space: srgbColorSpace,
+                    bitmapInfo: bitmapInfo
+                  ) else {
+                return nil
+            }
+            dstCtx.interpolationQuality = .high
+            dstCtx.draw(srcImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+            return captureThumbnail ? dstCtx.makeImage() : srcImage
+        }
+        guard drawnThumb != nil else { return nil }
+        return (rgba, targetW, targetH, captureThumbnail ? drawnThumb : nil)
+    }
+
+    private func makeBGRAImage(rgba: [UInt8], width: Int, height: Int) -> CGImage? {
+        let data = Data(rgba)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: srgbColorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
     }
 
     /// 立刻拷贝像素数据并解锁 IOSurface（与 ScrollCaptureController 同款），防止占满 SCStream queueDepth 缓冲池导致掉帧
@@ -1219,21 +1369,74 @@ private final class ActiveSession: @unchecked Sendable {
         )
     }
 
+    private func acceptGIFFrame(
+        rgba: [UInt8],
+        width: Int,
+        height: Int,
+        adjustedPTS: CMTime
+    ) {
+        guard !gifCancelled else { return }
+        if pendingGIFFrame == nil {
+            pendingGIFFrame = PendingGIFFrame(
+                rgba: rgba,
+                width: width,
+                height: height,
+                adjustedPTS: adjustedPTS
+            )
+            gifSkippedSinceAccept = 0
+            return
+        }
+
+        if gifStride > 1 && gifSkippedSinceAccept < (gifStride - 1) {
+            gifSkippedSinceAccept += 1
+            return
+        }
+
+        gifSkippedSinceAccept = 0
+        flushPendingGIF(upTo: adjustedPTS)
+        pendingGIFFrame = PendingGIFFrame(
+            rgba: rgba,
+            width: width,
+            height: height,
+            adjustedPTS: adjustedPTS
+        )
+    }
+
     private func flushPendingGIF(upTo nextPTS: CMTime) {
-        guard !gifCancelled, let pending = pendingGIFFrame, let dest = gifDestination else { return }
+        guard !gifCancelled, let pending = pendingGIFFrame else { return }
+        pendingGIFFrame = nil
+        gifSkippedSinceAccept = 0
+
         let rawDelta = CMTimeSubtract(nextPTS, pending.adjustedPTS).seconds
         let clamped = max(gifMinDelay, min(10.0, rawDelta.isFinite ? rawDelta : gifMinDelay))
         // GIF 规范按 1/100 秒存储延迟，低于 0.02s 部分浏览器会强制按 0.1s 降速
         let quantized = max(0.02, (clamped * 100.0).rounded() / 100.0)
-        let frameProps: [CFString: Any] = [
-            kCGImagePropertyGIFDictionary: [
-                kCGImagePropertyGIFDelayTime: quantized,
-                kCGImagePropertyGIFUnclampedDelayTime: quantized,
-            ],
-        ]
-        CGImageDestinationAddImage(dest, pending.image, frameProps as CFDictionary)
-        pendingGIFFrame = nil
-        gifWrittenFrames += 1
+        let frame = OptimizedGIFEncoder.RawFrame(
+            width: pending.width,
+            height: pending.height,
+            rgba: pending.rgba,
+            channelOrder: .bgra,
+            delay: quantized
+        )
+        do {
+            try gifSession?.append(frame)
+            gifAppendedFrames += 1
+            if let session = gifSession, session.deduplicatedFrameCount > gifMaxDedupedFrames {
+                gifSession?.thinByHalf()
+                gifStride = min(64, gifStride * 2)
+                gifThinCount += 1
+                Log.event(.recording, "recording.gif.thin", [
+                    "dedupedFrames": "\(gifSession?.deduplicatedFrameCount ?? 0)",
+                    "maxFrames": "\(gifMaxDedupedFrames)",
+                    "stride": "\(gifStride)",
+                    "thinCount": "\(gifThinCount)",
+                ])
+            }
+        } catch {
+            Log.error(.recording, "recording.gif.appendFail", [
+                "err": error.localizedDescription,
+            ])
+        }
     }
 
     // MARK: - 收尾（mediaQueue）
@@ -1437,30 +1640,62 @@ private final class ActiveSession: @unchecked Sendable {
         continuation: CheckedContinuation<RecordingResult, Error>
     ) {
         flushPendingGIF(upTo: endPTS)
-        guard !gifCancelled, let dest = gifDestination, gifWrittenFrames > 0 else {
+        guard !gifCancelled,
+              let session = gifSession,
+              session.deduplicatedFrameCount > 0 else {
+            gifSession = nil
+            pendingGIFFrame = nil
             try? FileManager.default.removeItem(at: request.outputURL)
             continuation.resume(throwing: SCKScreenRecorder.RecorderError.emptyRecording)
             return
         }
-        let ok = CGImageDestinationFinalize(dest)
-        gifDestination = nil
-        guard ok else {
+
+        gifSession = nil
+        pendingGIFFrame = nil
+
+        let startClock = CACurrentMediaTime()
+        let tempURL = request.outputURL
+            .deletingLastPathComponent()
+            .appendingPathComponent(".tmp-\(UUID().uuidString)-\(request.outputURL.lastPathComponent)")
+
+        do {
+            let encoded = try session.finalize(to: tempURL)
+            if FileManager.default.fileExists(atPath: request.outputURL.path) {
+                try? FileManager.default.removeItem(at: request.outputURL)
+            }
+            try FileManager.default.moveItem(at: tempURL, to: request.outputURL)
+
+            let elapsedMs = Int(((CACurrentMediaTime() - startClock) * 1000.0).rounded())
+            Log.event(.recording, "recording.gif.finalize", [
+                "encoder": "optimized",
+                "frames": "\(encoded.writtenFrames)",
+                "dedupedFrames": "\(encoded.dedupedFrames)",
+                "inputFrames": "\(gifAppendedFrames)",
+                "thinCount": "\(gifThinCount)",
+                "bytes": "\(encoded.fileSizeBytes)",
+                "px": "\(width)x\(height)",
+                "ms": "\(elapsedMs)",
+            ])
+
+            continuation.resume(returning: RecordingResult(
+                format: .gif,
+                fileURL: request.outputURL,
+                pixelWidth: width,
+                pixelHeight: height,
+                duration: duration,
+                fileSizeBytes: encoded.fileSizeBytes,
+                frameCount: encoded.writtenFrames,
+                thumbnail: thumbnail,
+                isTemporaryFile: request.isTemporaryFile
+            ))
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
             try? FileManager.default.removeItem(at: request.outputURL)
-            continuation.resume(throwing: SCKScreenRecorder.RecorderError.invalidWriter("GIF 封装失败"))
-            return
+            Log.error(.recording, "recording.gif.finalizeFail", [
+                "err": error.localizedDescription,
+            ])
+            continuation.resume(throwing: SCKScreenRecorder.RecorderError.invalidWriter("GIF 封装失败：\(error.localizedDescription)"))
         }
-        let bytes = Self.fileSize(at: request.outputURL)
-        continuation.resume(returning: RecordingResult(
-            format: .gif,
-            fileURL: request.outputURL,
-            pixelWidth: width,
-            pixelHeight: height,
-            duration: duration,
-            fileSizeBytes: bytes,
-            frameCount: gifWrittenFrames,
-            thumbnail: thumbnail,
-            isTemporaryFile: request.isTemporaryFile
-        ))
     }
 
     private func shiftSampleBufferTime(_ sampleBuffer: CMSampleBuffer, offset: CMTime) -> CMSampleBuffer? {

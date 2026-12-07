@@ -36,6 +36,12 @@ final class HistorySpotlightPanel: NSObject {
         var onDeleteRecord: @MainActor (HistoryRecord) -> Bool = { _ in false }
         /// 批量清理历史（`includeStarred = false` 只清未星标），返回实际移除条数
         var onClearHistory: @MainActor (_ includeStarred: Bool) -> Int = { _ in 0 }
+        /// 打开历史录屏 / GIF 预览（视频可裁剪、压制或转 GIF）
+        var onOpenMedia: (@MainActor (HistoryRecord) -> Void)? = nil
+        /// 复制历史录屏 / GIF 原文件到系统剪贴板
+        var onCopyMediaFile: (@MainActor (HistoryRecord) -> Void)? = nil
+        /// 在访达中选中历史录屏 / GIF 原文件
+        var onRevealMediaInFinder: (@MainActor (HistoryRecord) -> Void)? = nil
 
         init(
             loadRecords: @escaping @MainActor () -> [HistoryRecord],
@@ -51,7 +57,10 @@ final class HistorySpotlightPanel: NSObject {
             onSearch: (@MainActor (HistoryFilterCriteria) -> [HistorySearchMatch])? = nil,
             appFacetsProvider: (@MainActor () -> [HistoryAppFacet])? = nil,
             onDeleteRecord: @escaping @MainActor (HistoryRecord) -> Bool = { _ in false },
-            onClearHistory: @escaping @MainActor (_ includeStarred: Bool) -> Int = { _ in 0 }
+            onClearHistory: @escaping @MainActor (_ includeStarred: Bool) -> Int = { _ in 0 },
+            onOpenMedia: (@MainActor (HistoryRecord) -> Void)? = nil,
+            onCopyMediaFile: (@MainActor (HistoryRecord) -> Void)? = nil,
+            onRevealMediaInFinder: (@MainActor (HistoryRecord) -> Void)? = nil
         ) {
             self.loadRecords = loadRecords
             self.cachedThumbnail = cachedThumbnail
@@ -67,6 +76,9 @@ final class HistorySpotlightPanel: NSObject {
             self.appFacetsProvider = appFacetsProvider
             self.onDeleteRecord = onDeleteRecord
             self.onClearHistory = onClearHistory
+            self.onOpenMedia = onOpenMedia
+            self.onCopyMediaFile = onCopyMediaFile
+            self.onRevealMediaInFinder = onRevealMediaInFinder
         }
     }
 
@@ -116,9 +128,11 @@ final class HistorySpotlightPanel: NSObject {
     private var footerReopenButton: SpotlightActionButton!
     private var footerPinButton: SpotlightActionButton!
     private var footerCopyTextButton: SpotlightActionButton!
+    private var footerActionDivider: NSView!
     private var footerCleanButton: SpotlightActionButton!
     private var footerView: NSView!
     private var hintsStack: NSStackView?
+    private var currentHintMode: FooterHintMode?
     private var actionsStack: NSStackView!
 
     private var allRecords: [HistoryRecord] = []
@@ -127,6 +141,8 @@ final class HistorySpotlightPanel: NSObject {
     private var activeSourceApp: String?
     /// 胶囊栏「★ 星标」开关（与 `@star` 叠加）
     private var starredChipActive = false
+    /// 胶囊栏「录屏」开关（与 `@rec` 叠加）
+    private var recordingsChipActive = false
     private var selectedIndex: Int?
     private var cardPool: [HistoryCardView] = []
     private var thumbnailCache: [String: NSImage] = [:]
@@ -169,7 +185,13 @@ final class HistorySpotlightPanel: NSObject {
         }
     }
 
-    func show(callbacks: Callbacks) {
+    private enum FooterHintMode: Equatable {
+        case empty
+        case image
+        case recording
+    }
+
+    func show(callbacks: Callbacks, initialRecordingsOnly: Bool = false) {
         self.callbacks = callbacks
         ensurePanelBuilt()
         guard let panel else { return }
@@ -201,10 +223,11 @@ final class HistorySpotlightPanel: NSObject {
         panel.alphaValue = 0
 
         // 清空上次搜索词与胶囊过滤态，刷新最新快捷键提示，重新加载全量记录并默认高亮第一项
-        rebuildHintsStack()
+        currentHintMode = nil
         searchField.stringValue = ""
         activeSourceApp = nil
         starredChipActive = false
+        recordingsChipActive = initialRecordingsOnly
         allRecords = callbacks.loadRecords()
         // 只剔除已不存在记录的失效缩略图，其余保留（上一轮的图直接复用，免二次解码）
         let validIDs = Set(allRecords.map(\.id))
@@ -232,7 +255,36 @@ final class HistorySpotlightPanel: NSObject {
             }
         }
 
-        Log.event(.history, "spotlight.show", ["records": "\(allRecords.count)"])
+        Log.event(.history, "spotlight.show", [
+            "records": "\(allRecords.count)",
+            "recordingsOnly": "\(initialRecordingsOnly)",
+        ])
+    }
+
+    /// 面板已打开时直接切换「录屏 / GIF」过滤状态并刷新列表
+    func setRecordingsFilter(_ active: Bool) {
+        guard isVisible else { return }
+        let previousSelectedID = selectedMatch?.record.id
+        let hadExtraFilters = starredChipActive || activeSourceApp != nil
+        if active {
+            starredChipActive = false
+            activeSourceApp = nil
+        }
+        if recordingsChipActive != active || (active && hadExtraFilters) {
+            recordingsChipActive = active
+            applySearch(
+                query: searchField.stringValue,
+                preferredRecordID: previousSelectedID,
+                preserveScroll: false
+            )
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        panel?.makeKeyAndOrderFront(nil)
+        focusSearchFieldKeepingCursor()
+        Log.event(.history, "spotlight.filter.recordings", [
+            "active": "\(recordingsChipActive)",
+            "hits": "\(matches.count)",
+        ])
     }
 
     func dismiss() {
@@ -490,38 +542,39 @@ final class HistorySpotlightPanel: NSObject {
             self?.executeReopenEdit()
         }
         let pinBtn = SpotlightActionButton(title: "贴图", symbol: "pin") { [weak self] in
-            self?.executePin()
+            self?.executeSecondaryFooterAction()
         }
         let copyTextBtn = SpotlightActionButton(title: "复制文字", symbol: "text.viewfinder") { [weak self] in
-            self?.executeCopyOCRText()
+            self?.executeTertiaryFooterAction()
         }
         footerReopenButton = reopenBtn
         footerPinButton = pinBtn
         footerCopyTextButton = copyTextBtn
 
         // 「清理」：克制入口，点开原生 NSMenu 手动清理（不关面板，走 isContextMenuOpen 免失焦关闭）
-        let cleanBtn = SpotlightActionButton(title: "清理", symbol: "trash") { [weak self] in
+        let cleanBtn = SpotlightActionButton(title: "清理", symbol: "trash", isDestructive: true) { [weak self] in
             self?.presentCleanupMenu()
         }
         footerCleanButton = cleanBtn
 
-        // 动作按钮与清理之间用一根 18pt 竖发丝线分区（清理不是高频主路径，不做视觉抢眼）
+        // 动作按钮与清理之间用一根 16pt 竖发丝线分区（清理不是高频主路径，不做视觉抢眼）
         let actionDivider = NSView()
         actionDivider.wantsLayer = true
         actionDivider.layer?.backgroundColor = DesignTokens.hair.cgColor
         actionDivider.translatesAutoresizingMaskIntoConstraints = false
         actionDivider.widthAnchor.constraint(equalToConstant: 0.5).isActive = true
-        actionDivider.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        actionDivider.heightAnchor.constraint(equalToConstant: 14).isActive = true
+        footerActionDivider = actionDivider
 
         let actionsStack = NSStackView(views: [reopenBtn, pinBtn, copyTextBtn, actionDivider, cleanBtn])
         actionsStack.orientation = .horizontal
         actionsStack.alignment = .centerY
-        actionsStack.spacing = 6
+        actionsStack.spacing = 4
         actionsStack.translatesAutoresizingMaskIntoConstraints = false
         footer.addSubview(actionsStack)
         self.actionsStack = actionsStack
 
-        rebuildHintsStack()
+        rebuildHintsIfNeeded(mode: .empty, force: true)
 
         NSLayoutConstraint.activate([
             searchBar.topAnchor.constraint(equalTo: container.topAnchor),
@@ -584,36 +637,53 @@ final class HistorySpotlightPanel: NSObject {
         ])
     }
 
-    private func rebuildHintsStack() {
+    private func rebuildHintsIfNeeded(mode: FooterHintMode, force: Bool = false) {
+        guard force || currentHintMode != mode else { return }
+        currentHintMode = mode
+        rebuildHintsStack(for: mode)
+    }
+
+    private func rebuildHintsStack(for mode: FooterHintMode) {
         guard let footerView, let actionsStack else { return }
         hintsStack?.removeFromSuperview()
-        let stack = buildHintsStack()
+        let stack = buildHintsStack(for: mode)
         stack.translatesAutoresizingMaskIntoConstraints = false
         footerView.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: footerView.leadingAnchor, constant: 16),
             stack.centerYAnchor.constraint(equalTo: footerView.centerYAnchor),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: actionsStack.leadingAnchor, constant: -10),
+            stack.trailingAnchor.constraint(lessThanOrEqualTo: actionsStack.leadingAnchor, constant: -16),
         ])
         hintsStack = stack
     }
 
-    private func buildHintsStack() -> NSStackView {
+    private func buildHintsStack(for mode: FooterHintMode) -> NSStackView {
         let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
-        let items: [(String, String)] = [
-            (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyImage")), "复制原图"),
-            (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "reopenEdit")), "重新编辑"),
-            (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "pin")), "贴图"),
-            (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyOCR")), "复制文字"),
-            (HotkeySpec.compactDisplay(spotlightHotkeyCombo(for: "toggleStar", settings: settings)), "星标"),
-            ("Esc", "关闭"),
-        ]
+        let items: [(String, String)]
+        switch mode {
+        case .empty:
+            items = [
+                ("Esc", "关闭"),
+            ]
+        case .recording:
+            items = [
+                (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyImage")), "打开预览"),
+                (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyOCR")), "复制文件"),
+                ("Esc", "关闭"),
+            ]
+        case .image:
+            items = [
+                (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyImage")), "复制原图"),
+                (HotkeySpec.compactDisplay(spotlightHotkeyCombo(for: "toggleStar", settings: settings)), "星标"),
+                ("Esc", "关闭"),
+            ]
+        }
         var views: [NSView] = []
         for (idx, item) in items.enumerated() {
             let cap = SpotlightKbdCapsule(text: item.0)
             let text = NSTextField(labelWithString: item.1)
             text.font = DesignTokens.Font.note
-            text.textColor = NSColor(white: 0.12, alpha: 0.85)
+            text.textColor = DesignTokens.label2
             let pair = NSStackView(views: [cap, text])
             pair.orientation = .horizontal
             pair.alignment = .centerY
@@ -623,7 +693,7 @@ final class HistorySpotlightPanel: NSObject {
             if idx < items.count - 1 {
                 let dot = NSTextField(labelWithString: "·")
                 dot.font = DesignTokens.Font.note
-                dot.textColor = NSColor(white: 0.12, alpha: 0.45)
+                dot.textColor = DesignTokens.label3
                 views.append(dot)
             }
         }
@@ -675,7 +745,7 @@ final class HistorySpotlightPanel: NSObject {
 
     /// 胶囊栏或搜索框 `@` 语法带来的额外筛选是否生效
     private var hasActiveStructuredFilter: Bool {
-        starredChipActive || activeSourceApp != nil
+        starredChipActive || recordingsChipActive || activeSourceApp != nil
     }
 
     /// 星标快捷键（设置里尚未注册 toggleStar 时回落到产品约定的 ⌘S）
@@ -691,7 +761,8 @@ final class HistorySpotlightPanel: NSObject {
         let criteria = HistoryFilterCriteria(
             query: query,
             starredOnly: starredChipActive,
-            sourceApp: activeSourceApp
+            sourceApp: activeSourceApp,
+            recordingsOnly: recordingsChipActive
         )
         matches = callbacks?.onSearch?(criteria) ?? HistorySearch.filter(allRecords, criteria: criteria)
 
@@ -926,12 +997,59 @@ final class HistorySpotlightPanel: NSObject {
     }
 
     private func updateFooterActionButtons() {
-        let hasSelection = selectedMatch != nil
-        footerReopenButton.isEnabled = hasSelection
-        footerPinButton.isEnabled = hasSelection
-        footerCopyTextButton.isEnabled = hasSelection
+        let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+        let selectedRecord = selectedMatch?.record
+
+        if let selectedRecord, selectedRecord.isMediaRecording {
+            footerReopenButton.update(title: "打开", symbol: "play.circle")
+            footerReopenButton.isHidden = false
+            footerReopenButton.isEnabled = true
+            footerReopenButton.toolTip = "打开预览 / 裁剪 (\(HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyImage"))))"
+
+            footerPinButton.update(title: "复制文件", symbol: "doc.on.doc")
+            footerPinButton.isHidden = false
+            footerPinButton.isEnabled = true
+            footerPinButton.toolTip = "复制文件 (\(HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyOCR"))))"
+
+            footerCopyTextButton.update(title: "访达", symbol: "folder")
+            footerCopyTextButton.isHidden = false
+            footerCopyTextButton.isEnabled = true
+            footerCopyTextButton.toolTip = "在访达中显示"
+
+            footerActionDivider.isHidden = false
+            rebuildHintsIfNeeded(mode: .recording)
+        } else if let selectedRecord {
+            footerReopenButton.update(title: "重编", symbol: "pencil.and.outline")
+            footerReopenButton.isHidden = false
+            footerReopenButton.isEnabled = true
+            footerReopenButton.toolTip = "重新编辑 (\(HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "reopenEdit"))))"
+
+            footerPinButton.update(title: "贴图", symbol: "pin")
+            footerPinButton.isHidden = false
+            footerPinButton.isEnabled = true
+            footerPinButton.toolTip = "贴图到桌面 (\(HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "pin"))))"
+
+            let hasOCR = !selectedRecord.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            footerCopyTextButton.update(title: "复制文字", symbol: "text.viewfinder")
+            footerCopyTextButton.isHidden = !hasOCR
+            footerCopyTextButton.isEnabled = hasOCR
+            footerCopyTextButton.toolTip = hasOCR
+                ? "复制识别文字 (\(HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyOCR"))))"
+                : nil
+
+            footerActionDivider.isHidden = false
+            rebuildHintsIfNeeded(mode: .image)
+        } else {
+            footerReopenButton.isHidden = true
+            footerPinButton.isHidden = true
+            footerCopyTextButton.isHidden = true
+            footerActionDivider.isHidden = true
+            rebuildHintsIfNeeded(mode: .empty)
+        }
+
         // 清理：库里有东西才亮（菜单项再按各自计数单独置灰）
         footerCleanButton?.isEnabled = !allRecords.isEmpty
+        footerCleanButton?.toolTip = "清理历史记录"
     }
 
     // MARK: - 动作执行
@@ -941,11 +1059,12 @@ final class HistorySpotlightPanel: NSObject {
         // 「清空搜索」同时复位胶囊过滤态（否则用户会以为清空无效）
         activeSourceApp = nil
         starredChipActive = false
+        recordingsChipActive = false
         applySearch(query: "", preferredRecordID: nil, preserveScroll: false)
         focusSearchField()
     }
 
-    // MARK: - 胶囊栏：全部 / ★ 星标 / 高频来源 App
+    // MARK: - 胶囊栏：全部 / ★ 星标 / 录屏 / 高频来源 App
 
     private func rebuildFilterChips() {
         guard let filterBar else { return }
@@ -954,12 +1073,14 @@ final class HistorySpotlightPanel: NSObject {
 
     private func filterChipModels() -> [SpotlightFilterChipModel] {
         let starredCount = allRecords.reduce(0) { $0 + ($1.isStarred ? 1 : 0) }
+        let recordingsCount = allRecords.reduce(0) { $0 + ($1.isMediaRecording ? 1 : 0) }
         let facets: [HistoryAppFacet] = callbacks?.appFacetsProvider?()
             ?? HistorySearch.appFacets(from: allRecords, limit: Spec.maxAppChips)
 
         let query = searchField.stringValue
         let typedApps = Self.appTokens(in: query)
         let wantsStar = Self.queryRequestsStar(query)
+        let wantsRec = Self.queryRequestsRecordings(query)
 
         var models: [SpotlightFilterChipModel] = [
             SpotlightFilterChipModel(
@@ -977,6 +1098,17 @@ final class HistorySpotlightPanel: NSObject {
                 isHighlighted: wantsStar
             ),
         ]
+        if recordingsCount > 0 || recordingsChipActive {
+            models.append(
+                SpotlightFilterChipModel(
+                    kind: .recordings,
+                    title: "录屏",
+                    count: recordingsCount,
+                    isSelected: recordingsChipActive,
+                    isHighlighted: wantsRec
+                )
+            )
+        }
         for facet in facets.prefix(Spec.maxAppChips) {
             models.append(
                 SpotlightFilterChipModel(
@@ -999,8 +1131,11 @@ final class HistorySpotlightPanel: NSObject {
         case .all:
             activeSourceApp = nil
             starredChipActive = false
+            recordingsChipActive = false
         case .starred:
             starredChipActive.toggle()
+        case .recordings:
+            recordingsChipActive.toggle()
         case .app(let name):
             if let current = activeSourceApp, current.caseInsensitiveCompare(name) == .orderedSame {
                 activeSourceApp = nil
@@ -1014,6 +1149,7 @@ final class HistorySpotlightPanel: NSObject {
         focusSearchFieldKeepingCursor()
         Log.event(.history, "spotlight.filter.chip", [
             "starred": "\(starredChipActive)",
+            "recordings": "\(recordingsChipActive)",
             "app": activeSourceApp ?? "-",
             "hits": "\(matches.count)",
         ])
@@ -1025,7 +1161,10 @@ final class HistorySpotlightPanel: NSObject {
             let token = String(raw)
             guard token.hasPrefix("@") else { return nil }
             let name = token.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, name.lowercased() != "star", name != "星标" else { return nil }
+            let lower = name.lowercased()
+            guard !name.isEmpty,
+                  lower != "star", name != "星标",
+                  lower != "rec", name != "录屏", lower != "video", lower != "gif" else { return nil }
             return name
         }
     }
@@ -1036,6 +1175,16 @@ final class HistorySpotlightPanel: NSObject {
             guard token.hasPrefix("@") else { return false }
             let name = token.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
             return name.lowercased() == "star" || name == "星标"
+        }
+    }
+
+    private static func queryRequestsRecordings(_ query: String) -> Bool {
+        query.split(whereSeparator: \.isWhitespace).contains { raw in
+            let token = String(raw)
+            guard token.hasPrefix("@") else { return false }
+            let name = token.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = name.lowercased()
+            return lower == "rec" || name == "录屏" || lower == "video" || lower == "gif"
         }
     }
 
@@ -1075,8 +1224,90 @@ final class HistorySpotlightPanel: NSObject {
         toggleStar(recordID: record.id)
     }
 
+    private func mediaFileExists(for record: HistoryRecord) -> Bool {
+        guard let path = record.mediaFilePath else { return false }
+        return FileManager.default.fileExists(atPath: path)
+    }
+
+    private func handleMissingMediaFile(for record: HistoryRecord) {
+        guard let callbacks else {
+            CaptureToast.show(message: "原视频文件已移动或删除", status: .warn)
+            return
+        }
+        isContextMenuOpen = true
+        let alert = NSAlert()
+        alert.messageText = "原视频文件已移动或删除"
+        alert.informativeText = record.mediaFilePath ?? record.windowTitle ?? "该条录屏的原文件在磁盘上已不存在，是否从视觉记忆库中移除这条失效记录？"
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "移除这条失效记录")
+        alert.addButton(withTitle: "保留")
+        let response = alert.runModal()
+        isContextMenuOpen = false
+
+        if response == .alertFirstButtonReturn {
+            if callbacks.onDeleteRecord(record) {
+                allRecords.removeAll { $0.id == record.id }
+                thumbnailCache.removeValue(forKey: record.id)
+                applySearch(
+                    query: searchField.stringValue,
+                    preferredRecordID: nil,
+                    preserveScroll: true
+                )
+                focusSearchFieldKeepingCursor()
+                CaptureToast.show(message: "已移除失效记录", status: .ok)
+                Log.event(.history, "spotlight.media.missing_removed", ["id": record.id])
+            }
+        } else {
+            CaptureToast.show(message: "原视频文件已移动或删除", status: .warn)
+            focusSearchFieldKeepingCursor()
+        }
+    }
+
+    private func executeOpenMedia() {
+        guard let record = selectedMatch?.record, let callbacks else { return }
+        guard mediaFileExists(for: record) else {
+            handleMissingMediaFile(for: record)
+            return
+        }
+        dismissInternal(restoreFocus: false, notifyDismiss: true)
+        callbacks.onOpenMedia?(record)
+        Log.event(.history, "spotlight.action.openMedia", [
+            "id": record.id, "kind": record.mediaKind.rawValue,
+        ])
+    }
+
+    private func executeCopyMediaFile() {
+        guard let record = selectedMatch?.record, let callbacks else { return }
+        guard mediaFileExists(for: record) else {
+            handleMissingMediaFile(for: record)
+            return
+        }
+        dismissInternal(restoreFocus: true, notifyDismiss: true)
+        callbacks.onCopyMediaFile?(record)
+        Log.event(.history, "spotlight.action.copyMediaFile", [
+            "id": record.id, "kind": record.mediaKind.rawValue,
+        ])
+    }
+
+    private func executeRevealMediaInFinder() {
+        guard let record = selectedMatch?.record, let callbacks else { return }
+        guard mediaFileExists(for: record) else {
+            handleMissingMediaFile(for: record)
+            return
+        }
+        dismissInternal(restoreFocus: false, notifyDismiss: true)
+        callbacks.onRevealMediaInFinder?(record)
+        Log.event(.history, "spotlight.action.revealMedia", [
+            "id": record.id, "kind": record.mediaKind.rawValue,
+        ])
+    }
+
     private func executeCopyImage() {
         guard let record = selectedMatch?.record, let callbacks else { return }
+        if record.isMediaRecording {
+            executeOpenMedia()
+            return
+        }
         dismissInternal(restoreFocus: true, notifyDismiss: true)
         callbacks.onCopyImage(record)
         Log.event(.history, "spotlight.action.copyImage", ["id": record.id])
@@ -1084,6 +1315,10 @@ final class HistorySpotlightPanel: NSObject {
 
     private func executeReopenEdit() {
         guard let record = selectedMatch?.record, let callbacks else { return }
+        if record.isMediaRecording {
+            executeOpenMedia()
+            return
+        }
         // 重开编辑会立即激活编辑器窗口，不把焦点归还给旧 App
         dismissInternal(restoreFocus: false, notifyDismiss: true)
         callbacks.onReopenEdit(record)
@@ -1092,13 +1327,37 @@ final class HistorySpotlightPanel: NSObject {
 
     private func executePin() {
         guard let record = selectedMatch?.record, let callbacks else { return }
+        if record.isMediaRecording {
+            CaptureToast.show(message: "录屏暂不支持贴到桌面", status: .warn)
+            return
+        }
         dismissInternal(restoreFocus: true, notifyDismiss: true)
         callbacks.onPin(record)
         Log.event(.history, "spotlight.action.pin", ["id": record.id])
     }
 
+    private func executeSecondaryFooterAction() {
+        if selectedMatch?.record.isMediaRecording == true {
+            executeCopyMediaFile()
+        } else {
+            executePin()
+        }
+    }
+
+    private func executeTertiaryFooterAction() {
+        if selectedMatch?.record.isMediaRecording == true {
+            executeRevealMediaInFinder()
+        } else {
+            executeCopyOCRText()
+        }
+    }
+
     private func executeCopyOCRText() {
         guard let record = selectedMatch?.record, let callbacks else { return }
+        if record.isMediaRecording {
+            executeCopyMediaFile()
+            return
+        }
         dismissInternal(restoreFocus: true, notifyDismiss: true)
         callbacks.onCopyOCRText(record)
         Log.event(.history, "spotlight.action.copyOCR", ["id": record.id])
@@ -1202,7 +1461,7 @@ final class HistorySpotlightPanel: NSObject {
         isDragSuspended = true
         let started = ImageDragCoordinator.shared.beginFileDrag(
             fileURL: fileURL,
-            previewImage: thumbnailCache[record.id],
+            previewImage: thumbnailCache[record.id] ?? cachedThumbnailImage(for: record),
             from: view,
             event: event,
             onEnd: { [weak self] dropped in
@@ -1236,7 +1495,8 @@ final class HistorySpotlightPanel: NSObject {
         menu.delegate = self
         let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
         // 右键菜单首段：星标置顶 / 取消星标（随当前条目状态切换文案）
-        let isStarred = matches[index].record.isStarred
+        let record = matches[index].record
+        let isStarred = record.isStarred
         let currentStarTitle = isStarred ? "取消星标" : "星标置顶"
         let starSymbol = isStarred ? "star.slash" : "star"
 
@@ -1247,15 +1507,17 @@ final class HistorySpotlightPanel: NSObject {
             actionKey: String
         ) -> NSMenuItem {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            let combo = spotlightHotkeyCombo(for: actionKey, settings: settings)
-            if let spec = HotkeySpec.parse(combo, allowBare: false, allowNamedBare: true) {
-                item.keyEquivalentModifierMask = EditorKeyRouter.nsEventFlags(spec.modifiers)
-                if spec.keyCode == 36 {
-                    item.keyEquivalent = "\r"
-                } else {
-                    let parts = combo.lowercased().split(separator: "+").map(String.init)
-                    if let last = parts.last, last.count == 1 {
-                        item.keyEquivalent = last
+            if !actionKey.isEmpty {
+                let combo = spotlightHotkeyCombo(for: actionKey, settings: settings)
+                if let spec = HotkeySpec.parse(combo, allowBare: false, allowNamedBare: true) {
+                    item.keyEquivalentModifierMask = EditorKeyRouter.nsEventFlags(spec.modifiers)
+                    if spec.keyCode == 36 {
+                        item.keyEquivalent = "\r"
+                    } else {
+                        let parts = combo.lowercased().split(separator: "+").map(String.init)
+                        if let last = parts.last, last.count == 1 {
+                            item.keyEquivalent = last
+                        }
                     }
                 }
             }
@@ -1265,18 +1527,25 @@ final class HistorySpotlightPanel: NSObject {
         }
 
         menu.addItem(makeMenuItem(title: currentStarTitle, action: #selector(menuToggleStar(_:)), symbol: starSymbol, actionKey: "toggleStar"))
-        menu.addItem(makeMenuItem(title: "复制原图", action: #selector(menuCopyImage(_:)), symbol: "doc.on.doc", actionKey: "copyImage"))
-        menu.addItem(makeMenuItem(title: "重新打开编辑", action: #selector(menuReopenEdit(_:)), symbol: "pencil.and.outline", actionKey: "reopenEdit"))
-        menu.addItem(makeMenuItem(title: "贴到桌面", action: #selector(menuPin(_:)), symbol: "pin", actionKey: "pin"))
-        menu.addItem(makeMenuItem(title: "复制识别文字", action: #selector(menuCopyOCR(_:)), symbol: "text.viewfinder", actionKey: "copyOCR"))
+        if record.isMediaRecording {
+            menu.addItem(makeMenuItem(title: "打开预览 / 裁剪", action: #selector(menuOpenMedia(_:)), symbol: "play.rectangle", actionKey: "copyImage"))
+            menu.addItem(makeMenuItem(title: "复制文件", action: #selector(menuCopyMediaFile(_:)), symbol: "doc.on.doc", actionKey: "copyOCR"))
+            menu.addItem(makeMenuItem(title: "在访达中显示", action: #selector(menuRevealMediaInFinder(_:)), symbol: "folder", actionKey: ""))
+        } else {
+            menu.addItem(makeMenuItem(title: "复制原图", action: #selector(menuCopyImage(_:)), symbol: "doc.on.doc", actionKey: "copyImage"))
+            menu.addItem(makeMenuItem(title: "重新打开编辑", action: #selector(menuReopenEdit(_:)), symbol: "pencil.and.outline", actionKey: "reopenEdit"))
+            menu.addItem(makeMenuItem(title: "贴到桌面", action: #selector(menuPin(_:)), symbol: "pin", actionKey: "pin"))
+            menu.addItem(makeMenuItem(title: "复制识别文字", action: #selector(menuCopyOCR(_:)), symbol: "text.viewfinder", actionKey: "copyOCR"))
+        }
 
         // 危险操作分区：删除当前选中单条（快捷键 ⌘⌫，标题轻度红提示）
         menu.addItem(.separator())
-        let deleteItem = NSMenuItem(title: "删除", action: #selector(menuDelete(_:)), keyEquivalent: "\u{8}")
+        let deleteTitle = record.isMediaRecording ? "移除历史记录" : "删除"
+        let deleteItem = NSMenuItem(title: deleteTitle, action: #selector(menuDelete(_:)), keyEquivalent: "\u{8}")
         deleteItem.keyEquivalentModifierMask = [.command]
         deleteItem.image = TBIcon.symbolImage(named: "trash", pointSize: 13, weight: .medium, hierarchical: false)
         deleteItem.attributedTitle = NSAttributedString(
-            string: "删除",
+            string: deleteTitle,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 13, weight: .regular),
                 .foregroundColor: DesignTokens.statusWarn,
@@ -1322,6 +1591,9 @@ final class HistorySpotlightPanel: NSObject {
         menu.popUp(positioning: nil, at: origin, in: footerCleanButton)
     }
 
+    @objc private func menuOpenMedia(_ sender: Any?) { executeOpenMedia() }
+    @objc private func menuCopyMediaFile(_ sender: Any?) { executeCopyMediaFile() }
+    @objc private func menuRevealMediaInFinder(_ sender: Any?) { executeRevealMediaInFinder() }
     @objc private func menuCopyImage(_ sender: Any?) { executeCopyImage() }
     @objc private func menuToggleStar(_ sender: Any?) { executeToggleStarOnSelection() }
     @objc private func menuReopenEdit(_ sender: Any?) { executeReopenEdit() }
@@ -1808,6 +2080,7 @@ private struct SpotlightFilterChipModel: Equatable {
     enum Kind: Equatable {
         case all
         case starred
+        case recordings
         case app(String)
     }
 
@@ -1964,7 +2237,14 @@ private final class SpotlightFilterChip: NSView {
 
     func apply(_ model: SpotlightFilterChipModel) {
         self.model = model
-        toolTip = model.kind == .starred ? "只看星标（也可输入 @star）" : nil
+        switch model.kind {
+        case .starred:
+            toolTip = "只看星标（也可输入 @star）"
+        case .recordings:
+            toolTip = "只看录屏与 GIF（也可输入 @rec）"
+        case .all, .app:
+            toolTip = nil
+        }
         refreshAppearance()
     }
 
@@ -2165,31 +2445,44 @@ private final class SpotlightIconButton: NSButton {
 
 @MainActor
 private final class SpotlightActionButton: NSButton {
-    private let labelText: String
+    private var labelText: String
+    private var symbolName: String
+    private let isDestructive: Bool
     private let onTap: () -> Void
     private var isHot = false
     private var isPressed = false
     private var trackingArea: NSTrackingArea?
 
     override var isEnabled: Bool {
-        didSet { applyStyle() }
+        didSet { applyStyle(animated: false) }
     }
 
-    init(title: String, symbol: String, onTap: @escaping () -> Void) {
+    init(title: String, symbol: String, isDestructive: Bool = false, onTap: @escaping () -> Void) {
         self.labelText = title
+        self.symbolName = symbol
+        self.isDestructive = isDestructive
         self.onTap = onTap
         super.init(frame: .zero)
         isBordered = false
         bezelStyle = .regularSquare
         imagePosition = .imageLeading
         imageHugsTitle = true
-        image = TBIcon.symbolImage(named: symbol, pointSize: 11, weight: .medium, hierarchical: false)
+        image = TBIcon.symbolImage(named: symbol, pointSize: 11.5, weight: .medium, hierarchical: false)
         wantsLayer = true
         layer?.cornerRadius = DesignTokens.Radius.sm
-        layer?.borderWidth = 0.5
+        layer?.borderWidth = 0
         target = self
         action = #selector(tapped)
-        applyStyle()
+        applyStyle(animated: false)
+    }
+
+    func update(title: String, symbol: String) {
+        guard labelText != title || symbolName != symbol else { return }
+        labelText = title
+        symbolName = symbol
+        image = TBIcon.symbolImage(named: symbol, pointSize: 11.5, weight: .medium, hierarchical: false)
+        invalidateIntrinsicContentSize()
+        applyStyle(animated: false)
     }
 
     @available(*, unavailable)
@@ -2201,7 +2494,7 @@ private final class SpotlightActionButton: NSButton {
         let textW = (labelText as NSString).size(withAttributes: [
             .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
         ]).width
-        return NSSize(width: ceil(textW) + 28, height: 24)
+        return NSSize(width: ceil(textW) + 30, height: 24)
     }
 
     override func updateTrackingAreas() {
@@ -2221,28 +2514,28 @@ private final class SpotlightActionButton: NSButton {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyStyle()
+        applyStyle(animated: false)
     }
 
     override func mouseEntered(with event: NSEvent) {
         isHot = true
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHot = false
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
-        applyStyle()
+        applyStyle(animated: false)
         TactilePress.animate(view: self, pressed: true, scale: 0.96)
         super.mouseDown(with: event)
         isPressed = false
         TactilePress.animate(view: self, pressed: false)
-        applyStyle()
+        applyStyle(animated: false)
     }
 
     @objc private func tapped() {
@@ -2250,30 +2543,59 @@ private final class SpotlightActionButton: NSButton {
         onTap()
     }
 
-    private func applyStyle() {
+    private func applyStyle(animated: Bool) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let bgColor: NSColor
+            let fgColor: NSColor
+
             if !isEnabled {
-                layer?.backgroundColor = NSColor(white: 0.97, alpha: 0.76).cgColor
-                layer?.borderColor = NSColor.black.withAlphaComponent(0.07).cgColor
-                contentTintColor = DesignTokens.label3
-                alphaValue = 0.65
+                bgColor = .clear
+                fgColor = DesignTokens.label3
+                alphaValue = 0.55
             } else {
                 alphaValue = 1
-                let bg: NSColor = isPressed
-                    ? NSColor(white: 0.91, alpha: 0.98)
-                    : (isHot
-                        ? NSColor(white: 0.955, alpha: 0.98)
-                        : NSColor(white: 0.99, alpha: 0.96))
-                layer?.backgroundColor = bg.cgColor
-                layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
-                contentTintColor = DesignTokens.label1
+                if isDestructive {
+                    if isPressed {
+                        bgColor = DesignTokens.statusError.withAlphaComponent(0.14)
+                        fgColor = DesignTokens.statusError
+                    } else if isHot {
+                        bgColor = DesignTokens.statusError.withAlphaComponent(0.09)
+                        fgColor = DesignTokens.statusError
+                    } else {
+                        bgColor = .clear
+                        fgColor = DesignTokens.label3
+                    }
+                } else {
+                    if isPressed {
+                        bgColor = NSColor.labelColor.withAlphaComponent(0.12)
+                        fgColor = DesignTokens.label1
+                    } else if isHot {
+                        bgColor = NSColor.labelColor.withAlphaComponent(0.07)
+                        fgColor = DesignTokens.label1
+                    } else {
+                        bgColor = .clear
+                        fgColor = DesignTokens.label2
+                    }
+                }
             }
 
+            layer?.borderWidth = 0
+            let targetBG = bgColor.cgColor
+            if animated && !DesignTokens.Motion.reduceMotion, let layer {
+                let anim = CABasicAnimation(keyPath: "backgroundColor")
+                anim.fromValue = layer.presentation()?.backgroundColor ?? layer.backgroundColor
+                anim.toValue = targetBG
+                anim.duration = 0.12
+                anim.timingFunction = DesignTokens.Motion.easeOutStrong
+                layer.add(anim, forKey: "ghostHoverBg")
+            }
+            layer?.backgroundColor = targetBG
+            contentTintColor = fgColor
             attributedTitle = NSAttributedString(
                 string: " \(labelText)",
                 attributes: [
                     .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
-                    .foregroundColor: isEnabled ? DesignTokens.label1 : DesignTokens.label3,
+                    .foregroundColor: fgColor,
                 ]
             )
         }
@@ -2534,6 +2856,8 @@ private final class HistoryCardView: NSView {
     private let thumbImageView = NSImageView()
     private let editableBadge = NSView()
     private let editableLabel = NSTextField(labelWithString: "✎ 可重编")
+    private let mediaBadge = NSView()
+    private let mediaBadgeLabel = NSTextField(labelWithString: "")
     private let starButton = SpotlightStarButton()
     private let appLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
@@ -2576,6 +2900,20 @@ private final class HistoryCardView: NSView {
         editableLabel.textColor = NSColor.white.withAlphaComponent(0.95)
         editableLabel.translatesAutoresizingMaskIntoConstraints = false
         editableBadge.addSubview(editableLabel)
+
+        mediaBadge.wantsLayer = true
+        mediaBadge.layer?.cornerRadius = 6
+        mediaBadge.layer?.borderWidth = 0.5
+        mediaBadge.layer?.backgroundColor = NSColor(srgbRed: 18/255.0, green: 18/255.0, blue: 22/255.0, alpha: 0.78).cgColor
+        mediaBadge.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        mediaBadge.isHidden = true
+        mediaBadge.translatesAutoresizingMaskIntoConstraints = false
+        thumbContainer.addSubview(mediaBadge)
+
+        mediaBadgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+        mediaBadgeLabel.textColor = NSColor.white.withAlphaComponent(0.96)
+        mediaBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        mediaBadge.addSubview(mediaBadgeLabel)
 
         appLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         appLabel.textColor = DesignTokens.label1
@@ -2627,6 +2965,14 @@ private final class HistoryCardView: NSView {
             editableLabel.trailingAnchor.constraint(equalTo: editableBadge.trailingAnchor, constant: -6),
             editableLabel.centerYAnchor.constraint(equalTo: editableBadge.centerYAnchor),
 
+            mediaBadge.trailingAnchor.constraint(equalTo: thumbContainer.trailingAnchor, constant: -6),
+            mediaBadge.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -6),
+            mediaBadge.heightAnchor.constraint(equalToConstant: 18),
+
+            mediaBadgeLabel.leadingAnchor.constraint(equalTo: mediaBadge.leadingAnchor, constant: 6),
+            mediaBadgeLabel.trailingAnchor.constraint(equalTo: mediaBadge.trailingAnchor, constant: -6),
+            mediaBadgeLabel.centerYAnchor.constraint(equalTo: mediaBadge.centerYAnchor),
+
             appLabel.topAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: 7),
             appLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
             appLabel.trailingAnchor.constraint(lessThanOrEqualTo: metaLabel.leadingAnchor, constant: -6),
@@ -2667,11 +3013,18 @@ private final class HistoryCardView: NSView {
         }
 
         editableBadge.isHidden = !record.hasEditableAnnotations
+        configureMediaBadge(for: record)
         starButton.setStarred(record.isStarred)
         starButton.setCardHovered(isHovered)
 
         let sourceTitle = record.sourceApp?.trimmingCharacters(in: .whitespacesAndNewlines)
-        appLabel.stringValue = (sourceTitle?.isEmpty == false) ? sourceTitle! : "截图"
+        if let sourceTitle, !sourceTitle.isEmpty {
+            appLabel.stringValue = sourceTitle
+        } else if record.isMediaRecording {
+            appLabel.stringValue = record.mediaKind == .gif ? "GIF 录制" : "屏幕录制"
+        } else {
+            appLabel.stringValue = "截图"
+        }
         metaLabel.stringValue = metaText
 
         if let snippet = match.matchedSnippet, !snippet.isEmpty {
@@ -2688,6 +3041,16 @@ private final class HistoryCardView: NSView {
                     .foregroundColor: DesignTokens.label3,
                 ]
             )
+        } else if record.isMediaRecording {
+            let fallbackText = record.mediaFileURL?.lastPathComponent
+                ?? (record.mediaKind == .gif ? "GIF 动图" : "MP4 录屏")
+            snippetLabel.attributedStringValue = NSAttributedString(
+                string: fallbackText,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: 11.5),
+                    .foregroundColor: DesignTokens.label3,
+                ]
+            )
         } else {
             snippetLabel.attributedStringValue = NSAttributedString(
                 string: "无识别文字",
@@ -2699,6 +3062,36 @@ private final class HistoryCardView: NSView {
         }
 
         applyVisualState()
+    }
+
+    private func configureMediaBadge(for record: HistoryRecord) {
+        guard record.isMediaRecording else {
+            mediaBadge.isHidden = true
+            return
+        }
+        mediaBadge.isHidden = false
+        let fileExists = record.mediaFilePath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        if !fileExists {
+            mediaBadge.layer?.backgroundColor = NSColor(srgbRed: 0.45, green: 0.16, blue: 0.16, alpha: 0.84).cgColor
+            mediaBadge.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
+            mediaBadgeLabel.stringValue = record.mediaKind == .gif ? "GIF · 已移动" : "文件已移动"
+            return
+        }
+        mediaBadge.layer?.backgroundColor = NSColor(srgbRed: 18/255.0, green: 18/255.0, blue: 22/255.0, alpha: 0.78).cgColor
+        mediaBadge.layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        switch record.mediaKind {
+        case .video:
+            let durationText = RecordingGeometry.formatDuration(record.mediaDuration ?? 0)
+            mediaBadgeLabel.stringValue = "▶ \(durationText)"
+        case .gif:
+            if let bytes = record.mediaFileSizeBytes, bytes > 0 {
+                mediaBadgeLabel.stringValue = "GIF · \(RecordingGeometry.formatBytes(bytes))"
+            } else {
+                mediaBadgeLabel.stringValue = "GIF"
+            }
+        case .image:
+            mediaBadge.isHidden = true
+        }
     }
 
     func setSelected(_ selected: Bool) {

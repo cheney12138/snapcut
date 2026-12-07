@@ -5,6 +5,7 @@ import Carbon.HIToolbox
 ///
 /// 行为约束：
 /// - 触发后立刻显示，每秒递减；到 0 自动进入区域截图（冻结屏幕）
+/// - **Return / Enter 立即开始**（跳过剩余倒计时）
 /// - **Esc 取消**（取消后不做任何截图）
 /// - 跟随鼠标所在显示器居中偏上，不抢焦点（nonactivating），不影响用户布局窗口
 @MainActor
@@ -17,6 +18,8 @@ final class CountdownHUD {
     private var onFinish: (() -> Void)?
     private var onCancel: (() -> Void)?
     private var escHotkeyID: UInt32?
+    private var returnHotkeyID: UInt32?
+    private var keypadEnterHotkeyID: UInt32?
     /// 定位矩形（全局坐标，可选）：非空时玻璃卡居中于选区
     private var anchorRect: CGRect?
 
@@ -72,6 +75,16 @@ final class CountdownHUD {
             keyCode: kVK_Escape, modifiers: []
         ) { [weak self] in
             self?.cancel()
+        }
+        returnHotkeyID = CarbonHotKeyCenter.shared.register(
+            keyCode: kVK_Return, modifiers: []
+        ) { [weak self] in
+            self?.finish()
+        }
+        keypadEnterHotkeyID = CarbonHotKeyCenter.shared.register(
+            keyCode: kVK_ANSI_KeypadEnter, modifiers: []
+        ) { [weak self] in
+            self?.finish()
         }
         Log.event(.app, "countdown.start", ["seconds": "\(remaining)"])
     }
@@ -133,11 +146,11 @@ final class CountdownHUD {
         number.frame = NSRect(x: 0, y: 36, width: cardSize.width, height: 76)
         container.addSubview(number)
 
-        let hint = NSTextField(labelWithString: "按 Esc 取消")
-        hint.font = .systemFont(ofSize: 11.5, weight: .medium)
+        let hint = NSTextField(labelWithString: "Enter 立即开始 · Esc 取消")
+        hint.font = .systemFont(ofSize: 11, weight: .medium)
         hint.alignment = .center
         hint.textColor = DesignTokens.label2
-        hint.frame = NSRect(x: 0, y: 16, width: cardSize.width, height: 16)
+        hint.frame = NSRect(x: 6, y: 16, width: cardSize.width - 12, height: 16)
         container.addSubview(hint)
 
         panel.contentView = outer
@@ -219,16 +232,16 @@ final class CountdownHUD {
     }
 
     private func finish() {
-        let action = onFinish
+        guard let action = onFinish else { return }
         stop()
-        action?()
+        action()
     }
 
     private func cancel() {
-        let action = onCancel
+        guard let action = onCancel else { return }
         stop()
         Log.event(.app, "countdown.cancel")
-        action?()
+        action()
     }
 
     private func stop() {
@@ -236,6 +249,10 @@ final class CountdownHUD {
         timer = nil
         CarbonHotKeyCenter.shared.unregister(escHotkeyID)
         escHotkeyID = nil
+        CarbonHotKeyCenter.shared.unregister(returnHotkeyID)
+        returnHotkeyID = nil
+        CarbonHotKeyCenter.shared.unregister(keypadEnterHotkeyID)
+        keypadEnterHotkeyID = nil
         panel?.orderOut(nil)
         panel = nil
         label = nil

@@ -43,9 +43,37 @@ final class RecordingRegionBorderView: NSView {
         CATransaction.commit()
     }
 
-    func setRecordingActive(_ paused: Bool) {
+    enum BorderMode {
+        case recording   // 呼吸红框
+        case paused      // 静态琥珀框
+        case annotating  // 画板标注蓝框（DesignTokens.accent，柔和脉冲，清楚告知用户此刻处于画板态）
+    }
+
+    func setBorderMode(_ mode: BorderMode) {
         borderLayer.removeAnimation(forKey: "rec.pulse")
-        let color = paused ? DesignTokens.statusWarn : DesignTokens.statusError
+        let color: NSColor
+        let pulseFrom: Float
+        let pulseDuration: CFTimeInterval
+        let shouldPulse: Bool
+
+        switch mode {
+        case .recording:
+            color = DesignTokens.statusError
+            pulseFrom = 0.52
+            pulseDuration = 0.9
+            shouldPulse = true
+        case .paused:
+            color = DesignTokens.statusWarn
+            pulseFrom = 1.0
+            pulseDuration = 0
+            shouldPulse = false
+        case .annotating:
+            color = DesignTokens.accent
+            pulseFrom = 0.65
+            pulseDuration = 1.1
+            shouldPulse = true
+        }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         borderLayer.strokeColor = color.withAlphaComponent(0.92).cgColor
@@ -53,14 +81,18 @@ final class RecordingRegionBorderView: NSView {
         borderLayer.opacity = 1.0
         CATransaction.commit()
 
-        guard !paused, !DesignTokens.Motion.reduceMotion else { return }
+        guard shouldPulse, !DesignTokens.Motion.reduceMotion else { return }
         let anim = CABasicAnimation(keyPath: "opacity")
-        anim.fromValue = 0.52
+        anim.fromValue = pulseFrom
         anim.toValue = 1.0
-        anim.duration = 0.9
+        anim.duration = pulseDuration
         anim.autoreverses = true
         anim.repeatCount = .infinity
         anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         borderLayer.add(anim, forKey: "rec.pulse")
+    }
+
+    func setRecordingActive(_ paused: Bool) {
+        setBorderMode(paused ? .paused : .recording)
     }
 }

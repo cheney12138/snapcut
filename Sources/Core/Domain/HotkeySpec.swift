@@ -113,8 +113,14 @@ public struct HotkeySpec: Equatable, Sendable {
         return HotkeySpec(keyCode: keyCode, modifiers: mods)
     }
 
+    /// 归一化键码：将小键盘回车（kVK_ANSI_KeypadEnter = 76）统一映射为主键盘 Return（kVK_Return = 36）
+    public static func normalizedKeyCode(_ keyCode: UInt32) -> UInt32 {
+        keyCode == 76 ? 36 : keyCode
+    }
+
     /// 反序列化（设置面板回填用）
     public static func string(keyCode: UInt32, modifiers: HotkeyModifiers) -> String? {
+        let keyCode = normalizedKeyCode(keyCode)
         var keyPart: String? = nil
         if let char = keyCodes.first(where: { $0.value == keyCode })?.key {
             keyPart = String(char)

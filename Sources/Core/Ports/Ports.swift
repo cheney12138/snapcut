@@ -52,12 +52,20 @@ public protocol HistoryRecording {
     func record(_ image: CGImage)
     /// 记录一次导出并附带元数据（应用名/窗口标题/原始底图/可编辑矢量标注层）
     func record(_ image: CGImage, metadata: HistoryCaptureMetadata?)
+    /// 记录一次录屏 / GIF 产物（仅存缩略图与原文件路径索引，不拷贝原视频）
+    func recordMedia(_ result: RecordingResult, sourceApp: String?)
+    /// 按媒体文件路径移除历史索引（用户在通知/预览窗点击「丢弃」时同步清理，避免留死链）
+    func removeMediaRecord(forFileURL url: URL)
 }
 
 public extension HistoryRecording {
     func record(_ image: CGImage, metadata: HistoryCaptureMetadata?) {
         record(image)
     }
+
+    func recordMedia(_ result: RecordingResult, sourceApp: String?) {}
+
+    func removeMediaRecord(forFileURL url: URL) {}
 }
 
 // MARK: - OCR
@@ -226,6 +234,15 @@ public protocol VideoPostProcessing: Sendable {
         destinationURL: URL,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> RecordingResult
+
+    /// 压缩 / 变速 / 静音导出 MP4，回调进度 0...1
+    func exportMP4(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        options: VideoExportOptions,
+        destinationURL: URL,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> RecordingResult
 }
 
 public extension VideoPostProcessing {
@@ -238,6 +255,21 @@ public extension VideoPostProcessing {
         destinationURL: URL
     ) async throws -> RecordingResult {
         try await convertMP4ToGIF(
+            sourceURL: sourceURL,
+            range: range,
+            options: options,
+            destinationURL: destinationURL,
+            onProgress: nil
+        )
+    }
+
+    func exportMP4(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        options: VideoExportOptions,
+        destinationURL: URL
+    ) async throws -> RecordingResult {
+        try await exportMP4(
             sourceURL: sourceURL,
             range: range,
             options: options,

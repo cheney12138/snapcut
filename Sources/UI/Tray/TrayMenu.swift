@@ -338,6 +338,17 @@ struct TrayMenuContent: View {
             }
 
             TraySecondaryRowButton(
+                title: "录屏 / GIF 历史",
+                systemImage: "play.rectangle.on.rectangle",
+                hotkeyCombo: nil
+            ) {
+                runImmediateAction {
+                    Log.event(.tray, "tray.action", ["item": "recordingsHistory"])
+                    AppCoordinatorShared.coordinator?.openRecordingsHistory()
+                }
+            }
+
+            TraySecondaryRowButton(
                 title: "打开视频裁剪 / 转 GIF…",
                 systemImage: "film.stack",
                 hotkeyCombo: nil

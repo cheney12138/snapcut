@@ -57,8 +57,9 @@ enum EditorKeyRouter {
     /// 专属语义，合成编辑窗里 S 仍当普通键（不吞）。
     static func matchHotkey(_ event: NSEvent, ignoringScroll: Bool = false) -> String? {
         let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+        let normalizedCode = HotkeySpec.normalizedKeyCode(UInt32(event.keyCode))
         guard let combo = HotkeySpec.combo(
-            fromkeyCode: UInt32(event.keyCode),
+            fromkeyCode: normalizedCode,
             modifiers: event.modifierFlags.hotkeyModifiers
         ) else { return nil }
         let allKeys = Set(AppSettings.defaultEditorHotkeys.keys).union(settings.editorHotkeys.keys)

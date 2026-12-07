@@ -1,7 +1,32 @@
 # Snapcut Changelog
 
 本文件记录 Snapcut 的所有重要功能演进、体验打磨与缺陷修复，按时间倒序归档，便于回溯决策脉络与定位代码改动。  
-规划中的下一阶段需求与代码级任务拆解见：[docs/10-v0.4-roadmap-design.md](docs/10-v0.4-roadmap-design.md)（v0.4+）· [docs/07-v0.3-roadmap-design.md](docs/07-v0.3-roadmap-design.md)（v0.3）。
+规划中的下一阶段需求与代码级任务拆解见：[docs/12-v0.7-roadmap-design.md](docs/12-v0.7-roadmap-design.md)（v0.6.2–v0.7）· [docs/11-v0.5-m6-m7-design.md](docs/11-v0.5-m6-m7-design.md)（v0.5）· [docs/10-v0.4-roadmap-design.md](docs/10-v0.4-roadmap-design.md)（v0.4）。
+
+---
+
+## [0.7.0] — 2026-12-07（录屏实时画板与无留痕激光笔、视频压缩与倍速导出、录屏历史并入视觉记忆、极速后台异步导出与全链路键盘回车确认）
+
+### 新增功能 & 体验优化（Added / Changed / Fixed）
+- **MP4 5 秒分片防损毁 & 轻量视频压缩/倍速导出（M8）**：
+  - [SCKScreenRecorder.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/SCKScreenRecorder.swift) 默认启用 `movieFragmentInterval = 5s` 分片写入，录屏中途意外强退或断电仍可正常播放与裁剪前段画面。
+  - [RecordingModel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/RecordingModel.swift)、[Ports.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Ports/Ports.swift)、[VideoPostProcessor.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/VideoPostProcessor.swift) 与 [VideoPreviewPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/VideoPreviewPanel.swift) 新增「导出…」紧凑浮层：支持 `原画` / `1080p 轻量` / `720p 极小` 三档压缩、`0.5×–2×` 变速不变调导出（`.timeDomain`）、移除音轨静音导出、实时体积与时长预估及进度显示；产物始终写为同目录新文件，绝不覆写原片。
+- **MP4 录屏实时画板与无留痕演示激光笔（M9）**：
+  - 新增纯领域状态机 [LiveAnnotationModel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/LiveAnnotationModel.swift) 与 SCK 白名单透明画板 [RecordingDrawOverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/RecordingDrawOverlayController.swift)，联动 [RecordingControlBar.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/RecordingControlBar.swift)、[RecordingOverlayViews.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Recording/RecordingOverlayViews.swift)、[OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift) 与 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift)：
+    - MP4 录制期间按 `⌥D` 或点击控制条画笔键切入画板态（选区边框切换为标注蓝，控制条原地弹簧展开紧凑工具组，控制条与边框 100% 排除不入镜）；
+    - **激光笔（`1`）**专注实时演示：悬停带发光圆点、拖动拉出 `0.35s` 短彗星拖尾，松手瞬间消散不留痕、不污染撤销栈；**画笔（`2`）/ 箭头（`3`）/ 矩形（`4`）**松手持久留痕并支持 `⌘Z` 撤销与 `⌥X` 清屏；
+    - GIF 录制模式自动隐藏画板与点击涟漪/按键浮标，保持轻量流畅不掉帧。
+- **录屏历史并入视觉记忆库 & 快捷/设置直达入口（M10）**：
+  - [HistoryRecord.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Core/Domain/HistoryRecord.swift) 与 [HistoryStore.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/History/HistoryStore.swift) 扩展 `.video` / `.gif` 记录（100% 向后兼容旧 `index.json`，仅保存轻量 JPEG 缩略图不拷贝原视频，通知/预览窗点「丢弃」同步清理索引）。
+  - [HistorySpotlightPanel.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/History/HistorySpotlightPanel.swift) 新增「录屏 N」胶囊（支持 `@rec` / `@录屏` / `@gif` 与文件名搜索）、卡片右下角时长/格式毛玻璃角标、`Return` 直开预览、`⌘C` 复制文件、直接拖拽拖出原视频及缺失文件温和提示；同时大瘦身视觉记忆底栏（去除左右重复提示，右侧改为无常驻白框的轻量 Ghost 按钮）。
+  - 菜单栏控制中心（[TrayMenu.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/TrayMenu.swift)）、`⌥⌘H` 光标菜单（[StatusItemController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/StatusItemController.swift)）与设置面板（[SettingsWindowController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Settings/SettingsWindowController.swift)）均新增「**录屏 / GIF 历史**」直达入口。
+- **GIF 录制崩溃修复、编码 19× 提速与 0ms 后台异步导出**：
+  - [SCKScreenRecorder.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/SCKScreenRecorder.swift) 直接录 GIF 路径彻底移除易在大分辨率多帧下卡顿并触发 `ImageIO` `hist3d` `SIGSEGV` 的旧路径，全面切换至纯 Swift [OptimizedGIFEncoder.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/Adapters/Recording/OptimizedGIFEncoder.swift)（新增 `UInt64` 双像素静止跳过、全热循环指针化、1280px 长边上限与 512 MB 封顶均匀抽稀，Release 61 帧 `1086×1280` 编码低至 `90ms`）。
+  - [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift)、[AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift) 与 [CaptureToast.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Notification/CaptureToast.swift) 实现录屏停止 0ms 立即撤除选区边框与顶层控制条，转入后台异步导出并在右下角展示不抢焦点的轻量状态胶囊，完成后自动弹通知并入库。
+- **全项目键盘回车确认与快捷键管线统一**：
+  - 录屏运行中新增 `⌘↵` 停止并保存、`⌥P` 暂停/继续（绝不劫持裸 `Enter` 干扰底层应用）；录屏准备态强化焦点确保 `Return` 稳健开录；录前倒计时新增 `Return` 跳过倒计时立即开录；
+  - `VideoPreviewPanel` 补齐 `Return` 分级确认（导出浮层→导出 MP4 / 已裁剪→应用裁剪 / 常态→复制文件）与 `⌘C`；`GIFPreviewPanel` 补齐 `Return` 与 `⌘C`；
+  - 全链路统一主键盘 `Return` 与小键盘 `KeypadEnter`（滚动长图、热键匹配与设置录制框）；拼贴编辑器提前拦截 `⌘Z`/`⌘⇧Z`/`⌘S` 防被 `UndoManager` 吞掉，退出弹窗 `Esc` 绑定「继续编辑」；OCR 纯二维码回车同步复制内容；拼贴组补齐 `Return` 与 `⌘C`；设置窗补齐 `⌘W` / `Esc` 关闭。
 
 ---
 
