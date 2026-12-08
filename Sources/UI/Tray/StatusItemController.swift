@@ -254,7 +254,7 @@ final class StatusItemController: NSObject {
 
     @objc private func captureRegion(_ sender: Any?) {
         Log.event(.tray, "tray.action", ["item": "captureRegion"])
-        coordinator?.beginRegionCapture()
+        coordinator?.beginRegionCapture(source: "menu")
     }
 
     @objc private func pinClipboardImage(_ sender: Any?) {

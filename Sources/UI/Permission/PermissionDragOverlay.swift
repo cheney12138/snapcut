@@ -25,24 +25,25 @@ final class PermissionDragOverlay {
     // MARK: - 常量
 
     private static let settingsBundleID = "com.apple.systempreferences"
-    /// 主设置窗尺寸门槛（第二轮实锤后大幅提高）：第一轮的 500×320 没拦住——
-    /// 实机日志 `hit=settings owner=系统设置 title=(redacted)` 证明 TCC 确认框
-    /// （macOS 26 屏幕录制确认框带 App 图标预览，实测过 500×320 线）也被放行了。
-    /// 系统设置主窗默认 800×600+，700×500 仍远在其下；TCC 确认框没这么大。
-    private static let minMainWindowWidth: CGFloat = 700
-    private static let minMainWindowHeight: CGFloat = 500
-    private static let tickInterval: TimeInterval = 0.1
-    /// show() 后延迟 3s 才开始 tick：TCC 确认框弹出后用户还没点「打开系统设置」的
-    /// 时期内，浮窗必须安静待命（设置主窗冷启动要几秒，时序天然分离）
-    private static let tickStartDelay: TimeInterval = 3.0
-    /// 辅助功能：用户点「去授权…」是直开设置列表页（不经过 TCC 确认框），
-    /// 没有抢跑风险，短延迟让浮窗尽快贴上去；系统设置主窗另有 policy==.regular
-    /// 与 700×500 尺寸闸兜底，不会误贴到小确认框上。
-    private static let accessibilityTickStartDelay: TimeInterval = 0.8
-    private static let permissionPollInterval: TimeInterval = 2.0
-    /// 目标窗消失超过这个时长 → 收浮层（孤儿浮层比没有浮层更糟）
-    /// 12s：系统设置冷启动可能 >5s（病例：浮窗等不到目标出现就退场了）
-    private static let orphanGrace: TimeInterval = 12.0
+    /// 主设置窗尺寸门槛（兼容系统设置主窗被拉小到约 715×450，同时可靠排除所有 TCC 确认弹窗 / sheet）
+    private static let minMainWindowWidth: CGFloat = 640
+    private static let minMainWindowHeight: CGFloat = 440
+    private static let tickInterval: TimeInterval = 0.05
+    private static let permissionPollInterval: TimeInterval = 1.0
+    /// 从未见过目标窗时的冷启动/确认框最长等待时长，超时自动收起，杜绝幽灵定时器
+    private static let launchWaitTimeout: TimeInterval = 25.0
+    /// 进程仍在但 optionAll 已无主窗时，先 0ms 隐藏，连续 0.3s 确认已关即收起
+    private static let windowClosedConfirmDelay: TimeInterval = 0.3
+    /// 用户切到别的 App / 最小化系统设置时 0ms 隐藏；超过 30s 未切回自动收起
+    private static let backgroundGrace: TimeInterval = 30.0
+    /// 系统 TCC 弹窗/授权提示所属进程名（Z-order 位于设置主窗前方时屏蔽浮窗）
+    private static let tccPromptOwnerNames: Set<String> = [
+        "CoreServicesUIAgent",
+        "UniversalAccessAuthWarn",
+        "UserNotificationCenter",
+        "SecurityAgent",
+        "tccd",
+    ]
 
     /// 宽度实测（不是手感值）：图标列 16+48+12 = 76pt，中文最长一行
     /// 「已添加 ✓ 重启 Snapcut 后生效」@10pt = 139.7pt，右侧留 12pt 安全边 → 232。
@@ -51,18 +52,27 @@ final class PermissionDragOverlay {
     private static let anchorRight: CGFloat = 12
     private static let anchorBottom: CGFloat = 16
 
+    // MARK: - 窗口探测态
+
+    private enum TargetWindowProbe {
+        case visibleForeground(CGRect)
+        case hiddenOrObscured(reason: String)
+        case closedOrNotRunning(reason: String)
+    }
+
     // MARK: - 状态
 
     private var panel: NSPanel?
     private var tickTimer: Timer?
     private var pollTimer: Timer?
-    private var targetGoneSince: Date?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var shownAt = Date.distantPast
+    private var closedSince: Date?
+    private var hiddenSince: Date?
 
     private var isShown = false
     /// 当前浮窗服务的权限目标（pollPermission / 文案都按它分流）
     private var targetPermission: TargetPermission = .screenRecording
-    /// tick 生效时刻（show() + tickStartDelay）：确认框在场期间不启动匹配
-    private var tickStartAt = Date.distantPast
     /// 用户已把 App 拖进权限列表（等待重启生效）——浮窗切换「已添加」文案
     private var droppedInList = false
     private var dismissTimer: Timer?
@@ -83,7 +93,10 @@ final class PermissionDragOverlay {
         isShown = true
         droppedInList = false
         hasSeenTarget = false
-        targetGoneSince = nil
+        shownAt = Date()
+        closedSince = nil
+        hiddenSince = nil
+        matchLogSignature = nil
         // 拖放进列表后：屏幕录制 TCC 需重启本进程才生效，轮询 preflight
         // 永远看不到 granted=true（Glance 辅助功能是即时生效，这里是特例）
         // → 监听 drag.end 切换「已添加，重启生效」态 + 定时退场
@@ -95,18 +108,11 @@ final class PermissionDragOverlay {
 
         let panel = makePanel()
         self.panel = panel
-        // 显示交给 tick：第一次找到系统设置窗口后才 orderFront + 贴角
-        // （冷启动期直接显示会在错误位置闪现）
-        // tick 延迟 tickStartDelay 启动：TCC 确认框与设置主窗的时序天然分离
-        // （用户点「打开系统设置」后设置冷启动要几秒），确认框在场期不匹配
-        let startDelay = targetPermission == .accessibility
-            ? Self.accessibilityTickStartDelay
-            : Self.tickStartDelay
-        tickStartAt = Date().addingTimeInterval(startDelay)
         Log.event(.permission, "dragOverlay.show", [
             "target": targetPermission.rawValue,
-            "tickStartDelay": "\(startDelay)",
         ])
+
+        installWorkspaceObservers()
 
         let tick = Timer(timeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -119,6 +125,9 @@ final class PermissionDragOverlay {
         }
         RunLoop.main.add(poll, forMode: .common)
         pollTimer = poll
+
+        // 若系统设置此刻已位于前台则 0ms 同步贴上；否则保持隐藏等待通知/tick
+        self.tick()
     }
 
     func dismiss() {
@@ -130,10 +139,14 @@ final class PermissionDragOverlay {
         tickTimer = nil
         pollTimer = nil
         dismissTimer = nil
+        removeWorkspaceObservers()
         DragSourceCoordinator.shared.onDragEnd = nil
         panel?.orderOut(nil)
         panel = nil
-        targetGoneSince = nil
+        hasSeenTarget = false
+        closedSince = nil
+        hiddenSince = nil
+        matchLogSignature = nil
         Log.event(.permission, "dragOverlay.dismiss", ["target": targetPermission.rawValue])
     }
 
@@ -174,12 +187,56 @@ final class PermissionDragOverlay {
         return panel
     }
 
-    // MARK: - 锚定跟随（100ms tick）
+    // MARK: - 工作区焦点与进程监听
+
+    private func installWorkspaceObservers() {
+        removeWorkspaceObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        let activateObs = nc.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        let deactivateObs = nc.addObserver(
+            forName: NSWorkspace.didDeactivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        let terminateObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let bundleID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?
+                .bundleIdentifier
+            MainActor.assumeIsolated {
+                guard let self, self.isShown else { return }
+                if bundleID == Self.settingsBundleID && self.hasSeenTarget {
+                    self.dismiss()
+                } else {
+                    self.tick()
+                }
+            }
+        }
+        workspaceObservers = [activateObs, deactivateObs, terminateObs]
+    }
+
+    private func removeWorkspaceObservers() {
+        guard !workspaceObservers.isEmpty else { return }
+        let nc = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            nc.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    // MARK: - 锚定跟随（50ms tick + 通知驱动）
 
     private func tick() {
-        // show() 后的静默期：TCC 确认框在场期间不启动匹配（防抢跑第一道闸）
-        guard Date() >= tickStartAt else { return }
-
         // ⚠️ 拖拽进行中冻结一切重定位与消失（拖一半浮层跑了 = 灾难）
         if DragSourceCoordinator.shared.isDragging || (NSEvent.pressedMouseButtons & 1) != 0 {
             return
@@ -187,26 +244,49 @@ final class PermissionDragOverlay {
 
         guard let panel, isShown else { return }
 
-        if let target = settingsWindowFrame() {
+        switch probeTargetWindow() {
+        case .visibleForeground(let target):
             hasSeenTarget = true
-            targetGoneSince = nil
+            closedSince = nil
+            hiddenSince = nil
+            // 先定位再显示，确保首次出现直接落位在右下角，绝不在 (0,0) 闪现
+            place(panel: panel, at: target)
             if !panel.isVisible {
                 panel.orderFrontRegardless()
             }
-            place(panel: panel, at: target)
-        } else if hasSeenTarget {
-            // 目标窗最小化/切 Space → 跟着藏；进程退出 → 孤儿期后收
+
+        case .hiddenOrObscured:
             if panel.isVisible {
                 panel.orderOut(nil)
             }
-            if targetGoneSince == nil {
-                targetGoneSince = Date()
-            } else if Date().timeIntervalSince(targetGoneSince!) > Self.orphanGrace {
+            closedSince = nil
+            if hasSeenTarget {
+                if hiddenSince == nil {
+                    hiddenSince = Date()
+                } else if Date().timeIntervalSince(hiddenSince!) > Self.backgroundGrace {
+                    dismiss()
+                }
+            } else if Date().timeIntervalSince(shownAt) > Self.launchWaitTimeout {
+                dismiss()
+            }
+
+        case .closedOrNotRunning(let reason):
+            if panel.isVisible {
+                panel.orderOut(nil)
+            }
+            hiddenSince = nil
+            if hasSeenTarget {
+                if reason == "settingsNotRunning" {
+                    dismiss()
+                } else if closedSince == nil {
+                    closedSince = Date()
+                } else if Date().timeIntervalSince(closedSince!) >= Self.windowClosedConfirmDelay {
+                    dismiss()
+                }
+            } else if Date().timeIntervalSince(shownAt) > Self.launchWaitTimeout {
                 dismiss()
             }
         }
-        // 冷启动（从未见过目标）：安静等待系统设置窗口出现，不显示不销毁
-        // match 打点由 settingsWindowFrame() 的 noteMatchResult 落（状态变化时才记，10Hz 不刷屏）
     }
 
     /// 贴角：目标窗右下角内侧（右距 12 / 下距 16），夹进屏幕 visibleFrame
@@ -243,83 +323,144 @@ final class PermissionDragOverlay {
         ])
     }
 
-    /// 用 CGWindowListCopyWindowInfo 找系统设置 layer-0 主窗（NSRunningApplication 拿不到窗口列表）
-    ///
-    /// 病例二轮（第一轮 500×320 + 标题校验没拦住）：实机日志
-    ///   evt=dragOverlay.show
-    ///   evt=dragOverlay.match hit=settings owner=系统设置 title=(redacted)
-    /// 即 TCC 确认框（「'Snapcut' 想要录制此电脑的屏幕和音频」，owner 与系统设置同进程
-    /// com.apple.systempreferences）被 match 成目标窗。逐闸复盘：
-    /// - 尺寸闸 500×320：macOS 26 确认框带 App 图标预览，实际尺寸过了线 → 没拦住；
-    /// - 标题闸：未授权期 kCGWindowName 被系统裁剪（title=(redacted)）→ 形同虚设。
-    ///
-    /// 新判据链（四道闸，命中必须全过；打点保留各分支供实机定位）：
-    /// ① 进程形态闸：NSRunningApplication(com.apple.systempreferences) 存在且
-    ///   activationPolicy == .regular——TCC 确认框由后台形态的 systempreferences
-    ///   进程承载（无 Dock 图标）；用户点「打开系统设置」后进程才转 regular 并拉起主窗。
-    /// ② 静默期闸：show() 后 3s 内不启动 tick（确认框在场期天然排除）。
-    /// ③ 尺寸闸 700×500：确认框没这么大；设置主窗默认 800×600+。
-    /// ④ 标题闸：标题可读时（授权后）才校验含「设置/Settings」——不能依赖
-    ///   kCGWindowName（未授权期被裁剪），也不能依赖辅助功能权限。
-    /// 同进程多窗（确认框 + 主窗并存）时取面积最大者 = 主窗。
-    private func settingsWindowFrame() -> CGRect? {
+    /// 三态探测系统设置主窗口状态（按 Z-order、前台归属、TCC 遮挡与跨 Space 存在性严格裁定）：
+    /// - 取消依赖 `kCGWindowName` 的标题关键词过滤（授完录屏后标题会变为「辅助功能 / Accessibility」等子页名，
+    ///   不能作为主窗识别条件）；
+    /// - 同时检查 `frontmostApplication` 与主窗前方 Z-order 是否存在 TCC 确认弹窗，避免浮窗抢跑或悬停在其它 App 上；
+    /// - 屏幕无可见主窗时通过 `.optionAll` 区分「最小化/切 Space」与「窗口已关」。
+    private func probeTargetWindow() -> TargetWindowProbe {
         guard let settingsApp = NSRunningApplication
-            .runningApplications(withBundleIdentifier: Self.settingsBundleID).first else {
+            .runningApplications(withBundleIdentifier: Self.settingsBundleID)
+            .first(where: { !$0.isTerminated }) else {
             noteMatchResult(hit: false, owner: "", title: "", missReason: "settingsNotRunning")
-            return nil
+            return .closedOrNotRunning(reason: "settingsNotRunning")
         }
-        // ① 进程形态闸：确认框承载期进程不是 regular（后台形态，无 Dock 图标）
+
         let policy = settingsApp.activationPolicy
+        let appOwnerName = settingsApp.localizedName ?? "系统设置"
         guard policy == .regular else {
-            noteMatchResult(hit: false, owner: "系统设置", title: "",
-                            missReason: "policySuspect(policy=\(policy.rawValue))")
-            return nil
+            noteMatchResult(
+                hit: false,
+                owner: appOwnerName,
+                title: "",
+                missReason: "policySuspect(policy=\(policy.rawValue))"
+            )
+            return .hiddenOrObscured(reason: "policySuspect")
         }
-        let infoList = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
-            as? [[String: Any]] ?? []
+
+        let onScreenList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] ?? []
+
         var best: CGRect?
+        var bestIndex = 0
         var bestOwner = ""
         var bestTitle = ""
-        for info in infoList {
+
+        for (index, info) in onScreenList.enumerated() {
             guard let pid = info[kCGWindowOwnerPID as String] as? Int32,
                   pid == settingsApp.processIdentifier,
                   let layer = info[kCGWindowLayer as String] as? Int,
                   layer == 0,
                   let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let bounds = CGRect.rect(fromDict: boundsDict) else { continue }
+            let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+            guard alpha > 0 else { continue }
+            guard bounds.width >= Self.minMainWindowWidth,
+                  bounds.height >= Self.minMainWindowHeight else { continue }
+
             let owner = info[kCGWindowOwnerName as String] as? String ?? "?"
             let title = info[kCGWindowName as String] as? String ?? ""
             let titleDisplay = title.isEmpty ? "(redacted)" : title
-            if bounds.width < 50 || bounds.height < 50 { continue } // 排除杂音小窗
-            // ③ 尺寸闸：700×500（确认框过不了；设置主窗默认 800×600+）
-            if bounds.width < Self.minMainWindowWidth || bounds.height < Self.minMainWindowHeight {
-                noteMatchResult(hit: false, owner: owner, title: titleDisplay,
-                                missReason: "dialogSuspect",
-                                size: "\(Int(bounds.width))x\(Int(bounds.height))")
-                continue
-            }
-            // ④ 标题闸（kCGWindowName 未授权期缺省 → 跳过，靠①③双闸兜底）
-            if !title.isEmpty,
-               !title.contains("设置"),
-               !title.localizedCaseInsensitiveContains("settings") {
-                noteMatchResult(hit: false, owner: owner, title: titleDisplay,
-                                missReason: "titleMismatch",
-                                size: "\(Int(bounds.width))x\(Int(bounds.height))")
-                continue
-            }
+
             if best == nil || bounds.area > best!.area {
                 best = bounds
+                bestIndex = index
                 bestOwner = owner
                 bestTitle = titleDisplay
             }
         }
-        guard let rect = best else {
-            noteMatchResult(hit: false, owner: "", title: "", missReason: "noSettingsWindow")
-            return nil
+
+        if let rect = best {
+            let sizeStr = "\(Int(rect.width))x\(Int(rect.height))"
+            let front = NSWorkspace.shared.frontmostApplication
+            if front?.processIdentifier != settingsApp.processIdentifier {
+                noteMatchResult(
+                    hit: false,
+                    owner: bestOwner,
+                    title: bestTitle,
+                    missReason: "notFrontmost(\(front?.bundleIdentifier ?? "none"))",
+                    size: sizeStr
+                )
+                return .hiddenOrObscured(reason: "notFrontmost")
+            }
+
+            for blocker in onScreenList[0..<bestIndex] {
+                let blockerOwner = blocker[kCGWindowOwnerName as String] as? String ?? ""
+                guard Self.isTCCPromptOwner(blockerOwner) else { continue }
+                let blockerLayer = blocker[kCGWindowLayer as String] as? Int ?? -1
+                guard blockerLayer >= 0 && blockerLayer <= 25 else { continue }
+                let blockerAlpha = (blocker[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
+                guard blockerAlpha > 0 else { continue }
+                guard let blockerBoundsDict = blocker[kCGWindowBounds as String] as? [String: Any],
+                      let blockerBounds = CGRect.rect(fromDict: blockerBoundsDict),
+                      blockerBounds.width >= 180,
+                      blockerBounds.height >= 80 else { continue }
+                let blockerTitle = blocker[kCGWindowName as String] as? String ?? ""
+                let blockerTitleDisplay = blockerTitle.isEmpty ? "(redacted)" : blockerTitle
+                noteMatchResult(
+                    hit: false,
+                    owner: blockerOwner,
+                    title: blockerTitleDisplay,
+                    missReason: "obscuredByTCC",
+                    size: "\(Int(blockerBounds.width))x\(Int(blockerBounds.height))"
+                )
+                return .hiddenOrObscured(reason: "obscuredByTCC")
+            }
+
+            noteMatchResult(
+                hit: true,
+                owner: bestOwner,
+                title: bestTitle,
+                missReason: "",
+                size: sizeStr
+            )
+            return .visibleForeground(Self.cgToAppKit(rect))
         }
-        noteMatchResult(hit: true, owner: bestOwner, title: bestTitle,
-                        missReason: "", size: "\(Int(rect.width))x\(Int(rect.height))")
-        return Self.cgToAppKit(rect)
+
+        if hasAnyMainWindowInAllSpaces(pid: settingsApp.processIdentifier) {
+            noteMatchResult(hit: false, owner: appOwnerName, title: "", missReason: "minimizedOrOtherSpace")
+            return .hiddenOrObscured(reason: "minimizedOrOtherSpace")
+        }
+
+        noteMatchResult(hit: false, owner: appOwnerName, title: "", missReason: "windowClosed")
+        return .closedOrNotRunning(reason: "windowClosed")
+    }
+
+    private func hasAnyMainWindowInAllSpaces(pid: pid_t) -> Bool {
+        let allList = CGWindowListCopyWindowInfo(
+            [.optionAll, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] ?? []
+        for info in allList {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? Int32,
+                  ownerPID == pid,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer == 0,
+                  let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect.rect(fromDict: boundsDict),
+                  bounds.width >= Self.minMainWindowWidth,
+                  bounds.height >= Self.minMainWindowHeight else { continue }
+            return true
+        }
+        return false
+    }
+
+    private static func isTCCPromptOwner(_ ownerName: String) -> Bool {
+        guard !ownerName.isEmpty else { return false }
+        if tccPromptOwnerNames.contains(ownerName) { return true }
+        return tccPromptOwnerNames.contains { ownerName.localizedCaseInsensitiveContains($0) }
     }
 
     /// CG 全局坐标（原点在主屏左上，Y 向下）→ AppKit 全局坐标（原点主屏左下，Y 向上）

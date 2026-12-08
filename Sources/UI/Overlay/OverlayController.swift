@@ -845,7 +845,12 @@ final class OverlayController {
     private func restoreFocusRobust() {
         // 延后窗口内若用户已手动切换 App，不打扰（frontmost 已不是自己）
         guard NSApp.isActive else { return }
-        if NSApp.keyWindow is PinWindow { return }
+        if NSApp.keyWindow is PinWindow
+            || NSApp.keyWindow is NSSavePanel
+            || NSApp.modalWindow != nil
+            || NSApp.windows.contains(where: { $0 is NSSavePanel && $0.isVisible }) {
+            return
+        }
         // 病例（hadPrev=true prevAlive=false 二报）：记录的前台 App 引用已失效
         // （TUI 重启/pid 复用）——失效时回落「当前」frontmost（Snapcut 退激活
         // 后它就是正主），而不是直接 deactivate 吞掉焦点
@@ -2421,7 +2426,26 @@ final class OverlayController {
 
     // MARK: - 导出
 
+    /// 退出截图遮罩但不把焦点还给原 App（用于点击遮罩内链接直接跳往系统设置等外部窗口）
+    func cancelWithoutRestoringFocus() {
+        Log.event(.overlay, "overlay.cancel", ["restoreFocus": "false"])
+        let completion = self.completion
+        end(restorePreviousApp: false)
+        completion?(.cancelled)
+        self.completion = nil
+    }
+
     func perform(action: Action) {
+        let willShowSavePanel: Bool = switch action {
+        case .save:
+            true
+        case .copy:
+            AppCoordinatorShared.coordinator?.settings.afterCapture == .save
+        case .quickSave:
+            AppCoordinatorShared.coordinator?.settings.filenameStyle == .askEveryTime
+        case .cancel:
+            false
+        }
         switch action {
         case .cancel:
             Log.event(.overlay, "overlay.cancel")
@@ -2441,7 +2465,7 @@ final class OverlayController {
                     return
                 }
                 let completion = self.completion
-                end()
+                end(restorePreviousApp: !willShowSavePanel)
                 self.completion = nil
                 Task {
                     do {
@@ -2478,15 +2502,15 @@ final class OverlayController {
             ])
             AppCoordinatorShared.deps?.history.record(finalImage, metadata: makeHistoryMetadata(for: session))   // 任何导出都写历史
             if case .quickSave = action {
-                AppCoordinatorShared.coordinator?.quickSave(image: finalImage)
                 let completion = self.completion
-                end()
+                end(restorePreviousApp: !willShowSavePanel)
                 self.completion = nil
                 completion?(.cancelled)
+                AppCoordinatorShared.coordinator?.quickSave(image: finalImage)
                 return
             }
             let completion = self.completion
-            end()
+            end(restorePreviousApp: !willShowSavePanel)
             self.completion = nil
             switch action {
             case .copy: completion?(.copy(finalImage))

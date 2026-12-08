@@ -269,7 +269,7 @@ struct TrayMenuContent: View {
             ) {
                 runCaptureAction {
                     Log.event(.tray, "tray.action", ["item": "captureRegion"])
-                    AppCoordinatorShared.coordinator?.beginRegionCapture()
+                    AppCoordinatorShared.coordinator?.beginRegionCapture(source: "tray")
                 }
             }
 

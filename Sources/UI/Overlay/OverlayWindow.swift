@@ -3327,7 +3327,7 @@ final class OverlayView: NSView {
     /// （用户主动点击才允许弹系统确认框，符合全局权限纪律）
     private func activateAccessibilityHint() {
         Log.event(.overlay, "overlay.axhint.openSettings", ["trusted": "\(axTrusted)"])
-        controller.perform(action: .cancel)
+        controller.cancelWithoutRestoringFocus()
         AccessibilityPermission.requestAndOpenSettings()
     }
 

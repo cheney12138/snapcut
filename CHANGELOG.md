@@ -5,6 +5,19 @@
 
 ---
 
+## [0.7.0.1] — 2026-12-08（权限拖拽浮窗双权限同步优化、单实例防线与截图保存状态机加固）
+
+### 缺陷修复 & 体验优化（Fixed / Changed）
+- **权限拖拽浮窗适配双权限并与系统设置窗口严格同步**：
+  - 修复 [PermissionDragOverlay.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Permission/PermissionDragOverlay.swift) 旧标题闸要求 `kCGWindowName` 含「设置/settings」的问题：授完屏幕录制权限后标题解锁为「辅助功能 / Accessibility」等子页名导致第二个权限（辅助功能）拖拽浮窗被误拦；现彻底移除标题关键词过滤，改以进程形态、主窗层与尺寸门槛（`640×440`）精准识别主窗。
+  - 移除盲等固定秒数，升级为 `NSWorkspace` 激活/失活/退出通知驱动 + 50ms 三态探测：仅在系统设置位于前台可见且前方无系统 TCC 确认弹窗遮挡时先定位再同步显现（绝不抢先出现或悬停在其他 App 之上）；系统设置退出 `0ms` 销毁、关窗 `0ms` 隐藏并在 `0.3s` 确认后彻底销毁，切走/冷启动超时自动收起不留后台定时器；轮询间隔缩至 `1s`。
+  - [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) 与 [OverlayWindow.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayWindow.swift) 新增 `cancelWithoutRestoringFocus()`，点击选区顶部「去开启辅助功能」提示条退出遮罩后不再回抢焦点压盖刚打开的系统设置。
+- **单实例防线、保存面板状态机与触发遥测加固**：
+  - [project.yml](file:///Users/qianyuchen/work/screenshot/snapcut/project.yml)、[Info.plist](file:///Users/qianyuchen/work/screenshot/snapcut/Resources/Info.plist) 与 [AppDelegate.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppDelegate.swift) 启用 `LSMultipleInstancesProhibited` 并在启动首行检测已有活跃实例，杜绝多开争抢热键与重复弹选区。
+  - [AppCoordinator.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/App/AppCoordinator.swift) 与 [OverlayController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Overlay/OverlayController.swift) 修复所有 `NSSavePanel` 异步路径提前归 `.idle` 以及 80ms 后 `restoreFocusRobust()` 抢夺保存面板焦点的问题；同时为 `beginRegionCapture(source:)`（同步覆盖 [StatusItemController.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/StatusItemController.swift) 与 [TrayMenu.swift](file:///Users/qianyuchen/work/screenshot/snapcut/Sources/UI/Tray/TrayMenu.swift)）补齐来源/PID 日志与 180ms 退出防抖。
+
+---
+
 ## [0.7.0] — 2026-12-07（录屏实时画板与无留痕激光笔、视频压缩与倍速导出、录屏历史并入视觉记忆、极速后台异步导出与全链路键盘回车确认）
 
 ### 新增功能 & 体验优化（Added / Changed / Fixed）

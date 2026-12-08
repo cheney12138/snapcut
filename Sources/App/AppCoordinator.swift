@@ -31,6 +31,12 @@ final class AppCoordinator {
     private let exporter = ExportCoordinator()
     private var overlayController: OverlayController?
     private var pinKeyLocalMonitor: Any?
+    private var lastCaptureEndedAt: DispatchTime?
+
+    private func finishExportToIdle() {
+        state = .idle
+        lastCaptureEndedAt = .now()
+    }
 
     /// 用户设置（设置面板写入 UserDefaults，启动时读取；改动需重启生效）
     /// 设置（启动加载 + 面板保存后回写；引导窗/托盘读它显示实际快捷键）
@@ -266,7 +272,7 @@ final class AppCoordinator {
         let recVideo = HotkeySpec.parse(settings.hotkeyRecordVideo) ?? HotkeySpec(keyCode: UInt32(kVK_ANSI_R), modifiers: [.option, .command])
         let recGIF = HotkeySpec.parse(settings.hotkeyRecordGIF) ?? HotkeySpec(keyCode: UInt32(kVK_ANSI_G), modifiers: [.option, .command])
         regionHotKeyID = hotkeyCenter.register(keyCode: region.keyCode, modifiers: region.modifiers) { [weak self] in
-            self?.beginRegionCapture()
+            self?.beginRegionCapture(source: "hotkey")
         }
         fullHotKeyID = hotkeyCenter.register(keyCode: full.keyCode, modifiers: full.modifiers) { [weak self] in
             self?.beginFullScreenCapture()
@@ -414,21 +420,40 @@ final class AppCoordinator {
         exporter.savePanel(image)
     }
 
-    func beginRegionCapture() {
+    func beginRegionCapture(source: String = "unknown") {
+        let pid = "\(ProcessInfo.processInfo.processIdentifier)"
         if state == .overlay {
             // 已在选区态时再次按 F1：若光标移到了另一块屏则直接切换屏幕重开，
             // 若在同屏则立刻提至最前并刷新十字准星与放大镜，绝不静默丢弃让用户以为卡死
+            Log.event(.app, "capture.refocus", ["source": source, "pid": pid])
             overlayController?.refocusOrSwitchScreenForCapture()
             return
         }
         guard state == .idle else {
-            Log.event(.app, "capture.ignored", ["state": state.rawValue])
+            Log.event(.app, "capture.ignored", [
+                "state": state.rawValue,
+                "source": source,
+                "pid": pid,
+            ])
             return
+        }
+        if source != "delayed" && source != "selftest", let endedAt = lastCaptureEndedAt {
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds - endedAt.uptimeNanoseconds
+            if elapsedNs < 180_000_000 {
+                let elapsedMs = Int(elapsedNs / 1_000_000)
+                Log.event(.app, "capture.debounced", [
+                    "source": source,
+                    "elapsedMs": "\(elapsedMs)",
+                    "pid": pid,
+                ])
+                return
+            }
         }
         if HistorySpotlightPanel.shared.isVisible {
             HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
         }
         guard ensureCaptureReadiness() else { return }
+        Log.event(.app, "capture.begin", ["source": source, "pid": pid])
         state = .overlay
         if overlayController == nil {
             overlayController = OverlayController()
@@ -440,7 +465,10 @@ final class AppCoordinator {
             case .copy(let image):
                 self.state = .exporting
                 if self.settings.afterCapture == .save {
-                    self.exporter.savePanel(image)
+                    self.exporter.savePanel(image) { [weak self] _ in
+                        self?.finishExportToIdle()
+                    }
+                    return
                 } else {
                     self.exporter.copyToClipboard(image)
                     // 复制反馈（设置可关）：右下角 toast，不抢焦点。
@@ -450,11 +478,14 @@ final class AppCoordinator {
                 }
             case .save(let image):
                 self.state = .exporting
-                self.exporter.savePanel(image)
+                self.exporter.savePanel(image) { [weak self] _ in
+                    self?.finishExportToIdle()
+                }
+                return
             case .cancelled:
                 break
             }
-            self.state = .idle
+            self.finishExportToIdle()
         }
         let elapsedMs = Int(Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000)
         if elapsedMs > 50 {
@@ -1251,11 +1282,14 @@ final class AppCoordinator {
                 self.showCopyToast(image: img, snapshot: snapshot)
             case .save(let img):
                 self.state = .exporting
-                self.exporter.savePanel(img)
+                self.exporter.savePanel(img) { [weak self] _ in
+                    self?.finishExportToIdle()
+                }
+                return
             case .cancelled:
                 break
             }
-            self.state = .idle
+            self.finishExportToIdle()
         })
     }
 
@@ -1291,8 +1325,10 @@ final class AppCoordinator {
             completion: { [weak self, weak pin] result in
                 guard let self else { return }
                 // 取消 / 贴图已被关掉：都只把贴图还回屏幕，内容一动不动
-                defer { self.state = .idle }
-                guard let pin else { return }
+                guard let pin else {
+                    self.finishExportToIdle()
+                    return
+                }
                 let snapshot = self.overlayController?.lastExportSnapshot
                 let outcome: String
                 switch result {
@@ -1308,13 +1344,18 @@ final class AppCoordinator {
                     self.state = .exporting
                     pin.applyEditedImage(image, snapshot: snapshot, hudText: "已更新并保存")
                     pin.setHiddenForEditing(false)
-                    self.exporter.savePanel(image)
+                    self.exporter.savePanel(image) { [weak self] _ in
+                        self?.finishExportToIdle()
+                    }
+                    Log.event(.app, "pin.edit.finish", ["result": outcome])
+                    return
                 case .cancelled:
                     outcome = "cancelled"
                     pin.setHiddenForEditing(false)
                     pin.focusWindow()
                 }
                 Log.event(.app, "pin.edit.finish", ["result": outcome])
+                self.finishExportToIdle()
             }
         )
     }
@@ -1324,7 +1365,13 @@ final class AppCoordinator {
         let dirName = (settings.saveDirectoryPath as NSString).lastPathComponent
         let showNotify = settings.showCopyNotification
         let isAskEveryTime = settings.filenameStyle == .askEveryTime
-        exporter.quickSave(image, settings: settings, sourceApp: overlayController?.previousAppName) { saved in
+        if isAskEveryTime {
+            state = .exporting
+        }
+        exporter.quickSave(image, settings: settings, sourceApp: overlayController?.previousAppName) { [weak self] saved in
+            if isAskEveryTime {
+                self?.finishExportToIdle()
+            }
             guard saved, showNotify else { return }
             let message = isAskEveryTime ? "已保存截图" : "已保存到 \(dirName)"
             CaptureToast.show(image: image, message: message)
@@ -1345,7 +1392,7 @@ final class AppCoordinator {
             Log.event(.app, "countdown.finished")
             guard let self else { return }
             self.state = .idle
-            self.beginRegionCapture()
+            self.beginRegionCapture(source: "delayed")
         } onCancel: { [weak self] in
             Log.event(.app, "countdown.cancelled")
             self?.state = .idle
@@ -1376,11 +1423,14 @@ final class AppCoordinator {
                 self.showCopyToast(image: image, snapshot: snapshot)
             case .save(let image):
                 self.state = .exporting
-                self.exporter.savePanel(image)
+                self.exporter.savePanel(image) { [weak self] _ in
+                    self?.finishExportToIdle()
+                }
+                return
             case .cancelled:
                 break
             }
-            self.state = .idle
+            self.finishExportToIdle()
         }
     }
 
@@ -1448,7 +1498,7 @@ extension AppCoordinator {
         Log.event(.app, "selftest.requested")
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self, self.state == .idle else { return }
-            self.beginRegionCapture()
+            self.beginRegionCapture(source: "selftest")
             // 等覆盖层出现后，模拟一次拖选 + Enter（走真实 didSelect/perform 管线）
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
                 guard let self else { return }

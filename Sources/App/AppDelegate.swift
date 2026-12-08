@@ -6,12 +6,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .first { $0.processIdentifier != currentPID && !$0.isTerminated }
+            if let existing {
+                Log.event(.app, "app.duplicate.exit", [
+                    "pid": "\(currentPID)",
+                    "existingPid": "\(existing.processIdentifier)",
+                    "existingPath": existing.bundleURL?.path ?? "?",
+                ])
+                exit(0)
+            }
+        }
         let version = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
         let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "?"
         Log.event(.app, "app.start", [
             "version": version,
             "build": build,
             "displays": "\(NSScreen.screens.count)",
+            "pid": "\(currentPID)",
         ])
         let coordinator = AppCoordinator()
         self.coordinator = coordinator
