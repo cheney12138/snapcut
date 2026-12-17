@@ -25,14 +25,17 @@ final class OverlayController {
     }
 
     private var windows: [OverlayWindow] = []
-    /// 屏幕级 OverlayWindow 复用池（按 displayID 缓存；彻底消除重启后首次建窗及每次 F1 重建 33MB 4K backing-store 的开销）
+    /// 屏幕级 OverlayWindow 复用池（按 displayID 缓存；连续截图 0ms 复用，闲置 25s 自动驱逐释放 4K GPU 显存）
     private var windowPool: [CGDirectDisplayID: OverlayWindow] = [:]
+    private var idleEvictTask: Task<Void, Never>?
+    private static let idlePoolEvictDelaySeconds: UInt64 = 25
     private var completion: ((Result) -> Void)?
     private var selectionScreen: NSScreen?
     private var selectionRectGlobal: CGRect?
     /// 会话开始时的前台 App（结束时把激活权还给它）
     private var previousApp: NSRunningApplication?
     var previousAppName: String? { previousApp?.localizedName }
+    var previousAppBundleID: String? { previousApp?.bundleIdentifier }
     /// 前台 App 的 pid（Int 永不失效；NSRunningApplication 引用在 App 挂起/
     /// 转后台时 isTerminated 语义不可靠——用户病例 7 次 prevAlive=false vs
     /// 2 次 restored 实锤）。归还时按 pid 从 runningApplications 重查活引用。
@@ -40,10 +43,24 @@ final class OverlayController {
     /// 截图开始时设置窗是否开着（用户裁定 2026-11-22：开着就拍进冻结图，
     /// 可框选截设置面板本身；冻结后让它退场，end() 时按此标记回场）
     private var settingsWasVisibleAtCaptureBegin = false
+    /// 进入滚动截图时是否临时恢复了设置窗（供滚动长截设置面板本身；收尾回编辑态时再暂隐）
+    private var settingsRestoredForScroll = false
+    /// 进入录屏准备态时临时恢复的设置窗 CGWindowID（供录屏框内录设置面板本身；录制期间放行入镜 SCStream）
+    private var settingsRestoredForRecordingWindowID: CGWindowID? = nil
     /// 编辑会话（编辑态非空）
     private(set) var editorSession: EditorSession?
     /// 最近一次编辑态导出快照（在 end() 清空 editorSession 前保存，供上层读写可重编矢量层）
     private(set) var lastExportSnapshot: EditableExportSnapshot?
+    /// 最近一次导出时的源图逻辑倍率（供 AppCoordinator 按 `imageExportScale` / `imageExportOptions` 精确换算）
+    private(set) var lastExportScale: CGFloat?
+    /// 最近一次导出时的全局矩形（供 `.pin` 贴图原地落位；开启画框时含外框）
+    private(set) var lastSelectionGlobal: CGRect?
+    /// 最近一次导出时所在的显示器（供全屏截图贴图 / 屏幕 scale 兜底）
+    private(set) var lastExportScreen: NSScreen?
+    /// 本次会话是否应遵循 `settings.afterCapture`（仅区域/全屏截图会话为 true，独立重编/贴图再编辑为 false）
+    private var honorsAfterCapture = false
+    /// 由 MCP `request_user_capture` 触发的顶部人工确认提示语（仅当前会话有效，end() 自动清零）
+    private var activeMCPHintText: String?
     private var toolbar: ToolbarPanel?
     /// 冻结帧（每显示器一张，截图时刻的静态画面）
     ///
@@ -124,6 +141,7 @@ final class OverlayController {
     private var recordingOptions: RecordingOptions = RecordingOptions()
     private var recordingControlBar: RecordingControlBar?
     private var recordingDemoOverlay: RecordingDemoOverlayController?
+    private var recordingTelemetryTracker: RecordingTelemetryTracker?
     private var recordingDrawOverlay: RecordingDrawOverlayController?
     private var recordingStopHotKeyID: UInt32?
     private var recordingStopKeypadHotKeyID: UInt32?
@@ -140,6 +158,8 @@ final class OverlayController {
     private var scrollFinishHotKey: UInt32?
     private var scrollFinishReturnHotKey: UInt32?
     private var scrollKeypadEnterHotKeyID: UInt32?
+    private var scrollSendToAIHotKey: UInt32?
+    private var scrollSendToAIKeypadHotKey: UInt32?
     /// 收尾拼接进行中（stop 之后 → 合成结果回填编辑器之前的异步窗口期）：
     /// 此期间编辑器键全部吞掉（OverlayView.keyDown 检查）——editorSession 还挂着
     /// 旧单帧底图，Enter→done / Esc→cancel 会把会话销毁，合成结果将无处回填
@@ -150,53 +170,101 @@ final class OverlayController {
     // MARK: - 会话
 
     /// 启动后离屏静默预热（绝不抢前台焦点）：
-    /// 1. 预建可复用 ToolbarPanel；
-    /// 2. 预建当前鼠标所在屏的 OverlayWindow（orderOut 不显示，消除首次 4K backing-store 分配）；
-    /// 3. 轻触输入源/CoreGraphics 像素管线，提前在后台完成冷元数据加载。
+    /// 仅轻量触发输入源元数据加载，避免冷启动即常驻分配 33–90 MB 4K 覆盖层 GPU 显存与工具栏面板。
     func warmup() {
-        if toolbar == nil {
-            toolbar = ToolbarPanel()
-        }
-        if let screen = DisplayRegistry.screenAtMouse() {
-            _ = acquireOverlayWindow(for: screen)
-        }
         // 轻量触发输入源元数据加载（不激活 App、不抢焦点），缓解重启首次 key 窗时的 IMK 冷加载阻塞
         _ = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue()
     }
 
+    private func cancelIdleEviction() {
+        idleEvictTask?.cancel()
+        idleEvictTask = nil
+    }
+
+    private func scheduleIdleEviction(epoch: Int) {
+        cancelIdleEviction()
+        idleEvictTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: Self.idlePoolEvictDelaySeconds * 1_000_000_000)
+            guard !Task.isCancelled,
+                  let self,
+                  self.overlaySessionEpoch == epoch,
+                  self.windows.isEmpty,
+                  self.editorSession == nil,
+                  self.scrollController == nil,
+                  self.recordingPhase == nil,
+                  self.recordingControlBar == nil else {
+                return
+            }
+            self.idleEvictTask = nil
+            self.evictIdleOverlayResources()
+        }
+    }
+
+    private func evictIdleOverlayResources() {
+        let evictedCount = windowPool.count
+        for pooled in windowPool.values {
+            pooled.orderOut(nil)
+            pooled.close()
+        }
+        windowPool.removeAll(keepingCapacity: false)
+        toolbar?.hideTooltip()
+        toolbar?.orderOut(nil)
+        toolbar?.close()
+        toolbar = nil
+        Log.event(.overlay, "overlay.pool.evicted", ["windows": "\(evictedCount)"])
+    }
+
     private func acquireOverlayWindow(for screen: NSScreen) -> OverlayWindow {
+        cancelIdleEviction()
+        let win: OverlayWindow
         if let displayID = DisplayRegistry.displayID(of: screen) {
             if let pooled = windowPool[displayID] {
                 pooled.prepareForReuse(screen: screen)
-                return pooled
+                win = pooled
+            } else {
+                let created = OverlayWindow(screen: screen, controller: self)
+                windowPool[displayID] = created
+                win = created
             }
-            let win = OverlayWindow(screen: screen, controller: self)
-            windowPool[displayID] = win
-            return win
+        } else {
+            win = OverlayWindow(screen: screen, controller: self)
         }
-        return OverlayWindow(screen: screen, controller: self)
+        win.setMCPHintBanner(activeMCPHintText)
+        return win
     }
 
     /// 会话内复用或创建覆盖层窗口：不调用 prepareForReuse，保留本轮后台预热好的冻结帧、采样器与智能框选缓存
     private func sessionOverlayWindow(for screen: NSScreen) -> OverlayWindow {
+        cancelIdleEviction()
+        let win: OverlayWindow
         if let displayID = DisplayRegistry.displayID(of: screen) {
             if let pooled = windowPool[displayID] {
                 pooled.syncScreenGeometry(screen)
                 _ = pooled.makeFirstResponder(pooled.overlayView)
-                return pooled
+                win = pooled
+            } else {
+                let created = OverlayWindow(screen: screen, controller: self)
+                windowPool[displayID] = created
+                win = created
             }
-            let win = OverlayWindow(screen: screen, controller: self)
-            windowPool[displayID] = win
-            return win
+        } else {
+            win = OverlayWindow(screen: screen, controller: self)
         }
-        return OverlayWindow(screen: screen, controller: self)
+        win.setMCPHintBanner(activeMCPHintText)
+        return win
     }
 
     /// 设置中修改了工具栏大小或按钮排序后立即失效缓存工具栏，下次按 F1 即刻生效（无需重启）
     func invalidateToolbar() {
         toolbar?.hideTooltip()
         toolbar?.orderOut(nil)
+        toolbar?.close()
         toolbar = nil
+    }
+
+    /// 清空最近一次编辑态导出快照（供 AppCoordinator.finishExportToIdle 在导出闭环后立即释放高清 CGImage）
+    func clearLastExportSnapshot() {
+        lastExportSnapshot = nil
     }
 
     private func registerOverlayEscapeHotKey() {
@@ -243,13 +311,29 @@ final class OverlayController {
                 return
             }
         }
-        // 已选中标注：Esc 先只取消选中（不关截图），再按一次才取消整个会话
+        // 已选中标注：Esc 先只取消选中（不关截图）
         for window in windows {
             if window.overlayView.dismissAnnotationSelectionIfNeeded() {
                 return
             }
         }
+        // 有激活画图工具：Esc 先退回无工具纯移动态（方便整体挪选区），再按一次才退出截图
+        if exitActiveDrawingToolIfNeeded() {
+            return
+        }
         perform(action: .cancel)
+    }
+
+    /// 有激活画图工具：Esc 先退回无工具纯移动态（方便整体挪选区），再按一次才退出截图
+    @discardableResult
+    func exitActiveDrawingToolIfNeeded() -> Bool {
+        guard let session = editorSession, session.currentTool != .none else { return false }
+        let previousTool = session.currentTool
+        session.currentTool = .none
+        editorWindow()?.overlayView.handleToolbarToolChange()
+        refreshToolbar()
+        Log.event(.editor, "editor.tool.exitByEsc", ["from": previousTool.label])
+        return true
     }
 
     /// 会话级 `⌘W` 关闭（标准 macOS 关窗语义：优先关顶层 OCR 浮层，否则直接退出当前选区/编辑/录屏准备/滚动会话）。
@@ -301,8 +385,13 @@ final class OverlayController {
         preferredRect: CGRect? = nil,
         completion: @escaping (Result) -> Void
     ) {
+        cancelIdleEviction()
         self.completion = completion
         lastExportSnapshot = nil
+        lastExportScale = nil
+        lastSelectionGlobal = nil
+        lastExportScreen = nil
+        honorsAfterCapture = false
         overlaySessionEpoch += 1
         stopCursorScreenFollow()
         teardownScrollSession()
@@ -368,6 +457,15 @@ final class OverlayController {
             toolbar?.refreshSelectionState()
             editorWindow()?.overlayView.needsDisplay = true
             Log.event(.editor, "editor.restore.annotations", ["count": "\(initialAnnotations.count)"])
+            let hintKey = "snapcut.hint.editableAnnotations.v1"
+            if !UserDefaults.standard.bool(forKey: hintKey) {
+                UserDefaults.standard.set(true, forKey: hintKey)
+                editorWindow()?.overlayView.showEditorToast(
+                    "已有标注可继续编辑：点选可拖拽改样式、复刻 (⌘D) 或删除",
+                    duration: 4.5
+                )
+                Log.event(.editor, "editor.hint.editableAnnotations.shown")
+            }
         }
         Log.event(.app, "toast.reopen.editor", [
             "pxW": "\(image.width)", "pxH": "\(image.height)",
@@ -381,17 +479,25 @@ final class OverlayController {
             completion(.cancelled)
             return
         }
+        cancelIdleEviction()
         begin(recordingFormat: format, completion: completion, onShown: nil)
     }
 
     func begin(
         recordingFormat: RecordingFormat? = nil,
         followMouseAcrossScreens: Bool = true,
+        mcpHint: String? = nil,
         completion: @escaping (Result) -> Void,
         onShown: (() -> Void)? = nil
     ) {
+        cancelIdleEviction()
         self.completion = completion
+        self.activeMCPHintText = mcpHint
         lastExportSnapshot = nil
+        lastExportScale = nil
+        lastSelectionGlobal = nil
+        lastExportScreen = nil
+        honorsAfterCapture = (recordingFormat == nil)
         overlaySessionEpoch += 1
         // 补丁 E（reviewer）：防御性清滚动残留（不依赖 coordinator state 门禁——
         // 缺失边①：任何绕过路径留下的吞键/采样/HUD 状态一律清零）
@@ -418,6 +524,9 @@ final class OverlayController {
         editorSession = nil
         toolbar?.hideTooltip()
         toolbar?.orderOut(nil)
+        if ScrollPreviewPanel.shared.isVisible {
+            ScrollPreviewPanel.shared.dismiss(restoreFocus: false)
+        }
         dismissAll()
         frozenImages.removeAll()
         // 智能框选：重新租用 AX 探测会话
@@ -494,7 +603,6 @@ final class OverlayController {
                 guard epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else { break }
                 let warmWin = self.sessionOverlayWindow(for: sibling)
                 warmWin.installFrozenImage(frozen)
-                self.startSmartVisionDetectionIfNeeded(frozen: frozen, screen: sibling, window: warmWin)
             }
         }
     }
@@ -726,11 +834,12 @@ final class OverlayController {
         AppCoordinatorShared.deps?.smartElementProber.endSession()
     }
 
-    /// 冻结帧视觉探测（不阻塞上屏）：
-    /// ① 先文本行（最快 20-40ms 就绪，覆盖「文字行」这一最高频目标）
-    /// ② 再识别区域（控件/区域/视觉块）
-    /// ③ 最后表格结构（单元格/行/列；有识别区域才有意义，故仅在非空时触发）
-    /// 每次回调都要过 `epoch == overlaySessionEpoch` 与取消校验，杜绝上一会话的迟到结果污染新会话。
+    /// 冻结帧并发视觉探测（不阻塞上屏，主屏优先按需触发，4 条通道真并行发布、消除队头阻塞）：
+    /// ① 通道 1（二维码 / 二维条码）：独立探测并第一时间回填；
+    /// ② 通道 2（规则视觉矩形）：独立探测并第一时间回填，不再被灰度图与表格链阻塞；
+    /// ③ 通道 3（文本行 OCR）：通过共享 `textLinesTask` 探测并第一时间回填；
+    /// ④ 通道 4（正交灰度图 + 快速表格 + 文本行精修表格）：灰度图就绪先回填供 AX 验真并直出快速表格，再等待共享 `textLinesTask` 精修无竖线/三线表（结果变化才刷新）；
+    /// ⑤ 每次回调都要过 `epoch == overlaySessionEpoch` 与取消校验，杜绝上一会话的迟到结果污染新会话。
     private func startSmartVisionDetectionIfNeeded(frozen: CGImage, screen: NSScreen, window: OverlayWindow) {
         guard let displayID = DisplayRegistry.displayID(of: screen),
               !startedSmartVisionDisplays.contains(displayID),
@@ -742,26 +851,94 @@ final class OverlayController {
         let epoch = overlaySessionEpoch
         let screenFrame = screen.frame
         smartVisionTasks[displayID] = Task { [weak self, weak window] in
-            let textLines = await detector.detectTextLines(in: frozen, screenFrame: screenFrame)
-            guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
-            window?.updateSmartVisionTextLines(textLines)
-            Log.event(.overlay, "overlay.smart.textLines", ["count": "\(textLines.count)"])
+            let textLinesTask = Task {
+                await detector.detectTextLines(in: frozen, screenFrame: screenFrame)
+            }
 
-            let visualRects = await detector.detectVisualRects(in: frozen, screenFrame: screenFrame)
-            guard !Task.isCancelled, self.overlaySessionEpoch == epoch else { return }
-            window?.updateSmartVisionRects(visualRects)
-            Log.event(.overlay, "overlay.smart.visualRects", ["count": "\(visualRects.count)"])
+            // Lane 1：二维码 / 二维条码（~15–35ms，立即回填）
+            let barcodesLane = Task { @MainActor [weak self, weak window] in
+                let barcodes = await detector.detectBarcodes(in: frozen, screenFrame: screenFrame)
+                guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
+                window?.updateSmartVisionBarcodes(barcodes)
+                Log.event(.overlay, "overlay.smart.barcodes", ["count": "\(barcodes.count)"])
+            }
 
-            // ③ 表格结构（仅在有识别区域时才有意义：表格框一定落在这些视觉块里）
-            guard !visualRects.isEmpty else { return }
-            let visualTables = await detector.detectVisualTables(
-                in: frozen,
-                screenFrame: screenFrame,
-                candidateRects: visualRects
-            )
-            guard !Task.isCancelled, self.overlaySessionEpoch == epoch else { return }
-            window?.updateSmartVisionTables(visualTables)
-            Log.event(.overlay, "overlay.smart.tables", ["count": "\(visualTables.count)"])
+            // Lane 2：规则视觉矩形（~35ms，不再被灰度图与表格链阻塞）
+            let visualRectsLane = Task { @MainActor [weak self, weak window] in
+                let visualRects = await detector.detectVisualRects(in: frozen, screenFrame: screenFrame)
+                guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
+                window?.updateSmartVisionRects(visualRects)
+                Log.event(.overlay, "overlay.smart.visualRects", ["count": "\(visualRects.count)"])
+            }
+
+            // Lane 3：文本行 OCR（与 Lane 4 共享同一次 OCR 结果）
+            let textLinesLane = Task { @MainActor [weak self, weak window] in
+                let textLines = await textLinesTask.value
+                guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
+                window?.updateSmartVisionTextLines(textLines)
+                Log.event(.overlay, "overlay.smart.textLines", ["count": "\(textLines.count)"])
+            }
+
+            // Lane 4：1x 正交灰度图 → 快速表格 → 文本行精修表格
+            let tablesLane = Task { @MainActor [weak self, weak window] in
+                let gray = await detector.makeOrthogonalGrayImage(in: frozen, screenFrame: screenFrame)
+                guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
+                window?.updateSmartOrthogonalGray(gray)
+
+                var fastTables: [DetectedVisualTable] = []
+                if let gray {
+                    let detectedFastTables = await detector.detectVisualTables(
+                        in: frozen,
+                        screenFrame: screenFrame,
+                        textLines: [],
+                        candidateRects: [],
+                        precomputedGray: gray
+                    )
+                    guard !Task.isCancelled, self.overlaySessionEpoch == epoch else { return }
+                    fastTables = detectedFastTables
+                    if !fastTables.isEmpty {
+                        window?.updateSmartVisionTables(fastTables)
+                    }
+                    Log.event(.overlay, "overlay.smart.tables.fast", ["count": "\(fastTables.count)"])
+                }
+
+                let textLines = await textLinesTask.value
+                guard !Task.isCancelled, self.overlaySessionEpoch == epoch else { return }
+                if !textLines.isEmpty, let gray {
+                    let refinedTables = await detector.detectVisualTables(
+                        in: frozen,
+                        screenFrame: screenFrame,
+                        textLines: textLines,
+                        candidateRects: [],
+                        precomputedGray: gray
+                    )
+                    guard !Task.isCancelled, self.overlaySessionEpoch == epoch else { return }
+                    if refinedTables != fastTables {
+                        window?.updateSmartVisionTables(refinedTables)
+                        Log.event(.overlay, "overlay.smart.tables", ["count": "\(refinedTables.count)"])
+                    }
+                }
+            }
+
+            await withTaskCancellationHandler {
+                defer {
+                    textLinesTask.cancel()
+                    barcodesLane.cancel()
+                    visualRectsLane.cancel()
+                    textLinesLane.cancel()
+                    tablesLane.cancel()
+                }
+                _ = await barcodesLane.value
+                _ = await visualRectsLane.value
+                _ = await textLinesLane.value
+                _ = await tablesLane.value
+            } onCancel: {
+                textLinesTask.cancel()
+                barcodesLane.cancel()
+                visualRectsLane.cancel()
+                textLinesLane.cancel()
+                tablesLane.cancel()
+            }
         }
     }
 
@@ -800,7 +977,7 @@ final class OverlayController {
     /// - Parameter restorePreviousApp: 是否把键盘焦点还给原 App（默认是）。
     ///   智能框选直达动作传 `false`：接下来要展示 OCR 浮层 / 贴图，
     ///   焦点必须留在本 App，否则浮层拿不到键盘（归还时机由调用方自己安排）。
-    func end(restorePreviousApp: Bool = true) {
+    func end(restorePreviousApp: Bool = true, restoreSettingsFocus: Bool = true) {
         overlaySessionEpoch += 1
         let endEpoch = overlaySessionEpoch
         unregisterOverlayEscapeHotKey()
@@ -810,6 +987,7 @@ final class OverlayController {
         toolbar?.dismiss(immediate: true)
         dismissAll()
         frozenImages.removeAll()
+        invalidateEditorRulerGrayImage()
         editorSession = nil
         pendingRecordingFormat = nil
         ocrCloseObserver.map { NotificationCenter.default.removeObserver($0) }
@@ -818,13 +996,20 @@ final class OverlayController {
         smartDirectOCRCloseObserver = nil
         teardownScrollSession()
         teardownRecordingSession()
+        honorsAfterCapture = false
+        activeMCPHintText = nil
         // 设置窗回场：截图开始时它若开着（被拍进了冻结图），覆盖层上屏前我们
         // 让它退过场（见 begin 内用户裁定）；会话结束后原样回场，现场不丢
         let shouldRestoreSettings = settingsWasVisibleAtCaptureBegin
         settingsWasVisibleAtCaptureBegin = false
         if shouldRestoreSettings {
-            SettingsWindowController.shared.restoreAfterCapture()
+            if restoreSettingsFocus {
+                SettingsWindowController.shared.restoreAfterCapture()
+            } else {
+                SettingsWindowController.shared.restoreQuietlyWithoutActivating()
+            }
         }
+        scheduleIdleEviction(epoch: endEpoch)
         guard restorePreviousApp else { return }
         if shouldRestoreSettings,
            previousAppPID == nil || previousAppPID == Int(NSRunningApplication.current.processIdentifier) {
@@ -937,6 +1122,14 @@ final class OverlayController {
         for window in windows where focal == nil || window.owningScreen == focal {
             window.exitScrollMode(restoreFrozenBackdrop: restoreFrozenBackdrop)
         }
+        if settingsRestoredForScroll {
+            settingsRestoredForScroll = false
+            // 若仍处于编辑会话（长图回填或取消滚动回原编辑器），重新暂隐设置窗防遮挡；
+            // 若是 end() 触发的清理（editorSession == nil），则交由 end() 末尾正常请回设置窗。
+            if editorSession != nil, !windows.isEmpty {
+                SettingsWindowController.shared.orderOutForCapture()
+            }
+        }
     }
 
     private func installScrollWheelMonitor() {
@@ -1004,9 +1197,13 @@ final class OverlayController {
         center.unregister(scrollFinishHotKey)
         center.unregister(scrollFinishReturnHotKey)
         center.unregister(scrollKeypadEnterHotKeyID)
+        center.unregister(scrollSendToAIHotKey)
+        center.unregister(scrollSendToAIKeypadHotKey)
         scrollFinishHotKey = nil
         scrollFinishReturnHotKey = nil
         scrollKeypadEnterHotKeyID = nil
+        scrollSendToAIHotKey = nil
+        scrollSendToAIKeypadHotKey = nil
     }
 
     private func dismissAll() {
@@ -1159,6 +1356,7 @@ final class OverlayController {
         session.applySelectionChange(
             newSelection: newGlobal, newBase: base, annotationOffset: annotationOffset
         )
+        invalidateEditorRulerGrayImage()
         selectionRectGlobal = newGlobal
         // 编辑画布跟随新选区（视图侧自己算过一次，这里以 controller 为准再同步）
         editorWindow()?.overlayView.needsDisplay = true
@@ -1169,7 +1367,103 @@ final class OverlayController {
     func zoomStandaloneSelection(to newGlobal: CGRect) {
         guard let session = editorSession, frozenImages.isEmpty else { return }
         session.applyViewportTransform(newSelection: newGlobal)
+        invalidateEditorRulerGrayImage()
         selectionRectGlobal = newGlobal
+    }
+
+    // MARK: - 像素测距 1x 表格结构 + 原生 Retina 亚像素精修场景缓存（F6）
+
+    private var editorRulerScene: PixelRulerScene?
+    private var editorRulerSceneTask: Task<Void, Never>?
+    private var editorRulerSceneEpoch: UInt64 = 0
+
+    func invalidateEditorRulerGrayImage() {
+        editorRulerSceneEpoch &+= 1
+        editorRulerSceneTask?.cancel()
+        editorRulerSceneTask = nil
+        editorRulerScene = nil
+    }
+
+    /// 返回当前编辑底图的像素标尺探测场景（1x 双通道灰度 + 表格单元格预检 + Retina 原生灰度精修平面）；
+    /// 未就绪时在后台异步构建一次，就绪后自动通知画布重绘（120Hz 零主线程卡顿）
+    func currentEditorRulerScene() -> PixelRulerScene? {
+        if let cached = editorRulerScene {
+            return cached
+        }
+        guard editorRulerSceneTask == nil,
+              let session = editorSession,
+              let detector = AppCoordinatorShared.deps?.smartVisionDetector else {
+            return nil
+        }
+        let epoch = editorRulerSceneEpoch
+        let baseImage = session.baseImage
+        let logicalSize = session.selectionGlobal.size
+        let logicalFrame = CGRect(origin: .zero, size: logicalSize)
+        editorRulerSceneTask = Task { @MainActor [weak self] in
+            guard let gray = await detector.makeOrthogonalGrayImage(in: baseImage, screenFrame: logicalFrame) else {
+                self?.editorRulerSceneTask = nil
+                return
+            }
+            let scene = await Task.detached(priority: .userInitiated) { () -> PixelRulerScene in
+                let nativePlane = Self.buildNativeGrayPlane(from: baseImage, logicalSize: logicalSize)
+                return PixelRulerScene(gray: gray, nativePlane: nativePlane)
+            }.value
+            guard let self, self.editorRulerSceneEpoch == epoch, !Task.isCancelled else { return }
+            self.editorRulerSceneTask = nil
+            self.editorRulerScene = scene
+            Log.event(.editor, "editor.ruler.sceneReady", [
+                "w": "\(gray.width)",
+                "h": "\(gray.height)",
+                "cells": "\(scene.cellRects.count)",
+                "native": scene.nativePlane != nil ? "1" : "0",
+            ])
+            self.editorWindow()?.overlayView.rulerGrayImageDidBecomeReady()
+        }
+        return nil
+    }
+
+    /// 兼容旧调用点：返回已构建的 1x 对比度保留灰度图
+    func currentEditorRulerGrayImage() -> OrthogonalGrayImage? {
+        currentEditorRulerScene()?.gray
+    }
+
+    /// 在后台提取原生 Retina 单通道 Y-down 亮度平面（供亚像素边缘精修，使 2x 屏测距精确至 0.5pt / 1px）
+    private nonisolated static func buildNativeGrayPlane(
+        from image: CGImage,
+        logicalSize: CGSize
+    ) -> PixelRulerNativeGrayPlane? {
+        let pxW = image.width
+        let pxH = image.height
+        guard pxW > 8, pxH > 8, pxW <= 4800, pxH <= 4800,
+              logicalSize.width > 0, logicalSize.height > 0 else {
+            return nil
+        }
+        let scaleX = CGFloat(pxW) / logicalSize.width
+        let scaleY = CGFloat(pxH) / logicalSize.height
+        // 仅在 1.25x 以上高分屏且纵横缩放一致时构建；1x 屏直接使用 OrthogonalGrayImage 即可
+        guard abs(scaleX - scaleY) < 0.15, scaleX >= 1.25 else {
+            return nil
+        }
+        var buffer = [UInt8](repeating: 255, count: pxW * pxH)
+        let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: pxW,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGBitmapInfo(rawValue: 0).rawValue
+            ) else { return false }
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: pxW, height: pxH))
+            return true
+        }
+        guard drawn else { return nil }
+        return PixelRulerNativeGrayPlane(width: pxW, height: pxH, scale: scaleX, luma: buffer)
+    }
+
+    func setRulerModeFromOverlay(_ active: Bool) {
+        toolbar?.isRulerModeActive = active
     }
 
     /// 选区移动/缩放/平移过程中实时让工具栏（及附属胶囊）同步跟随当前全局选区
@@ -1220,6 +1514,7 @@ final class OverlayController {
             selectionGlobal: selection,
             screen: screen
         )
+        invalidateEditorRulerGrayImage()
         editorSession = session
 
         // 找到选区所在屏的覆盖层窗口，切编辑模式（其他屏维持蒙层）
@@ -1252,12 +1547,18 @@ final class OverlayController {
                 self?.toolbarAction(action)
             }
         )
-        // 选中标注的样式实时联动（颜色点选 / 线宽滑杆）：仅在确实选中某条标注时生效
+        // 选中标注的样式实时联动（颜色点选 / 线宽滑杆 / 文字字号）：仅在确实选中某条标注时生效
         toolbar.onStyleChange = { [weak self] colorIndex, strokeWidth, commit in
             self?.editorWindow()?.overlayView.applyStyleChangeToSelectedAnnotation(
                 colorIndex: colorIndex,
                 strokeWidth: strokeWidth,
                 commit: commit
+            )
+        }
+        toolbar.onFontSizeChange = { [weak self] size in
+            self?.editorWindow()?.overlayView.applyStyleChangeToSelectedAnnotation(
+                fontSize: size,
+                commit: true
             )
         }
         // M7：马赛克「像素/模糊」互切、聚光灯「圆角/直角」与压暗浓度互切（二次编辑原地生效）
@@ -1281,7 +1582,37 @@ final class OverlayController {
                 commit: commit
             )
         }
+        toolbar.onDuplicateSelected = { [weak self] in
+            _ = self?.editorWindow()?.overlayView.duplicateSelectedAnnotationIfNeeded()
+        }
+        toolbar.onDeleteSelected = { [weak self] in
+            _ = self?.editorWindow()?.overlayView.deleteSelectedAnnotationIfNeeded()
+        }
         toolbar.updateBackdropStyle(session.backdropStyle)
+        toolbar.aiTargetTooltipProvider = {
+            AppCoordinatorShared.coordinator?.aiTargetTooltipText() ?? "发给 AI · ⌘↩（右键切目标）"
+        }
+        toolbar.onSendToAIContextMenu = { [weak self] anchorView in
+            guard let self, let coordinator = AppCoordinatorShared.coordinator else { return }
+            coordinator.presentSendToAIMenu(
+                anchoredTo: anchorView,
+                imagesProvider: { [weak self] in
+                    guard let self, let liveSession = self.editorSession else { return [] }
+                    self.editorWindow()?.overlayView.flushPendingAnnotationForExport()
+                    return [liveSession.renderFinalImage()]
+                },
+                onBeforeDeliver: { [weak self] in
+                    guard let self, let liveSession = self.editorSession else { return }
+                    let img = liveSession.renderFinalImage()
+                    AppCoordinatorShared.deps?.history.record(img, metadata: self.makeHistoryMetadata(for: liveSession))
+                    CaptureSoundPlayer.play()
+                    let completion = self.completion
+                    self.end(restorePreviousApp: false)
+                    self.completion = nil
+                    completion?(.cancelled)
+                }
+            )
+        }
         toolbar.onBackdropStyleChange = { [weak self] newStyle in
             guard let self, let session = self.editorSession else { return }
             session.backdropStyle = newStyle
@@ -1330,7 +1661,7 @@ final class OverlayController {
             editorWindow()?.overlayView.prepareForUndoOrRedo()
             session.store.undo()
             editorWindow()?.overlayView.clampAnnotationSelection()
-            toolbar?.refreshSelectionState()
+            refreshToolbar()
             editorWindow()?.overlayView.needsDisplay = true
             Log.event(.editor, "annotate.undo", [
                 "canUndo": "\(session.store.canUndo)", "canRedo": "\(session.store.canRedo)",
@@ -1339,7 +1670,7 @@ final class OverlayController {
             editorWindow()?.overlayView.prepareForUndoOrRedo()
             session.store.redo()
             editorWindow()?.overlayView.clampAnnotationSelection()
-            toolbar?.refreshSelectionState()
+            refreshToolbar()
             editorWindow()?.overlayView.needsDisplay = true
             Log.event(.editor, "annotate.redo", [
                 "canUndo": "\(session.store.canUndo)", "canRedo": "\(session.store.canRedo)",
@@ -1357,12 +1688,16 @@ final class OverlayController {
             Log.event(.editor, "editor.toolbar.\(session.toolbarVisible ? "show" : "hide")")
         case .done:
             perform(action: .copy)
+        case .sendToAI:
+            performSendToAI()
         case .save:
             perform(action: .save)
         case .cancel:
             perform(action: .cancel)
         case .ocr:
-            runOCR()
+            runOCR(autoTranslate: false)
+        case .translate:
+            runOCR(autoTranslate: true)
         case .pin:
             pinCurrentImage()
         case .scroll:
@@ -1373,6 +1708,16 @@ final class OverlayController {
             beginRecordingFromEditor(format: .gif)
         case .autoRedact:
             runAutoRedact()
+        case .toggleRuler:
+            guard let view = editorWindow()?.overlayView else { return }
+            let active = view.toggleRulerMode()
+            toolbar?.isRulerModeActive = active
+            if active {
+                view.showEditorToast("像素测距 · 移鼠吸附 / 单击落标尺 / ⇧ 切 px·pt / Esc 退出", duration: 2.2)
+            } else {
+                view.showEditorToast("已退出像素测距", duration: 1.0)
+            }
+            Log.event(.editor, "editor.ruler.toggle", ["active": "\(active)"])
         case .toggleBackdrop:
             session.backdropStyle.enabled.toggle()
             toolbar?.updateBackdropStyle(session.backdropStyle)
@@ -1393,6 +1738,12 @@ final class OverlayController {
         guard let recognizer = AppCoordinatorShared.deps?.textRecognizer else { return }
         editorWindow()?.overlayView.flushPendingAnnotationForExport()
 
+        let config = AppCoordinatorShared.coordinator?.settings.redactionConfig ?? .default
+        if config.enabledBuiltInKinds.isEmpty && config.customKeywords.isEmpty && config.customRegexPatterns.isEmpty {
+            CaptureToast.show(message: "未启用任何自动脱敏规则，请在设置中开启", status: .warn)
+            return
+        }
+
         isAutoRedacting = true
         toolbar?.setAutoRedactBusy(true)
         let baseImage = session.baseImage
@@ -1404,7 +1755,7 @@ final class OverlayController {
                 self?.isAutoRedacting = false
                 self?.toolbar?.setAutoRedactBusy(false)
             }
-            let regions = (try? await recognizer.detectSensitiveRegions(baseImage)) ?? []
+            let regions = (try? await recognizer.detectSensitiveRegions(baseImage, config: config)) ?? []
             guard let self, self.overlaySessionEpoch == epoch, let liveSession = self.editorSession else { return }
 
             let existingMosaics: [CGRect] = liveSession.store.annotations.compactMap { ann in
@@ -1464,6 +1815,7 @@ final class OverlayController {
     private func makeHistoryMetadata(for session: EditorSession) -> HistoryCaptureMetadata {
         HistoryCaptureMetadata(
             sourceApp: previousApp?.localizedName,
+            sourceBundleID: previousApp?.bundleIdentifier,
             windowTitle: nil,
             baseImage: session.baseImage,
             canvasSize: session.selectionGlobal.size,
@@ -1472,8 +1824,8 @@ final class OverlayController {
         )
     }
 
-    /// 取字：结构化识别当前合成图（文字 / 二维码 / Markdown 表格）→ 浮层展示
-    private func runOCR() {
+    /// 取字 / 截图翻译：结构化识别当前合成图（文字 / 二维码 / Markdown 表格）→ 浮层展示（`autoTranslate: true` 时打开即离线翻译）
+    private func runOCR(autoTranslate: Bool = false) {
         guard let session = editorSession else { return }
         editorWindow()?.overlayView.flushPendingAnnotationForExport()
         let image = session.renderFinalImage()
@@ -1482,7 +1834,11 @@ final class OverlayController {
         let recognizer = AppCoordinatorShared.deps?.textRecognizer
         let history = AppCoordinatorShared.deps?.history
         history?.record(image, metadata: makeHistoryMetadata(for: session))
-        Log.event(.ocr, "ocr.start", ["pxW": "\(image.width)", "pxH": "\(image.height)"])
+        Log.event(.ocr, "ocr.start", [
+            "pxW": "\(image.width)",
+            "pxH": "\(image.height)",
+            "autoTranslate": autoTranslate ? "1" : "0",
+        ])
         Task { @MainActor in
             guard let recognizer else { return }
             let result = (try? await recognizer.recognizeStructured(image))
@@ -1494,12 +1850,19 @@ final class OverlayController {
                     tableColumnCount: 0
                 )
             let toolbarRect = (self.toolbar?.isVisible == true) ? self.toolbar?.visibleBarFrameGlobal : nil
-            OCRResultPanel.present(result: result, nearGlobalRect: rect, on: screen, avoidRect: toolbarRect)
+            OCRResultPanel.present(
+                result: result,
+                nearGlobalRect: rect,
+                on: screen,
+                avoidRect: toolbarRect,
+                autoTranslate: autoTranslate
+            )
             restoreEditorFocusAfterOCRPanelCloses()
             Log.event(.ocr, "ocr.present", [
                 "chars": "\(result.plainText.count)",
                 "qrs": "\(result.qrCodes.count)",
                 "table": result.markdownTable != nil ? "\(result.tableRowCount)x\(result.tableColumnCount)" : "none",
+                "autoTranslate": autoTranslate ? "1" : "0",
             ])
         }
     }
@@ -1549,7 +1912,7 @@ final class OverlayController {
         CaptureSoundPlayer.play()
         Log.event(.pin, "pin.wire", ["pxW": "\(image.width)", "pxH": "\(image.height)"])
         let completion = self.completion
-        end(restorePreviousApp: false)
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
         self.completion = nil
         completion?(.cancelled)
         pinned.focusWindow()
@@ -1582,12 +1945,80 @@ final class OverlayController {
     private func makeSmartDirectHistoryMetadata(for image: CGImage, rect: CGRect) -> HistoryCaptureMetadata {
         HistoryCaptureMetadata(
             sourceApp: previousApp?.localizedName,
+            sourceBundleID: previousApp?.bundleIdentifier,
             windowTitle: nil,
             baseImage: image,
             canvasSize: rect.size,
             annotations: [],
             strokeWidth: 2
         )
+    }
+
+    /// 弹出 AI 宿主/档位切换选单（编辑态 ⌥⌘↵ 共用）
+    func presentAIContextMenu() {
+        toolbar?.presentAIContextMenu()
+    }
+
+    /// 编辑器一键发给 AI：合成图记历史 → 不回弹旧 App 焦点收遮罩 → 交由 AppCoordinator 瘦身并直推
+    func performSendToAI(tier: AIImageQualityTier? = nil, pinnedBundleID: String? = nil) {
+        guard let session = editorSession else { return }
+        editorWindow()?.overlayView.flushPendingAnnotationForExport()
+        let image = session.renderFinalImage()
+        AppCoordinatorShared.deps?.history.record(image, metadata: makeHistoryMetadata(for: session))
+        CaptureSoundPlayer.play()
+        Log.event(.editor, "editor.sendToAI", [
+            "pxW": "\(image.width)",
+            "pxH": "\(image.height)",
+        ])
+        let completion = self.completion
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
+        self.completion = nil
+        completion?(.cancelled)
+        AppCoordinatorShared.coordinator?.deliverImagesToAI(
+            [image],
+            tier: tier,
+            supplementaryText: nil,
+            pinnedBundleID: pinnedBundleID,
+            expectHistoryPNGMatch: true
+        )
+    }
+
+    /// 悬停智能框按 ⌘↵：0ms 裁冻结帧 → 收起遮罩 → 直接按 AI 预算瘦身并推送给栈顶 Agent
+    func performSmartDirectSendToAI(rect: CGRect, on screen: NSScreen, windowID: CGWindowID?) {
+        stopCursorScreenFollow()
+        Log.event(.overlay, "overlay.smart.directSendToAI", [
+            "rect": "\(Int(rect.minX)),\(Int(rect.minY)),\(Int(rect.width)),\(Int(rect.height))",
+            "windowID": windowID.map(String.init) ?? "none",
+        ])
+        if windowID == nil, let frozen = cropFrozenImage(selection: rect, screen: screen) {
+            finishSmartDirectSendToAI(image: frozen, rect: rect)
+            return
+        }
+        let epoch = overlaySessionEpoch
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let image = await self.captureImageForSmartDirect(rect: rect, on: screen, windowID: windowID) else {
+                Log.error(.overlay, "overlay.smart.directSendToAI.noImage", ["windowID": windowID.map(String.init) ?? "none"])
+                return
+            }
+            guard self.overlaySessionEpoch == epoch else { return }
+            self.finishSmartDirectSendToAI(image: image, rect: rect)
+        }
+    }
+
+    private func finishSmartDirectSendToAI(image: CGImage, rect: CGRect) {
+        let completion = self.completion
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
+        CaptureSoundPlayer.play()
+        AppCoordinatorShared.deps?.history.record(
+            image, metadata: makeSmartDirectHistoryMetadata(for: image, rect: rect)
+        )
+        Log.event(.overlay, "overlay.smart.directSendToAI.wire", [
+            "pxW": "\(image.width)", "pxH": "\(image.height)",
+        ])
+        self.completion = nil
+        completion?(.cancelled)
+        AppCoordinatorShared.coordinator?.deliverImagesToAI([image], expectHistoryPNGMatch: true)
     }
 
     /// 悬停智能框按贴图键：0ms 裁冻结帧 → 立刻收起遮罩 → 贴图上屏（不进编辑态、不闪工具栏）
@@ -1793,8 +2224,17 @@ final class OverlayController {
             self.scrollScreen = nil
             self.restoreEditorAfterScrollAbort()
         }
+        // 若截图前设置窗原本打开着（例如用户正在对设置面板做滚动长截图），
+        // 滚动采集期撤掉冻结底图前必须先将设置窗请回屏幕，并放行其 CGWindowID 入镜 SCStream。
+        var includedOwnWindowIDs: Set<CGWindowID> = []
+        if settingsWasVisibleAtCaptureBegin,
+           let settingsWinID = SettingsWindowController.shared.restoreForScrollCapture() {
+            includedOwnWindowIDs.insert(settingsWinID)
+            settingsRestoredForScroll = true
+        }
+
         do {
-            try controller.start(region: rect)
+            try controller.start(region: rect, includedOwnWindowIDs: includedOwnWindowIDs)
             scrollController = controller
             registerScrollHotKeys()
             installScrollWheelMonitor()
@@ -1845,7 +2285,8 @@ final class OverlayController {
         let center = CarbonHotKeyCenter.shared
         let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
         let combo = settings.editorHotkey(for: "scroll")
-        if !combo.isEmpty, let spec = HotkeySpec.parse(combo, allowBare: true) {
+        let scrollSpec: HotkeySpec? = !combo.isEmpty ? HotkeySpec.parse(combo, allowBare: true) : nil
+        if let spec = scrollSpec {
             scrollFinishHotKey = center.register(
                 keyCode: Int(spec.keyCode), modifiers: EditorKeyRouter.nsEventFlags(spec.modifiers)
             ) { [weak self] in self?.finishHotKeyFired() }
@@ -1856,6 +2297,24 @@ final class OverlayController {
         scrollKeypadEnterHotKeyID = center.register(
             keyCode: kVK_ANSI_KeypadEnter, modifiers: []
         ) { [weak self] in self?.finishHotKeyFired() }
+
+        let sendCombo = settings.editorHotkey(for: "sendToAI")
+        if !sendCombo.isEmpty,
+           let sendSpec = HotkeySpec.parse(sendCombo, allowBare: true) {
+            let conflictsWithBareReturn = sendSpec.modifiers.isEmpty
+                && (Int(sendSpec.keyCode) == kVK_Return || Int(sendSpec.keyCode) == kVK_ANSI_KeypadEnter)
+            if !conflictsWithBareReturn && sendSpec != scrollSpec {
+                let sendMods = EditorKeyRouter.nsEventFlags(sendSpec.modifiers)
+                scrollSendToAIHotKey = center.register(
+                    keyCode: Int(sendSpec.keyCode), modifiers: sendMods
+                ) { [weak self] in self?.sendToAIHotKeyFired() }
+                if Int(sendSpec.keyCode) == kVK_Return {
+                    scrollSendToAIKeypadHotKey = center.register(
+                        keyCode: kVK_ANSI_KeypadEnter, modifiers: sendMods
+                    ) { [weak self] in self?.sendToAIHotKeyFired() }
+                }
+            }
+        }
     }
 
     /// 收尾热键公共入口：compose 期忽略，采集态手动收尾
@@ -1865,6 +2324,15 @@ final class OverlayController {
             return
         }
         finishScrollCapture(mode: .manual)
+    }
+
+    /// 滚动采集态直发 AI 热键（默认 ⌘↩）：compose 期忽略，采集态直接走 AI 投递管线
+    private func sendToAIHotKeyFired() {
+        if isScrollComposing {
+            Log.event(.scroll, "scroll.composing.ignoreKey", ["key": "sendToAI"])
+            return
+        }
+        finishScrollCapture(mode: .sendToAI)
     }
 
     // MARK: 采样帧处理：串行流式增量拼接 + 到底判定
@@ -2228,9 +2696,10 @@ final class OverlayController {
     private enum ScrollFinishMode {
         case manual        // 再按 S / Enter
         case autoBottom    // 到底 0.15s 自动
+        case sendToAI      // ⌘↩ 直发 AI
     }
 
-    /// 收尾：0ms 立即撤除前景遮罩并释放焦点，后台静默完成尾帧拼接、历史落盘与剪贴板编码导出
+    /// 收尾：0ms 立即撤除前景遮罩，后台静默完成尾帧拼接、历史落盘并分发至长图预览浮卡或 AI 管线
     private func finishScrollCapture(mode: ScrollFinishMode) {
         guard let controller = scrollController, let pipeline = scrollPipeline else { return }
         scrollBottomWork?.cancel()
@@ -2246,11 +2715,12 @@ final class OverlayController {
         scrollFrameQueue.removeAll()
         scrollFrameInFlight = false
 
+        let savedViewportHeightPx = scrollViewportHeightPx
         let recordedFrames = scrollAcceptedCount
         let selection = scrollSelectionRect
         let screen = scrollScreen
+        let scrollScale = screen.map { max(1, $0.backingScaleFactor) }
         let pinRect = sessionPinRect() ?? selection ?? .zero
-        let settings = AppCoordinatorShared.coordinator?.settings ?? .defaultSettings
         let savedPrevApp = previousApp
         let savedCompletion = self.completion
 
@@ -2273,17 +2743,20 @@ final class OverlayController {
             return
         }
 
-        if settings.afterCapture == .pin {
-            PinWindowController.recordExternalFrontmostApp(savedPrevApp)
-        }
-        // 绝不先调用 window.exitScrollMode 重绘编辑态「快照框」：直接关闭全部前景覆盖窗并归还焦点，
-        // 让屏幕在 0ms 内彻底恢复，随后在后台完成尾帧拼接与编码导出。
-        end(restorePreviousApp: settings.afterCapture != .pin)
+        // 绝不先调用 window.exitScrollMode 重绘编辑态「快照框」：直接关闭全部前景覆盖窗并暂不归还焦点，
+        // 让屏幕在 0ms 内彻底恢复，随后交由长图浮卡或 deliverImagesToAI 精确控制焦点。
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
         self.completion = nil
         savedCompletion?(.cancelled)
 
+        let modeLabel: String
+        switch mode {
+        case .autoBottom: modeLabel = "auto"
+        case .manual: modeLabel = "manual"
+        case .sendToAI: modeLabel = "sendToAI"
+        }
         Log.event(.scroll, "scroll.compose.begin", [
-            "frames": "\(recordedFrames)", "mode": mode == .autoBottom ? "auto" : "manual",
+            "frames": "\(recordedFrames)", "mode": modeLabel,
         ])
         let timeoutNs = UInt64(DesignTokens.Scroll.composeTimeout * 1_000_000_000)
         let composeStart = DispatchTime.now()
@@ -2348,35 +2821,52 @@ final class OverlayController {
                 fallbackMessage = "滚动拼接未找到重叠内容，已回退为单帧"
             }
 
-            guard let finalImage else { return }
-            AppCoordinatorShared.deps?.history.record(finalImage)
-            switch settings.afterCapture {
-            case .copy:
-                _ = await ClipboardWriter.writeImageAsync(finalImage)
-                CaptureSoundPlayer.play()
-                if let fallbackMessage {
-                    CaptureToast.show(message: fallbackMessage, status: .warn)
-                } else {
-                    AppCoordinatorShared.coordinator?.showCopyToast(
-                        image: finalImage,
-                        snapshot: nil,
-                        message: "长图已复制"
-                    )
+            guard let finalImage else {
+                if let prev = savedPrevApp,
+                   !prev.isTerminated,
+                   prev.processIdentifier != NSRunningApplication.current.processIdentifier {
+                    _ = prev.activate()
                 }
-            case .save:
-                if let fallbackMessage {
-                    CaptureToast.show(message: fallbackMessage, status: .warn)
+                return
+            }
+
+            let externalPrevApp: NSRunningApplication? = {
+                guard let prev = savedPrevApp,
+                      prev.processIdentifier != NSRunningApplication.current.processIdentifier,
+                      prev.bundleIdentifier != Bundle.main.bundleIdentifier else {
+                    return nil
                 }
-                AppCoordinatorShared.coordinator?.quickSaveScroll(image: finalImage)
-            case .pin:
-                if let fallbackMessage {
-                    CaptureToast.show(message: fallbackMessage, status: .warn)
-                }
-                if let targetScreen = screen ?? DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens.first {
-                    let pinned = PinWindowController.pin(finalImage, atGlobalRect: pinRect, on: targetScreen)
-                    CaptureSoundPlayer.play()
-                    pinned.focusWindow()
-                }
+                return prev
+            }()
+            let sourceAppName = externalPrevApp?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceBundleID = externalPrevApp?.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sourceMeta: HistoryCaptureMetadata? =
+                ((sourceAppName?.isEmpty == false) || (sourceBundleID?.isEmpty == false))
+                ? HistoryCaptureMetadata(
+                    sourceApp: (sourceAppName?.isEmpty == false) ? sourceAppName : nil,
+                    sourceBundleID: (sourceBundleID?.isEmpty == false) ? sourceBundleID : nil
+                )
+                : nil
+            AppCoordinatorShared.deps?.history.record(finalImage, metadata: sourceMeta)
+
+            switch mode {
+            case .sendToAI:
+                AppCoordinatorShared.coordinator?.deliverImagesToAI(
+                    [finalImage],
+                    prefix: "sc",
+                    expectHistoryPNGMatch: true
+                )
+            case .manual, .autoBottom:
+                AppCoordinatorShared.coordinator?.presentScrollPreview(
+                    image: finalImage,
+                    scale: scrollScale ?? 2.0,
+                    viewportHeightPx: savedViewportHeightPx,
+                    sourceApp: (sourceAppName?.isEmpty == false) ? sourceAppName : nil,
+                    previousApp: savedPrevApp,
+                    pinRect: pinRect,
+                    preferredScreen: screen,
+                    fallbackMessage: fallbackMessage
+                )
             }
         }
     }
@@ -2407,14 +2897,16 @@ final class OverlayController {
     func undoAnnotation() { toolbarAction(.undo) }
     func redoAnnotation() { toolbarAction(.redo) }
 
-    /// 热键切工具 / 标注选中态变化后刷新工具栏（含 `.none` 选择态的样式胶囊显隐）
+    /// 热键切工具 / 标注选中态变化后刷新工具栏（含全工具选中态的样式胶囊显隐）
     func refreshToolbar() {
         if let view = editorWindow()?.overlayView {
-            toolbar?.annotationSelectionActive = view.hasSelectedAnnotation
-            toolbar?.selectedStyle = view.selectedAnnotationStyleContext
+            toolbar?.annotationSelectionActive = view.shouldShowSelectionPill
+            toolbar?.selectedStyle = view.shouldShowSelectionPill ? view.selectedAnnotationStyleContext : nil
+            toolbar?.selectedAnnotationGlobalRect = view.shouldShowSelectionPill ? view.selectedAnnotationGlobalRect : nil
         } else {
             toolbar?.annotationSelectionActive = false
             toolbar?.selectedStyle = nil
+            toolbar?.selectedAnnotationGlobalRect = nil
         }
         toolbar?.refreshSelectionState()
     }
@@ -2436,19 +2928,33 @@ final class OverlayController {
     }
 
     func perform(action: Action) {
-        let willShowSavePanel: Bool = switch action {
+        let settings = AppCoordinatorShared.coordinator?.settings ?? .defaultSettings
+        let isPinAfterCopy = honorsAfterCapture && action == .copy && settings.afterCapture == .pin
+        let shouldRestorePreviousApp: Bool = switch action {
         case .save:
-            true
-        case .copy:
-            AppCoordinatorShared.coordinator?.settings.afterCapture == .save
-        case .quickSave:
-            AppCoordinatorShared.coordinator?.settings.filenameStyle == .askEveryTime
-        case .cancel:
             false
+        case .copy:
+            if honorsAfterCapture {
+                switch settings.afterCapture {
+                case .copy:
+                    true
+                case .save:
+                    settings.filenameStyle != .askEveryTime
+                case .pin:
+                    false
+                }
+            } else {
+                true
+            }
+        case .quickSave:
+            editorSession != nil && settings.filenameStyle != .askEveryTime
+        case .cancel:
+            true
         }
         switch action {
         case .cancel:
             Log.event(.overlay, "overlay.cancel")
+            lastExportSnapshot = nil
             let completion = self.completion
             end()
             completion?(.cancelled)
@@ -2464,12 +2970,32 @@ final class OverlayController {
                     self.completion = nil
                     return
                 }
+                lastSelectionGlobal = rect
+                lastExportScale = max(1, screen.backingScaleFactor)
+                lastExportScreen = screen
+                let sourceAppName = previousApp?.localizedName
+                let sourceBundleID = previousApp?.bundleIdentifier
+                if isPinAfterCopy {
+                    PinWindowController.recordExternalFrontmostApp(previousApp)
+                }
                 let completion = self.completion
-                end(restorePreviousApp: !willShowSavePanel)
+                end(restorePreviousApp: shouldRestorePreviousApp)
                 self.completion = nil
                 Task {
                     do {
                         let image = try await CaptureService.captureRegion(rect, on: screen)
+                        AppCoordinatorShared.deps?.history.record(
+                            image,
+                            metadata: HistoryCaptureMetadata(
+                                sourceApp: sourceAppName,
+                                sourceBundleID: sourceBundleID,
+                                windowTitle: nil,
+                                baseImage: image,
+                                canvasSize: rect.size,
+                                annotations: [],
+                                strokeWidth: 2
+                            )
+                        )
                         switch action {
                         case .copy: completion?(.copy(image))
                         case .save, .quickSave: completion?(.save(image))
@@ -2485,10 +3011,16 @@ final class OverlayController {
             // 病例收口（2026-11-15）：拖拽标注 + 立即导出的 mouseUp/keyDown
             // 竞态——渲染前 flush pending，三个导出点共用同一兜底
             editorWindow()?.overlayView.flushPendingAnnotationForExport()
+            let sourceScale = honorsAfterCapture
+                ? session.scale
+                : max(1, session.screen.backingScaleFactor)
             lastExportSnapshot = session.makeExportSnapshot(
                 sourceApp: previousApp?.localizedName,
                 windowTitle: nil
             )
+            lastExportScale = sourceScale
+            lastSelectionGlobal = toolbarAnchorRectGlobal(for: session)
+            lastExportScreen = session.screen
             let start = DispatchTime.now()
             let finalImage = session.renderFinalImage()
             let elapsedMs = Int(
@@ -2503,14 +3035,17 @@ final class OverlayController {
             AppCoordinatorShared.deps?.history.record(finalImage, metadata: makeHistoryMetadata(for: session))   // 任何导出都写历史
             if case .quickSave = action {
                 let completion = self.completion
-                end(restorePreviousApp: !willShowSavePanel)
+                end(restorePreviousApp: shouldRestorePreviousApp)
                 self.completion = nil
                 completion?(.cancelled)
-                AppCoordinatorShared.coordinator?.quickSave(image: finalImage)
+                AppCoordinatorShared.coordinator?.quickSave(image: finalImage, scale: sourceScale)
                 return
             }
+            if isPinAfterCopy {
+                PinWindowController.recordExternalFrontmostApp(previousApp)
+            }
             let completion = self.completion
-            end(restorePreviousApp: !willShowSavePanel)
+            end(restorePreviousApp: shouldRestorePreviousApp)
             self.completion = nil
             switch action {
             case .copy: completion?(.copy(finalImage))
@@ -2528,6 +3063,7 @@ final class OverlayController {
             CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
             return
         }
+        cancelIdleEviction()
         guard let session = editorSession else { return }
         let rect = session.selectionGlobal
         let screen = session.screen
@@ -2558,6 +3094,10 @@ final class OverlayController {
         recordingScreen = screen
         selectionRectGlobal = rect
         selectionScreen = screen
+
+        if settingsWasVisibleAtCaptureBegin {
+            settingsRestoredForRecordingWindowID = SettingsWindowController.shared.restoreForScrollCapture()
+        }
 
         ensureActivation(reason: "recording.prepare")
         for win in windows where win.owningScreen == screen {
@@ -2749,12 +3289,20 @@ final class OverlayController {
         // 把其 CGWindowID 放入 SCContentFilter.exceptingWindows 白名单，实现所见即所得录制。
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
+        recordingTelemetryTracker?.cancel()
+        recordingTelemetryTracker = nil
         recordingDrawOverlay?.stop()
         recordingDrawOverlay = nil
         unregisterRecordingActiveHotKeys()
         var includedOverlayWindowIDs: [CGWindowID] = []
+        if let settingsWinID = settingsRestoredForRecordingWindowID ?? SettingsWindowController.shared.windowID {
+            includedOverlayWindowIDs.append(settingsWinID)
+        }
         let isMP4 = effectiveOptions.format == .mp4
         if isMP4 {
+            let telemetryTracker = RecordingTelemetryTracker()
+            telemetryTracker.start(regionGlobal: rect)
+            recordingTelemetryTracker = telemetryTracker
             if effectiveOptions.showClickRipple || effectiveOptions.showKeystrokeHUD {
                 let demoOverlay = RecordingDemoOverlayController(
                     regionGlobal: rect,
@@ -2854,6 +3402,7 @@ final class OverlayController {
         case .paused(let elapsed):
             recordingPhase = .paused(elapsed: elapsed)
             recordingDemoOverlay?.setPaused(true)
+            recordingTelemetryTracker?.setPaused(true)
             let wasDrawing = recordingDrawOverlay?.state.isDrawingMode ?? false
             recordingDrawOverlay?.setPaused(true)
             for win in windows where win.owningScreen == screen {
@@ -2865,6 +3414,7 @@ final class OverlayController {
             }
         case .resumed:
             recordingDemoOverlay?.setPaused(false)
+            recordingTelemetryTracker?.setPaused(false)
             recordingDrawOverlay?.setPaused(false)
             for win in windows where win.owningScreen == screen {
                 win.setRecordingPaused(false)
@@ -2971,11 +3521,14 @@ final class OverlayController {
         isStoppingRecording = true
         let format = recordingOptions.format
         let sourceApp = previousAppName
+        let sourceBundleID = previousApp?.bundleIdentifier
         let completion = self.completion
 
         // 0ms 撤除台前视野（先清录制热键与叠加窗，再调 end() 撤掉选区边框与控制条，
         // 绝不阻塞等待 recorder.stop() 完成；teardownRecordingSession 仅清 UI，绝不调 recorder.cancel()）
         unregisterRecordingActiveHotKeys()
+        let telemetry = recordingTelemetryTracker?.finish()
+        recordingTelemetryTracker = nil
         recordingDrawOverlay?.stop()
         recordingDrawOverlay = nil
         recordingDemoOverlay?.stop()
@@ -2987,7 +3540,9 @@ final class OverlayController {
         if let coordinator = AppCoordinatorShared.coordinator {
             coordinator.finalizeRecordingInBackground(
                 format: format,
-                sourceApp: sourceApp
+                sourceApp: sourceApp,
+                sourceBundleID: sourceBundleID,
+                telemetry: telemetry
             ) {
                 try await recorder.stop()
             }
@@ -3019,11 +3574,14 @@ final class OverlayController {
             CountdownHUD.cancelIfActive()
         }
         isStoppingRecording = false
+        settingsRestoredForRecordingWindowID = nil
         recordingPhase = nil
         recordingRegionGlobal = nil
         recordingScreen = nil
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
+        recordingTelemetryTracker?.cancel()
+        recordingTelemetryTracker = nil
         unregisterRecordingActiveHotKeys()
         recordingDrawOverlay?.stop()
         recordingDrawOverlay = nil

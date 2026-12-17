@@ -20,6 +20,7 @@ SRC_FILES=(
     Sources/Core/Domain/RGBAColor.swift
     Sources/Core/Domain/AnnotationModel.swift
     Sources/Core/Domain/AnnotationEditing.swift
+    Sources/Core/Domain/AnnotationManifestFormatter.swift
     Sources/Core/Shared/Log.swift
     scripts/TestAnnotationEditingMain.swift
 )

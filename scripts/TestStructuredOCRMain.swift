@@ -24,6 +24,7 @@ struct TestStructuredOCRMain {
             try test11WrappedTableWithSeparators()
             try test12WrappedTableGeometryOnly()
             try test13NoOverMergeAndTailContinuation()
+            try test14TSVExport()
             print("[TestStructuredOCR] ALL PASS ✅")
         } catch {
             print("[TestStructuredOCR] FAILED ❌: \(error)")
@@ -629,6 +630,95 @@ struct TestStructuredOCRMain {
             mixed.renderCleanPlainText().contains("\n数据同步"),
             "纯文本不得把折行残句渲染成表外孤立行"
         )
+    }
+
+    // MARK: - 场景 14：TSV 导出（renderTSV + StructuredOCRResult.hasTable / tsvText）
+
+    static func test14TSVExport() throws {
+        print("[TestStructuredOCR] 场景14: OCRDocument.hasTable / renderTSV() 与 StructuredOCRResult.tsvText")
+
+        // 14-a：纯表格输出 \t 分列 + 单元格内 \t / \r\n / \n 规范清洗
+        let dirtyTableDoc = OCRDocument(blocks: [
+            .table(
+                headers: ["  指标\t名称 ", "本月\r\n数值", "备注\n说明"],
+                rows: [
+                    ["收入\t总额", " 1200\r", "同比\n增长\t10% "],
+                    ["成本", "800", ""],
+                ]
+            ),
+        ])
+        try expectTrue(dirtyTableDoc.hasTable, "纯表格 hasTable")
+        try expectEqual(
+            dirtyTableDoc.renderTSV(),
+            "指标 名称\t本月 数值\t备注 说明\n收入 总额\t1200\t同比 增长 10%\n成本\t800\t",
+            "纯表格 TSV 清洗与分列"
+        )
+
+        // 14-b：正文 + 表格混排只抽表格 TSV（排除标题、段落、列表）
+        let mixedDoc = OCRDocument(blocks: [
+            .heading(level: 1, text: "不应出现在 TSV 的标题"),
+            .paragraph(text: "不应出现在 TSV 的正文段落"),
+            .table(headers: ["字段", "值"], rows: [["QPS", "3200"], ["P99", "18ms"]]),
+            .bulletList(items: [OCRListItem(text: "不应出现在 TSV 的列表")]),
+        ])
+        try expectTrue(mixedDoc.hasTable, "混排文档 hasTable")
+        try expectEqual(mixedDoc.renderTSV(), "字段\t值\nQPS\t3200\nP99\t18ms", "混排只抽表格 TSV")
+
+        // 14-c：多张表格之间用空行（\n\n）分隔，且支持空 headers 的表格
+        let multiTableDoc = OCRDocument(blocks: [
+            .table(headers: ["A", "B"], rows: [["1", "2"]]),
+            .paragraph(text: "表间文字跳过"),
+            .table(headers: [], rows: [["x", "y"], ["m", "n"]]),
+        ])
+        try expectTrue(multiTableDoc.hasTable, "多表格 hasTable")
+        try expectEqual(
+            multiTableDoc.renderTSV(),
+            "A\tB\n1\t2\n\nx\ty\nm\tn",
+            "多表格空行分隔"
+        )
+
+        // 14-d：纯文本无表格回落 renderCleanPlainText()
+        let plainDoc = OCRDocument(blocks: [
+            .heading(level: 1, text: "备忘录"),
+            .paragraph(text: "第一段内容。"),
+            .bulletList(items: [OCRListItem(text: "要点一")]),
+        ])
+        try expectFalse(plainDoc.hasTable, "纯文本 hasTable 为 false")
+        try expectEqual(plainDoc.renderTSV(), plainDoc.renderCleanPlainText(), "无表格回落 renderCleanPlainText()")
+
+        // 14-e：StructuredOCRResult.hasTable 与 tsvText
+        let docResult = StructuredOCRResult(
+            plainText: "字段 值",
+            qrCodes: [],
+            markdownTable: "| 字段 | 值 |\n| --- | --- |\n| QPS | 3200 |",
+            tableRowCount: 2,
+            tableColumnCount: 2,
+            document: mixedDoc
+        )
+        try expectTrue(docResult.hasTable, "带表格文档的 result.hasTable")
+        try expectEqual(docResult.tsvText, "字段\t值\nQPS\t3200\nP99\t18ms", "带表格文档的 result.tsvText")
+
+        // 旧版仅传 markdownTable（document == nil）也要保证非空 tsvText 且还原转义竖线
+        let legacyResult = StructuredOCRResult(
+            plainText: "列|A 列B",
+            qrCodes: [],
+            markdownTable: "| 列\\|A | 列B |\n| --- | --- |\n| 1 | 2 |",
+            tableRowCount: 2,
+            tableColumnCount: 2
+        )
+        try expectTrue(legacyResult.hasTable, "legacy markdownTable result.hasTable")
+        try expectEqual(legacyResult.tsvText, "列|A\t列B\n1\t2", "legacy markdownTable 解析出正确 TSV")
+
+        let noTableResult = StructuredOCRResult(
+            plainText: "纯文本",
+            qrCodes: [],
+            markdownTable: nil,
+            tableRowCount: 0,
+            tableColumnCount: 0,
+            document: plainDoc
+        )
+        try expectFalse(noTableResult.hasTable, "无表格 result.hasTable 为 false")
+        try expectTrue(noTableResult.tsvText == nil, "无表格 result.tsvText 为 nil")
     }
 
     // MARK: - 真实病例数据（4 列 7 视觉行 / 5 逻辑行）

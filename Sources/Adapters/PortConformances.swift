@@ -27,16 +27,13 @@ final class PasteboardClipboard: ClipboardWriting {
     }
 
     @discardableResult
+    func writeImage(_ image: CGImage, scale: CGFloat?, exportScale: ImageExportScale) -> Bool {
+        ClipboardWriter.writeImage(image, scale: scale, exportScale: exportScale)
+    }
+
+    @discardableResult
     func writeText(_ text: String) -> Bool {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        let ok = pasteboard.setString(text, forType: .string)
-        Log.event(.clipboard, "clipboard.write", [
-            "fmts": "text", "bytes": "\(text.utf8.count)", "ok": "\(ok)",
-        ])
-        // 自写标记：剪贴板图片感知据此跳过「自己写进去的内容」
-        if ok { ClipboardWriter.markOwnWrite() }
-        return ok
+        ClipboardWriter.writeText(text)
     }
 
     @discardableResult
@@ -104,6 +101,10 @@ struct VisionTextRecognizerAdapter: TextRecognizing {
     func detectSensitiveRegions(_ image: CGImage) async throws -> [DetectedSensitiveRegion] {
         try await TextRecognizer.detectSensitiveRegions(image)
     }
+
+    func detectSensitiveRegions(_ image: CGImage, config: RedactionRuleConfig) async throws -> [DetectedSensitiveRegion] {
+        try await TextRecognizer.detectSensitiveRegions(image, config: config)
+    }
 }
 
 /// 贴图适配器：领域不知道「贴图靠 NSWindow 实现」
@@ -142,7 +143,9 @@ extension Dependencies {
             recording: SCKScreenRecorder(),
             smartElementProber: AXElementProber(),
             smartVisionDetector: VisionSmartDetector(),
-            videoPostProcessor: VideoPostProcessor()
+            videoPostProcessor: VideoPostProcessor(),
+            aiOptimizer: AIImageOptimizer(),
+            agentDeliverer: AgentDeliveryAdapter(tracker: AgentHostTracker.shared)
         )
     }
 }

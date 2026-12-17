@@ -140,6 +140,27 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
             onAction: { [weak self] action in self?.toolbarAction(action) }
         )
         toolbar.updateBackdropStyle(session.backdropStyle)
+        toolbar.aiTargetTooltipProvider = {
+            AppCoordinatorShared.coordinator?.aiTargetTooltipText() ?? "发给 AI · ⌘↩（右键切目标）"
+        }
+        toolbar.onSendToAIContextMenu = { [weak self] anchorView in
+            guard let self, let coordinator = AppCoordinatorShared.coordinator else { return }
+            coordinator.presentSendToAIMenu(
+                anchoredTo: anchorView,
+                imagesProvider: { [weak self] in
+                    guard let self else { return [] }
+                    self.editorView?.flushPendingAnnotationForExport()
+                    return [self.session.renderFinalImage()]
+                },
+                onBeforeDeliver: { [weak self] in
+                    guard let self else { return }
+                    let image = self.session.renderFinalImage()
+                    AppCoordinatorShared.deps?.history.record(image)
+                    CaptureSoundPlayer.play()
+                    self.closeEditor()
+                }
+            )
+        }
         toolbar.onBackdropStyleChange = { [weak self] newStyle in
             guard let self else { return }
             self.session.backdropStyle = newStyle
@@ -172,12 +193,21 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
             Log.event(.editor, "editor.toolbar.\(session.toolbarVisible ? "show" : "hide")")
         case .done:
             exportAndClose(mode: .copy)
+        case .sendToAI:
+            editorView?.flushPendingAnnotationForExport()
+            let image = session.renderFinalImage()
+            AppCoordinatorShared.deps?.history.record(image)
+            CaptureSoundPlayer.play()
+            closeEditor()
+            AppCoordinatorShared.coordinator?.deliverImagesToAI([image], supplementaryText: nil)
         case .save:
             exportAndClose(mode: .save)
         case .cancel:
             confirmCancel()
         case .ocr:
             runOCR()
+        case .translate:
+            runOCR(autoTranslate: true)
         case .pin:
             pinComposite()
         case .toggleBackdrop:
@@ -189,8 +219,8 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
                 "preset": session.backdropStyle.preset.rawValue,
                 "host": "collage",
             ])
-        case .scroll, .record, .recordGIF, .autoRedact:
-            // 滚动截图、录屏与自动脱敏快捷胶囊由截图主编辑器承载
+        case .scroll, .record, .recordGIF, .autoRedact, .toggleRuler:
+            // 滚动截图、录屏、自动脱敏与像素测距由截图主编辑器承载
             break
         }
     }
@@ -274,8 +304,8 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
         closeEditor()
     }
 
-    /// 取字（复用 Vision 端口 + OCRResultPanel）
-    private func runOCR() {
+    /// 取字 / 离线翻译（复用 Vision 端口 + OCRResultPanel）
+    private func runOCR(autoTranslate: Bool = false) {
         editorView?.flushPendingAnnotationForExport()
         let image = session.renderFinalImage()
         AppCoordinatorShared.deps?.history.record(image)
@@ -292,7 +322,12 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
                     tableRowCount: 0,
                     tableColumnCount: 0
                 )
-            OCRResultPanel.present(result: result, nearGlobalRect: rect, on: screen)
+            OCRResultPanel.present(
+                result: result,
+                nearGlobalRect: rect,
+                on: screen,
+                autoTranslate: autoTranslate
+            )
             Log.event(.ocr, "ocr.present", [
                 "chars": "\(result.plainText.count)",
                 "qrs": "\(result.qrCodes.count)",
@@ -337,10 +372,12 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
             redo: { [weak self] in self?.toolbarAction(.redo) },
             toggleVisibility: { [weak self] in self?.toolbarAction(.toggleVisibility) },
             ocr: { [weak self] in self?.toolbarAction(.ocr) },
+            translate: { [weak self] in self?.toolbarAction(.translate) },
             pin: { [weak self] in self?.toolbarAction(.pin) },
             save: { [weak self] in self?.toolbarAction(.save) },
             done: { [weak self] in self?.toolbarAction(.done) },
             cancel: { [weak self] in self?.toolbarAction(.cancel) },
+            sendToAI: { [weak self] in self?.toolbarAction(.sendToAI) },
             selectTool: { [weak self] tool in
                 guard let self else { return }
                 self.session.currentTool = tool
@@ -813,7 +850,7 @@ final class CollageEditorContentView: NSView {
             ctx.translateBy(x: preview.imageRect.minX, y: preview.imageRect.minY)
             ctx.scaleBy(x: preview.scale, y: preview.scale)
             CGRenderer.render(
-                annotations: annotations, in: ptSize, context: ctx, contextIsYDown: true
+                annotations: annotations, in: ptSize, context: ctx, contextIsYDown: true, scale: session.scale
             )
             ctx.restoreGState()
 
@@ -842,7 +879,7 @@ final class CollageEditorContentView: NSView {
 
         // 3. 标注层（同一渲染器 = 导出所见；原生 Y-down CTM，几何原点即视图原点）
         CGRenderer.render(
-            annotations: annotations, in: ptSize, context: ctx, contextIsYDown: true
+            annotations: annotations, in: ptSize, context: ctx, contextIsYDown: true, scale: session.scale
         )
         ctx.restoreGState()
     }
@@ -858,7 +895,7 @@ extension CollageEditorContentView: NSTextFieldDelegate {
                 commitTextFieldIfNeeded()
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
-                cancelTextEditingIfNeeded()
+                _ = cancelTextEditingIfNeeded()
                 return true
             default:
                 return false

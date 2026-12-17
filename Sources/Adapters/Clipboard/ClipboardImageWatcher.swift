@@ -200,9 +200,9 @@ final class ClipboardImageWatcher {
     /// 来实时显隐顶部「剪贴板图片」入口（AppKit 环境里没法直接观察 NSPasteboard）。
     static let hasImageDefaultsKey = "app.clipboard.hasImage"
 
-    /// 轮询节奏：0.6s + 0.2s tolerance（用户复制后感知延迟 < 1s，功耗可忽略）
-    static let tickInterval: TimeInterval = 0.6
-    static let tickTolerance: TimeInterval = 0.2
+    /// 轮询节奏：0.85s + 0.25s tolerance（仅在图片提示或文本历史任一开启时运行，空闲零唤醒）
+    static let tickInterval: TimeInterval = 0.85
+    static let tickTolerance: TimeInterval = 0.25
 
     /// 总开关（设置页 smartClipboardImagePrompt 的运行时镜像）
     var isEnabled: Bool = false {
@@ -212,10 +212,14 @@ final class ClipboardImageWatcher {
             }
         }
     }
+    /// 文本剪贴板历史开关（设置页 textClipboardEnabled 的运行时镜像）
+    var isTextForwardingEnabled: Bool = false
     /// 忙态来源（截图/录屏/取色等独占交互期间不该弹提示）
     var isBusyProvider: (() -> Bool)?
     /// 检测到「值得打扰」的图片时回调（每次复制最多一次，纯 emoji/照片不回调）
     var onDetected: ((ClipboardDetectedImage) -> Void)?
+    /// 检测到外部复制纯文本时回调（由调用方按隐私规则决定是否入库）
+    var onExternalTextCopied: ((_ text: String, _ pasteboardTypes: [String], _ sourceAppName: String?, _ sourceBundleID: String?) -> Void)?
 
     private var timer: Timer?
     /// 上次观察到的 changeCount：start() 时对齐当前值，避免把「启动前的旧剪贴板」当新复制
@@ -229,6 +233,20 @@ final class ClipboardImageWatcher {
     var isRunning: Bool { timer != nil }
 
     // MARK: - 生命周期
+
+    @MainActor
+    func configure(imagePromptEnabled: Bool, textHistoryEnabled: Bool) {
+        isEnabled = imagePromptEnabled
+        isTextForwardingEnabled = textHistoryEnabled
+        Self.publishHasImage()
+        if imagePromptEnabled || textHistoryEnabled {
+            if !isRunning {
+                start()
+            }
+        } else {
+            stop()
+        }
+    }
 
     func start() {
         // 启动瞬间对齐 changeCount：此刻剪贴板里已有的东西是「旧的」，绝不弹提示
@@ -290,6 +308,11 @@ final class ClipboardImageWatcher {
             cancelProbe()
             Log.event(.clipboard, "clipboard.watch.skip", ["reason": "ownWrite"])
             return
+        }
+
+        // ②' 外部纯文本复制转发（仅在开启文本剪贴板历史时读取 pasteboard 文本与前台应用）
+        if isTextForwardingEnabled {
+            forwardExternalTextIfPresent(pasteboard: .general)
         }
 
         // ③ 开关 / 忙态 / Snapcut 自己在前台（用户视线不在这里，弹提示只会碍事）
@@ -363,6 +386,50 @@ final class ClipboardImageWatcher {
                 changeCount: currentCount
             ))
         }
+    }
+
+    private func forwardExternalTextIfPresent(pasteboard: NSPasteboard) {
+        guard onExternalTextCopied != nil else { return }
+        guard !NSApp.isActive else { return }
+
+        let typeIDs = pasteboard.types?.map(\.rawValue) ?? []
+        let hasRichTextOrHTML = pasteboard.availableType(from: [.rtf, .html]) != nil
+
+        // Finder 复制文件时会顺带把文件名写进 .string，无富文本/HTML 时直接跳过
+        if pasteboard.availableType(from: [.fileURL]) != nil, !hasRichTextOrHTML {
+            return
+        }
+
+        let rawString = pasteboard.string(forType: .string)
+
+        // 纯图片复制过滤：剪贴板含图片且无富文本/HTML 时，若 .string 为空或仅为图片文件名/短标记则跳过
+        if ClipboardImageReader.hasImageInPasteboard(pasteboard), !hasRichTextOrHTML {
+            let trimmed = rawString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmed.isEmpty || Self.looksLikeStandaloneImageFilename(trimmed) {
+                return
+            }
+            if pasteboard.availableType(from: [.png, .tiff]) != nil,
+               trimmed.split(whereSeparator: \.isWhitespace).count <= 1,
+               trimmed.count < 24 {
+                return
+            }
+        }
+
+        guard let text = rawString, !text.isEmpty else { return }
+
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        if frontApp?.processIdentifier == NSRunningApplication.current.processIdentifier {
+            return
+        }
+
+        onExternalTextCopied?(text, typeIDs, frontApp?.localizedName, frontApp?.bundleIdentifier)
+    }
+
+    private static func looksLikeStandaloneImageFilename(_ trimmed: String) -> Bool {
+        guard !trimmed.contains(where: \.isNewline) else { return false }
+        let lower = trimmed.lowercased()
+        let imageExts = [".png", ".jpg", ".jpeg", ".webp", ".heic", ".tiff", ".tif", ".bmp", ".gif"]
+        return imageExts.contains { lower.hasSuffix($0) }
     }
 
     private func cancelProbe() {

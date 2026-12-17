@@ -2,6 +2,8 @@ import AppKit
 @preconcurrency import AVFoundation
 import Carbon.HIToolbox
 import CoreMedia
+import ImageIO
+import UniformTypeIdentifiers
 
 /// 内置 MP4 视频预览窗（替代不播视频的 macOS 原生预览 App）
 ///
@@ -19,6 +21,12 @@ import CoreMedia
 final class VideoPreviewPanel: NSPanel {
     static let shared = VideoPreviewPanel()
 
+    enum FrameCaptureAction: Sendable {
+        case copy
+        case pin
+        case annotate
+    }
+
     struct Callbacks {
         var onCopyFile: (URL) -> Void
         var onRevealInFinder: (URL) -> Void
@@ -35,6 +43,28 @@ final class VideoPreviewPanel: NSPanel {
         )? = nil
         /// 转好 GIF 后直接打开内置 GIF 预览（本窗此时已 dismiss）
         var onOpenGIFPreview: ((RecordingResult) -> Void)? = nil
+        /// 提取指定时间点的高清视频帧
+        var onExtractFrame: (@Sendable (URL, TimeInterval) async throws -> CGImage)? = nil
+        /// 截取当前帧后的分发动作（复制 / 贴图 / 送进标注）
+        var onCaptureFrame: ((CGImage, FrameCaptureAction) -> Void)? = nil
+        /// 生成当前裁剪区间的 AI 动态分镜（可传入缓存的 deltaSamples 以加速切换帧数）
+        var onGenerateStoryboard: (
+            (_ result: RecordingResult, _ range: VideoTrimRange, _ maxFrames: Int, _ precomputedDeltas: [VideoFrameDeltaSample]?, _ showClickMarkers: Bool) async throws -> StoryboardOutput
+        )? = nil
+        /// 将生成的分镜图直推给活跃 Agent 宿主
+        var onSendStoryboardToAI: ((_ output: StoryboardOutput, _ includeTimeline: Bool) -> Void)? = nil
+        /// 仅复制分镜图到剪贴板
+        var onCopyStoryboardImage: ((_ image: CGImage) -> Void)? = nil
+        /// 仅复制分镜短路径（含可选时间轴）
+        var onCopyStoryboardPath: ((_ output: StoryboardOutput, _ includeTimeline: Bool) -> Void)? = nil
+        /// 动态提供当前默认 Agent 目标标签（如 "发给 Herdr (路径)" / "发给 Antigravity"）
+        var aiTargetButtonTitleProvider: (() -> String)? = nil
+        /// 预览窗主界面直接按 ⌘↩ 时触发：按默认配置生成分镜并走统一 AI 投递管线
+        var onQuickSendVideoToAI: ((_ result: RecordingResult, _ range: VideoTrimRange) -> Void)? = nil
+        /// ⌥⌘↩ 或右键 AI 按钮时弹出与截图编辑器完全一致的宿主/档位选单
+        var onSendToAIContextMenu: (
+            (_ anchorView: NSView, _ result: RecordingResult, _ range: VideoTrimRange, _ currentStoryboard: StoryboardOutput?, _ includeTimeline: Bool) -> Void
+        )? = nil
     }
 
     /// 卡片几何（header 44 + stage + scrubber 34 + footer 50，间隙固定 8pt 栅格里的小档）
@@ -51,8 +81,8 @@ final class VideoPreviewPanel: NSPanel {
         /// header + 间隙 + scrubber + 间隙 + footer，即卡片除舞台外的高度
         static let chromeHeight: CGFloat =
             headerHeight + stageTopGap + stageScrubberGap + scrubberHeight + scrubberFooterGap + footerHeight
-        /// 底栏含音量胶囊、倍速与导出按钮后 684 会挤窄甚至挤压文本，756 确保全部按钮同时可见也留出弹性留白
-        static let minCardWidth: CGFloat = 756
+        /// 底栏含音量胶囊、倍速、AI 分镜与导出按钮后，848 确保「应用裁剪」浮现时整排按钮同样零挤压
+        static let minCardWidth: CGFloat = 848
         static let minStageHeight: CGFloat = 180
         static let stageCornerRadius: CGFloat = 10
     }
@@ -85,6 +115,8 @@ final class VideoPreviewPanel: NSPanel {
     private var isProcessing = false
     private var processingMode: ProcessingMode = .none
     private var processingTask: Task<Void, Never>?
+    private var isCapturingFrame = false
+    private var frameCaptureTask: Task<Void, Never>?
     /// 转 GIF / 导出 MP4 前是否在播放：成功切片或关闭，取消/失败恢复成用户交过来的样子
     private var wasPlayingBeforeProcessing = false
     private var lastGIFPercent = -1
@@ -98,8 +130,32 @@ final class VideoPreviewPanel: NSPanel {
     private var exportApplySpeed = false
     private var exportStripAudio = false
     private var isExportPopoverVisible = false
+    /// AI 动态分镜浮层与缓存状态
+    private var storyboardFrameCount: Int = 6
+    private var storyboardShowClickMarkers: Bool = true
+    private var storyboardIncludeTimeline: Bool = false
+    private var isStoryboardPopoverVisible = false
+    private var isGeneratingStoryboard = false
+    private var currentStoryboardOutput: StoryboardOutput?
+    private var storyboardErrorMessage: String?
+    private var storyboardEstimatedBytes: Int64?
+    private var storyboardEstimatedTokens: Int?
+    private var cachedStoryboardDeltas: [VideoFrameDeltaSample]?
+    private var cachedStoryboardKey: String?
+    private var lastGeneratedStoryboardParams: (key: String, maxFrames: Int, showClickMarkers: Bool)?
+    private var lastObservedStoryboardRangeKey: String?
+    private var storyboardGenerationTask: Task<Void, Never>?
+    private var storyboardDebounceTask: Task<Void, Never>?
+    private var storyboardGenerationEpoch = 0
     /// 区间循环补 seek 期间屏蔽重复 seek（周期回调比 seek 完成快得多，不挡会疯狂重发）
     private var isLoopSeeking = false
+
+    private static let storyboardTokenFormatter: NumberFormatter = {
+        let fmt = NumberFormatter()
+        fmt.numberStyle = .decimal
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        return fmt
+    }()
 
     private let outerView = VideoPreviewOuterView()
     private let cardRoot = NSView()
@@ -120,9 +176,12 @@ final class VideoPreviewPanel: NSPanel {
     private var speedBtn: VideoPreviewPillButton!
     private var applyTrimBtn: VideoPreviewPillButton!
     private var gifBtn: VideoPreviewPillButton!
+    private var frameBtn: VideoPreviewPillButton!
+    private var storyboardBtn: VideoPreviewPillButton!
     private var exportBtn: VideoPreviewPillButton!
     private var discardBtn: VideoPreviewPillButton!
     private let exportPopover = VideoExportPopoverView()
+    private let storyboardPopover = AIStoryboardPopoverView()
     /// 处理中要整体置灰的控件（「转 GIF」与「导出…」按各自模式单独协调）
     private var disableDuringProcessing: [any VideoPreviewDisableable] = []
 
@@ -153,10 +212,13 @@ final class VideoPreviewPanel: NSPanel {
         cleanUpPlayer()
         cancelProcessing()
         hideExportPopover(animated: false)
+        hideStoryboardPopover(animated: false)
+        resetStoryboardState(loadDefaultsFromSettings: true)
 
         self.currentResult = result
         self.callbacks = callbacks
         self.trimRange = .full(duration: max(0, result.duration))
+        self.lastObservedStoryboardRangeKey = storyboardCacheKey(for: result, range: self.trimRange)
         self.playbackRate = 1.0
         self.volume = 1.0
         self.lastNonZeroVolume = 1.0
@@ -198,21 +260,33 @@ final class VideoPreviewPanel: NSPanel {
     /// 无缝切换预览窗到新视频文件（如导出 MP4 后立刻预览结果，并把倍速复位为 1×）
     func reload(with newResult: RecordingResult) {
         cleanUpPlayer()
+        frameCaptureTask?.cancel()
+        frameCaptureTask = nil
+        isCapturingFrame = false
         isProcessing = false
         processingMode = .none
         processingTask = nil
         lastGIFPercent = -1
         lastExportPercent = -1
         hideExportPopover(animated: false)
+        hideStoryboardPopover(animated: false)
+        resetStoryboardState(loadDefaultsFromSettings: true)
 
         currentResult = newResult
         trimRange = .full(duration: max(0, newResult.duration))
+        lastObservedStoryboardRangeKey = storyboardCacheKey(for: newResult, range: trimRange)
         playbackRate = 1.0
         exportPreset = .compact1080p
         exportApplySpeed = false
         exportStripAudio = false
 
+        applyFrame(for: newResult, animate: isVisible)
         titleLabel.stringValue = newResult.fileURL.lastPathComponent
+        metaLabel.stringValue =
+            "\(newResult.pixelWidth)×\(newResult.pixelHeight) · \(newResult.formattedDuration) · \(newResult.formattedSize)"
+        metaLabel.textColor = DesignTokens.label2
+        durationLabel.stringValue = newResult.formattedDuration
+        durationLabel.textColor = DesignTokens.label2
         currentTimeLabel.stringValue = "00:00"
         scrubberTrack.setTrimFractions(start: 0, end: 1)
         scrubberTrack.setProgress(0, force: true)
@@ -230,8 +304,13 @@ final class VideoPreviewPanel: NSPanel {
     func dismiss() {
         removeKeyMonitor()
         hideExportPopover(animated: false)
+        hideStoryboardPopover(animated: false)
+        resetStoryboardState(loadDefaultsFromSettings: false)
         metadataProbeTask?.cancel()
         metadataProbeTask = nil
+        frameCaptureTask?.cancel()
+        frameCaptureTask = nil
+        isCapturingFrame = false
         cancelProcessing()
         // 关键：先释放 AVPlayer 与文件句柄，再 orderOut（否则「丢弃」删盘会撞上未释放的 mp4）
         cleanUpPlayer()
@@ -247,14 +326,23 @@ final class VideoPreviewPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
-        if isExportPopoverVisible, event.type == .leftMouseDown || event.type == .rightMouseDown {
+        if event.type == .leftMouseDown || event.type == .rightMouseDown {
             let ptInWindow = event.locationInWindow
-            let inPopover = exportPopover.convert(exportPopover.bounds, to: nil).contains(ptInWindow)
-            let inExportBtn = exportBtn.convert(exportBtn.bounds, to: nil).contains(ptInWindow)
-            let inSpeedBtn = speedBtn.convert(speedBtn.bounds, to: nil).contains(ptInWindow)
             let onTrimHandle = scrubberTrack.isPointOnTrimHandle(ptInWindow)
-            if !inPopover && !inExportBtn && !inSpeedBtn && !onTrimHandle {
-                hideExportPopover()
+            if isExportPopoverVisible {
+                let inPopover = exportPopover.convert(exportPopover.bounds, to: nil).contains(ptInWindow)
+                let inExportBtn = exportBtn.convert(exportBtn.bounds, to: nil).contains(ptInWindow)
+                let inSpeedBtn = speedBtn.convert(speedBtn.bounds, to: nil).contains(ptInWindow)
+                if !inPopover && !inExportBtn && !inSpeedBtn && !onTrimHandle {
+                    hideExportPopover()
+                }
+            }
+            if isStoryboardPopoverVisible {
+                let inPopover = storyboardPopover.convert(storyboardPopover.bounds, to: nil).contains(ptInWindow)
+                let inStoryboardBtn = storyboardBtn.convert(storyboardBtn.bounds, to: nil).contains(ptInWindow)
+                if !inPopover && !inStoryboardBtn && !onTrimHandle {
+                    hideStoryboardPopover()
+                }
             }
         }
         super.sendEvent(event)
@@ -262,6 +350,9 @@ final class VideoPreviewPanel: NSPanel {
 
     /// 取消在途的裁剪/转 GIF/导出 MP4（窗口关闭、换片、丢弃都要叫一遍）
     private func cancelProcessing() {
+        frameCaptureTask?.cancel()
+        frameCaptureTask = nil
+        isCapturingFrame = false
         processingTask?.cancel()
         processingTask = nil
         isProcessing = false
@@ -273,11 +364,14 @@ final class VideoPreviewPanel: NSPanel {
         syncActionButtons()
     }
 
-    /// 按录制像素与屏幕可见区域自适应卡片尺寸，居中于鼠标所在屏幕
-    private func applyFrame(for result: RecordingResult) {
-        let screen = DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens[0]
-        let visible = screen.visibleFrame
-        let backing = max(1, screen.backingScaleFactor)
+    /// 按录制像素与屏幕可见区域自适应卡片尺寸，居中于目标屏幕并保证落在可见区域内
+    private func applyFrame(for result: RecordingResult, animate: Bool = false) {
+        let screen = (isVisible ? self.screen : nil)
+            ?? DisplayRegistry.screenAtMouse()
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let backing = max(1, screen?.backingScaleFactor ?? 2)
 
         let rawW = max(1, CGFloat(result.pixelWidth))
         let rawH = max(1, CGFloat(result.pixelHeight))
@@ -300,9 +394,33 @@ final class VideoPreviewPanel: NSPanel {
         let cardH = stageH + Metrics.chromeHeight
         let totalSize = CGSize(width: cardW + m * 2, height: cardH + m * 2)
 
-        let origin = DisplayRegistry.centerOrigin(for: totalSize, on: screen)
-        setFrame(CGRect(origin: origin, size: totalSize), display: true)
-        stageHeightConstraint.constant = stageH
+        let rawOrigin: CGPoint
+        if isVisible, frame.width > 0, frame.height > 0 {
+            rawOrigin = CGPoint(
+                x: (frame.midX - totalSize.width / 2).rounded(),
+                y: (frame.midY - totalSize.height / 2).rounded()
+            )
+        } else {
+            rawOrigin = DisplayRegistry.centerOrigin(for: totalSize, on: screen)
+        }
+        let maxX = max(visible.minX, visible.maxX - totalSize.width)
+        let maxY = max(visible.minY, visible.maxY - totalSize.height)
+        let origin = CGPoint(
+            x: min(max(rawOrigin.x, visible.minX), maxX),
+            y: min(max(rawOrigin.y, visible.minY), maxY)
+        )
+        let targetFrame = CGRect(origin: origin, size: totalSize)
+        if animate {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = DesignTokens.Motion.hoverDuration
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                stageHeightConstraint.animator().constant = stageH
+                animator().setFrame(targetFrame, display: true)
+            }
+        } else {
+            setFrame(targetFrame, display: true)
+            stageHeightConstraint.constant = stageH
+        }
     }
 
     // MARK: - 播放器生命周期
@@ -607,6 +725,7 @@ final class VideoPreviewPanel: NSPanel {
             applyTrimBtn.update(symbol: "scissors", title: "应用裁剪")
         }
         refreshExportPopoverIfVisible()
+        handleTrimRangeChangeForStoryboard()
     }
 
     /// 右侧时长读数保持定宽（绝不挤压进度条），裁剪区间读数优雅放到顶栏 metaLabel
@@ -632,15 +751,16 @@ final class VideoPreviewPanel: NSPanel {
         }
     }
 
-    /// 处理中的按钮态（防重入靠 `isProcessing` + 置灰两层）
+    /// 处理中的按钮态（防重入靠 `isProcessing` / `isCapturingFrame` + 置灰两层）
     private func syncActionButtons() {
+        let busy = isProcessing || isCapturingFrame
         for btn in disableDuringProcessing {
-            btn.setEnabled(!isProcessing)
+            btn.setEnabled(!busy)
         }
         switch processingMode {
         case .none:
-            gifBtn?.setEnabled(true)
-            exportBtn?.setEnabled(true)
+            gifBtn?.setEnabled(!busy)
+            exportBtn?.setEnabled(!busy)
             exportBtn?.setEmphasized(isExportPopoverVisible)
         case .trim:
             gifBtn?.setEnabled(false)
@@ -655,9 +775,23 @@ final class VideoPreviewPanel: NSPanel {
             exportBtn?.setEnabled(true)
             exportBtn?.setEmphasized(true)
         }
+        let canCaptureFrame = (callbacks?.onExtractFrame != nil && callbacks?.onCaptureFrame != nil)
+        frameBtn?.isHidden = !canCaptureFrame
+        frameBtn?.setEnabled(!busy && canCaptureFrame)
+
+        let canGenerateStoryboard = (callbacks?.onGenerateStoryboard != nil)
+        storyboardBtn?.isHidden = !canGenerateStoryboard
+        storyboardBtn?.setEnabled(!busy && canGenerateStoryboard)
+        storyboardBtn?.setEmphasized(!busy && isStoryboardPopoverVisible)
+
+        let isExternalOrHistory = (callbacks?.onDiscard == nil)
+        applyTrimBtn?.toolTip = isExternalOrHistory
+            ? "另存裁剪副本（不覆盖原文件）"
+            : "裁剪所选区间并更新视频 (Return)"
+
         exportBtn?.isHidden = (callbacks?.onExportMP4 == nil)
-        discardBtn?.isHidden = (callbacks?.onDiscard == nil)
-        scrubberTrack.isInteractionEnabled = !isProcessing
+        discardBtn?.isHidden = isExternalOrHistory
+        scrubberTrack.isInteractionEnabled = !busy
     }
 
     // MARK: - 源视频元数据探测
@@ -712,6 +846,8 @@ final class VideoPreviewPanel: NSPanel {
         else { return }
 
         hideExportPopover()
+        hideStoryboardPopover()
+        invalidateStoryboardCacheAndTasks()
         let range = trimRange
         isProcessing = true
         processingMode = .trim
@@ -746,6 +882,7 @@ final class VideoPreviewPanel: NSPanel {
         processingTask = nil
         currentResult = trimmed
         trimRange = .full(duration: max(0, trimmed.duration))
+        lastObservedStoryboardRangeKey = storyboardCacheKey(for: trimmed, range: trimRange)
 
         titleLabel.stringValue = trimmed.fileURL.lastPathComponent
         metaLabel.stringValue =
@@ -788,6 +925,7 @@ final class VideoPreviewPanel: NSPanel {
         else { return }
 
         hideExportPopover()
+        hideStoryboardPopover()
         let range = trimRange
         // 硬上限提前温柔拦截（不暂停播放、不闪按钮态），直接引导用户拖两端裁剪柄
         if range.trimmedDuration > GIFConversionOptions.maxDurationSeconds + GIFConversionOptions.durationToleranceSeconds {
@@ -891,6 +1029,7 @@ final class VideoPreviewPanel: NSPanel {
 
     private func showExportPopover() {
         guard !isProcessing, currentResult != nil else { return }
+        hideStoryboardPopover(animated: false)
         exportApplySpeed = abs(playbackRate - 1.0) > 0.01
         if !sourceHasAudio {
             exportStripAudio = false
@@ -1015,6 +1154,7 @@ final class VideoPreviewPanel: NSPanel {
 
         let options = currentExportOptions()
         hideExportPopover()
+        hideStoryboardPopover()
 
         let range = trimRange
         isProcessing = true
@@ -1107,6 +1247,421 @@ final class VideoPreviewPanel: NSPanel {
         }
         CaptureToast.show(message: "导出失败：\(error.localizedDescription)", status: .warn)
         Log.error(.recording, "recording.videoPreview.exportMP4.fail", ["err": error.localizedDescription])
+    }
+
+    // MARK: - AI 动态分镜浮层与分析缓存
+
+    private func handleStoryboardButtonTap() {
+        guard !isProcessing, !isCapturingFrame, callbacks?.onGenerateStoryboard != nil else { return }
+        if isStoryboardPopoverVisible {
+            hideStoryboardPopover()
+        } else {
+            showStoryboardPopover()
+        }
+    }
+
+    private func showStoryboardPopover() {
+        guard !isProcessing,
+              !isCapturingFrame,
+              let result = currentResult,
+              callbacks?.onGenerateStoryboard != nil
+        else { return }
+        hideExportPopover(animated: false)
+        isStoryboardPopoverVisible = true
+        storyboardPopover.isHidden = false
+        storyboardPopover.alphaValue = 0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = DesignTokens.Motion.enterDuration
+            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+            storyboardPopover.animator().alphaValue = 1
+        }
+        syncActionButtons()
+
+        let key = storyboardCacheKey(for: result, range: trimRange)
+        if let last = lastGeneratedStoryboardParams,
+           last.key == key,
+           last.maxFrames == storyboardFrameCount,
+           last.showClickMarkers == storyboardShowClickMarkers,
+           currentStoryboardOutput != nil {
+            refreshStoryboardPopover(fadeInImage: false)
+        } else {
+            triggerStoryboardGeneration()
+        }
+    }
+
+    private func hideStoryboardPopover(animated: Bool = true) {
+        guard isStoryboardPopoverVisible || !storyboardPopover.isHidden else { return }
+        isStoryboardPopoverVisible = false
+        storyboardDebounceTask?.cancel()
+        storyboardDebounceTask = nil
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = DesignTokens.Motion.exitDuration
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                storyboardPopover.animator().alphaValue = 0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isStoryboardPopoverVisible else { return }
+                    self.storyboardPopover.isHidden = true
+                    self.storyboardPopover.alphaValue = 1
+                }
+            })
+        } else {
+            storyboardPopover.isHidden = true
+            storyboardPopover.alphaValue = 1
+        }
+        syncActionButtons()
+    }
+
+    private func storyboardCacheKey(for result: RecordingResult, range: VideoTrimRange) -> String {
+        "\(result.fileURL.path)|\(String(format: "%.6f", range.start))|\(String(format: "%.6f", range.end))"
+    }
+
+    private func loadStoryboardDefaultsFromSettings() {
+        let aiConfig = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig
+        let rawCount = aiConfig?.storyboardDefaultFrameCount ?? 6
+        storyboardFrameCount = AIWorkflowSettings.validStoryboardFrameCounts.contains(rawCount) ? rawCount : 6
+        storyboardShowClickMarkers = aiConfig?.storyboardShowClickMarker ?? true
+        storyboardIncludeTimeline = aiConfig?.storyboardIncludeTimelineInTUI ?? false
+    }
+
+    private func invalidateStoryboardCacheAndTasks() {
+        storyboardGenerationTask?.cancel()
+        storyboardGenerationTask = nil
+        storyboardDebounceTask?.cancel()
+        storyboardDebounceTask = nil
+        storyboardGenerationEpoch += 1
+        isGeneratingStoryboard = false
+        cachedStoryboardDeltas = nil
+        cachedStoryboardKey = nil
+        lastGeneratedStoryboardParams = nil
+        currentStoryboardOutput = nil
+        storyboardErrorMessage = nil
+        storyboardEstimatedBytes = nil
+        storyboardEstimatedTokens = nil
+    }
+
+    private func resetStoryboardState(loadDefaultsFromSettings: Bool) {
+        invalidateStoryboardCacheAndTasks()
+        lastObservedStoryboardRangeKey = nil
+        if loadDefaultsFromSettings {
+            self.loadStoryboardDefaultsFromSettings()
+        }
+    }
+
+    private func handleTrimRangeChangeForStoryboard() {
+        let newKey = currentResult.map { storyboardCacheKey(for: $0, range: trimRange) }
+        guard newKey != lastObservedStoryboardRangeKey else { return }
+        lastObservedStoryboardRangeKey = newKey
+        invalidateStoryboardCacheAndTasks()
+        guard isStoryboardPopoverVisible else { return }
+        isGeneratingStoryboard = true
+        storyboardErrorMessage = nil
+        refreshStoryboardPopover(fadeInImage: false)
+        storyboardDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let self, self.isStoryboardPopoverVisible else { return }
+            self.triggerStoryboardGeneration()
+        }
+    }
+
+    private func triggerStoryboardGeneration() {
+        guard let result = currentResult,
+              let onGenerate = callbacks?.onGenerateStoryboard
+        else { return }
+
+        let range = trimRange
+        let maxFrames = storyboardFrameCount
+        let showClickMarkers = storyboardShowClickMarkers
+        let key = storyboardCacheKey(for: result, range: range)
+        let precomputedDeltas = (cachedStoryboardKey == key) ? cachedStoryboardDeltas : nil
+        let tier = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig.defaultTier ?? .standard
+
+        storyboardDebounceTask?.cancel()
+        storyboardDebounceTask = nil
+        storyboardGenerationTask?.cancel()
+        storyboardGenerationEpoch += 1
+        let epoch = storyboardGenerationEpoch
+
+        isGeneratingStoryboard = true
+        storyboardErrorMessage = nil
+        currentStoryboardOutput = nil
+        storyboardEstimatedBytes = nil
+        storyboardEstimatedTokens = nil
+        refreshStoryboardPopover(fadeInImage: false)
+
+        storyboardGenerationTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let output = try await onGenerate(result, range, maxFrames, precomputedDeltas, showClickMarkers)
+                guard !Task.isCancelled else { return }
+                let estimated = await Task.detached(priority: .utility) {
+                    Self.estimateStoryboardPayload(image: output.image, tier: tier)
+                }.value
+                guard !Task.isCancelled,
+                      self.storyboardGenerationEpoch == epoch,
+                      self.currentResult?.fileURL == result.fileURL,
+                      self.storyboardCacheKey(for: result, range: self.trimRange) == key
+                else { return }
+
+                self.storyboardGenerationTask = nil
+                self.isGeneratingStoryboard = false
+                self.cachedStoryboardDeltas = output.deltaSamples
+                self.cachedStoryboardKey = key
+                self.lastGeneratedStoryboardParams = (
+                    key: key,
+                    maxFrames: maxFrames,
+                    showClickMarkers: showClickMarkers
+                )
+                self.currentStoryboardOutput = output
+                self.storyboardErrorMessage = nil
+                self.storyboardEstimatedBytes = estimated.bytes
+                self.storyboardEstimatedTokens = estimated.tokens
+                self.refreshStoryboardPopover(fadeInImage: true)
+            } catch is CancellationError {
+                guard self.storyboardGenerationEpoch == epoch else { return }
+                self.storyboardGenerationTask = nil
+                self.isGeneratingStoryboard = false
+            } catch {
+                guard !Task.isCancelled, self.storyboardGenerationEpoch == epoch else { return }
+                self.storyboardGenerationTask = nil
+                self.isGeneratingStoryboard = false
+                self.currentStoryboardOutput = nil
+                self.storyboardErrorMessage = error.localizedDescription
+                self.refreshStoryboardPopover(fadeInImage: false)
+                Log.error(.recording, "recording.videoPreview.storyboard.fail", ["err": error.localizedDescription])
+            }
+        }
+    }
+
+    private nonisolated static func estimateStoryboardPayload(
+        image: CGImage,
+        tier: AIImageQualityTier
+    ) -> (bytes: Int64, tokens: Int) {
+        let spec = AIExportPolicy.resolve(
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            tier: tier
+        )
+        let tokens = AIExportPolicy.estimateTokens(
+            width: spec.targetWidth,
+            height: spec.targetHeight
+        )
+        let data = NSMutableData()
+        let typeID = (spec.preferPNG ? UTType.png : UTType.jpeg).identifier as CFString
+        if let dest = CGImageDestinationCreateWithData(data, typeID, 1, nil) {
+            let props: CFDictionary? = spec.preferPNG
+                ? nil
+                : ([kCGImageDestinationLossyCompressionQuality: spec.jpegQuality] as CFDictionary)
+            CGImageDestinationAddImage(dest, image, props)
+            if CGImageDestinationFinalize(dest), data.length > 0 {
+                let rawPixels = max(1, image.width * image.height)
+                let targetPixels = max(1, spec.targetWidth * spec.targetHeight)
+                let scale = Double(targetPixels) / Double(rawPixels)
+                let scaledBytes = Int64(max(1024, (Double(data.length) * scale).rounded()))
+                return (scaledBytes, tokens)
+            }
+        }
+        let fallbackBytes = Int64(
+            max(1024, Double(spec.targetWidth * spec.targetHeight) * (spec.preferPNG ? 0.45 : (0.12 + 0.16 * spec.jpegQuality)))
+        )
+        return (fallbackBytes, tokens)
+    }
+
+    private func refreshStoryboardPopover(fadeInImage: Bool) {
+        let startText = RecordingGeometry.formatDuration(trimRange.start)
+        let endText = RecordingGeometry.formatDuration(trimRange.end)
+        let rangeText = "区间 \(startText) – \(endText)"
+        let targetTitle = callbacks?.aiTargetButtonTitleProvider?() ?? "发给 AI"
+
+        let estimateText: String
+        if let bytes = storyboardEstimatedBytes, let tokens = storyboardEstimatedTokens {
+            let sizeText: String
+            if bytes >= 1024 * 1024 {
+                sizeText = String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+            } else {
+                let kb = max(1, Int((Double(bytes) / 1024.0).rounded()))
+                sizeText = "\(kb) KB"
+            }
+            let tokenText = Self.storyboardTokenFormatter.string(from: NSNumber(value: tokens)) ?? "\(tokens)"
+            estimateText = "预计 ~\(sizeText) · ~\(tokenText) tokens"
+        } else {
+            estimateText = "预计 -- KB · -- tokens"
+        }
+
+        storyboardPopover.configure(
+            rangeText: rangeText,
+            frameCount: storyboardFrameCount,
+            showClickMarkers: storyboardShowClickMarkers,
+            includeTimeline: storyboardIncludeTimeline,
+            isLoading: isGeneratingStoryboard,
+            output: currentStoryboardOutput,
+            errorMessage: storyboardErrorMessage,
+            estimateText: estimateText,
+            targetButtonTitle: targetTitle,
+            canSendToAI: currentStoryboardOutput != nil && callbacks?.onSendStoryboardToAI != nil,
+            canCopyImage: currentStoryboardOutput != nil && callbacks?.onCopyStoryboardImage != nil,
+            canCopyPath: currentStoryboardOutput != nil && callbacks?.onCopyStoryboardPath != nil,
+            fadeInImage: fadeInImage
+        )
+    }
+
+    private func performSendStoryboardToAI() {
+        guard let output = currentStoryboardOutput else { return }
+        let includeTimeline = storyboardIncludeTimeline
+        let handler = callbacks?.onSendStoryboardToAI
+        hideStoryboardPopover()
+        handler?(output, includeTimeline)
+    }
+
+    private func performCopyStoryboardImage() {
+        guard let output = currentStoryboardOutput else { return }
+        callbacks?.onCopyStoryboardImage?(output.image)
+    }
+
+    private func performCopyStoryboardPath() {
+        guard let output = currentStoryboardOutput else { return }
+        callbacks?.onCopyStoryboardPath?(output, storyboardIncludeTimeline)
+    }
+
+    private func presentSendToAIContextMenu(anchoredTo anchor: NSView) {
+        guard !isProcessing,
+              !isCapturingFrame,
+              let result = currentResult
+        else { return }
+        callbacks?.onSendToAIContextMenu?(
+            anchor,
+            result,
+            trimRange,
+            currentStoryboardOutput,
+            storyboardIncludeTimeline
+        )
+    }
+
+    // MARK: - 当前帧高清抽图
+
+    private func presentFrameCaptureMenu() {
+        guard !isProcessing,
+              !isCapturingFrame,
+              callbacks?.onExtractFrame != nil,
+              callbacks?.onCaptureFrame != nil,
+              let frameBtn
+        else { return }
+        hideExportPopover()
+        hideStoryboardPopover()
+
+        let menu = NSMenu(title: "截取当前帧")
+
+        let copyItem = NSMenuItem(
+            title: "复制当前帧",
+            action: #selector(menuCaptureFrameCopy(_:)),
+            keyEquivalent: "f"
+        )
+        copyItem.keyEquivalentModifierMask = []
+        copyItem.target = self
+        copyItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        menu.addItem(copyItem)
+
+        let pinItem = NSMenuItem(
+            title: "贴到屏幕",
+            action: #selector(menuCaptureFramePin(_:)),
+            keyEquivalent: ""
+        )
+        pinItem.target = self
+        pinItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        menu.addItem(pinItem)
+
+        let annotateItem = NSMenuItem(
+            title: "送进标注编辑器",
+            action: #selector(menuCaptureFrameAnnotate(_:)),
+            keyEquivalent: ""
+        )
+        annotateItem.target = self
+        annotateItem.image = NSImage(systemSymbolName: "pencil.tip.crop.circle", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .regular))
+        menu.addItem(annotateItem)
+
+        let origin = NSPoint(x: 0, y: frameBtn.bounds.height + 6)
+        menu.popUp(positioning: nil, at: origin, in: frameBtn)
+    }
+
+    @objc private func menuCaptureFrameCopy(_ sender: Any?) {
+        performFrameCapture(.copy)
+    }
+
+    @objc private func menuCaptureFramePin(_ sender: Any?) {
+        performFrameCapture(.pin)
+    }
+
+    @objc private func menuCaptureFrameAnnotate(_ sender: Any?) {
+        performFrameCapture(.annotate)
+    }
+
+    private func performFrameCapture(_ action: FrameCaptureAction) {
+        guard !isProcessing,
+              !isCapturingFrame,
+              let result = currentResult,
+              let onExtract = callbacks?.onExtractFrame
+        else { return }
+
+        hideExportPopover()
+        hideStoryboardPopover()
+        if isPlaying {
+            player?.pause()
+            isPlaying = false
+            syncPlaybackButtons()
+        }
+
+        let maxDuration = max(0, result.duration)
+        let rawTime: TimeInterval
+        if let player, playerItem?.status == .readyToPlay {
+            let sec = CMTimeGetSeconds(player.currentTime())
+            rawTime = (sec.isFinite && sec >= 0) ? sec : trimRange.start
+        } else {
+            rawTime = trimRange.start
+        }
+        let captureTime = min(max(rawTime, 0), maxDuration)
+
+        let sourceURL = result.fileURL
+        isCapturingFrame = true
+        syncActionButtons()
+
+        frameCaptureTask?.cancel()
+        frameCaptureTask = Task { [weak self] in
+            do {
+                let cgImage = try await onExtract(sourceURL, captureTime)
+                guard !Task.isCancelled, let self else { return }
+                self.isCapturingFrame = false
+                self.frameCaptureTask = nil
+                self.syncActionButtons()
+                guard self.currentResult?.fileURL == sourceURL else { return }
+
+                let captureHandler = self.callbacks?.onCaptureFrame
+                Log.event(.recording, "recording.videoPreview.captureFrame.ok", [
+                    "action": "\(action)",
+                    "time": String(format: "%.3f", captureTime),
+                    "px": "\(cgImage.width)x\(cgImage.height)",
+                ])
+                captureHandler?(cgImage, action)
+            } catch is CancellationError {
+                guard let self else { return }
+                self.isCapturingFrame = false
+                self.frameCaptureTask = nil
+                self.syncActionButtons()
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.isCapturingFrame = false
+                self.frameCaptureTask = nil
+                self.syncActionButtons()
+                CaptureToast.show(message: "抽帧失败，请稍后重试", status: .warn)
+                Log.error(.recording, "recording.videoPreview.captureFrame.fail", [
+                    "time": String(format: "%.3f", captureTime),
+                    "err": error.localizedDescription,
+                ])
+            }
+        }
     }
 
     // MARK: - 底部操作
@@ -1269,6 +1824,22 @@ final class VideoPreviewPanel: NSPanel {
         gifBtn = VideoPreviewPillButton(symbol: "film", title: "转 GIF", style: .normal) { [weak self] in
             self?.performConvertToGIF()
         }
+        frameBtn = VideoPreviewPillButton(symbol: "camera.viewfinder", title: "", style: .normal) { [weak self] in
+            self?.presentFrameCaptureMenu()
+        }
+        frameBtn.toolTip = "截取当前画面帧（F 复制）"
+        frameBtn.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        storyboardBtn = VideoPreviewPillButton(
+            image: TBIcon.image(.sendToAI, pointSize: 11.5),
+            title: "AI 分镜",
+            style: .normal
+        ) { [weak self] in
+            self?.handleStoryboardButtonTap()
+        }
+        storyboardBtn.toolTip = "AI 分镜 (A) · ⌘↩ 直接发给 AI（右键切目标）"
+        storyboardBtn.onRightClick = { [weak self] view in
+            self?.presentSendToAIContextMenu(anchoredTo: view)
+        }
         exportBtn = VideoPreviewPillButton(symbol: "square.and.arrow.up", title: "导出…", style: .normal) {
             [weak self] in
             self?.handleExportButtonTap()
@@ -1285,7 +1856,7 @@ final class VideoPreviewPanel: NSPanel {
             self?.performDiscard()
         }
         disableDuringProcessing = [
-            playPauseBtn, volumeControl, speedBtn, applyTrimBtn, copyBtn, finderBtn, discardBtn,
+            playPauseBtn, volumeControl, speedBtn, applyTrimBtn, frameBtn, storyboardBtn, copyBtn, finderBtn, discardBtn,
         ]
 
         let spacer = NSView()
@@ -1295,8 +1866,8 @@ final class VideoPreviewPanel: NSPanel {
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         let footerStack = NSStackView(views: [
-            playPauseBtn, volumeControl, speedBtn, spacer, applyTrimBtn, gifBtn, exportBtn, copyBtn, finderBtn,
-            discardBtn,
+            playPauseBtn, volumeControl, speedBtn, spacer, applyTrimBtn, gifBtn, frameBtn, storyboardBtn, exportBtn,
+            copyBtn, finderBtn, discardBtn,
         ])
         footerStack.orientation = .horizontal
         footerStack.alignment = .centerY
@@ -1321,6 +1892,34 @@ final class VideoPreviewPanel: NSPanel {
             self?.performExportMP4()
         }
 
+        storyboardPopover.translatesAutoresizingMaskIntoConstraints = false
+        storyboardPopover.isHidden = true
+        storyboardPopover.onFrameCountChange = { [weak self] count in
+            guard let self, self.storyboardFrameCount != count else { return }
+            self.storyboardFrameCount = count
+            self.triggerStoryboardGeneration()
+        }
+        storyboardPopover.onShowClickMarkersChange = { [weak self] show in
+            guard let self, self.storyboardShowClickMarkers != show else { return }
+            self.storyboardShowClickMarkers = show
+            self.triggerStoryboardGeneration()
+        }
+        storyboardPopover.onIncludeTimelineChange = { [weak self] include in
+            self?.storyboardIncludeTimeline = include
+        }
+        storyboardPopover.onSendToAI = { [weak self] in
+            self?.performSendStoryboardToAI()
+        }
+        storyboardPopover.onSendButtonRightClick = { [weak self] view in
+            self?.presentSendToAIContextMenu(anchoredTo: view)
+        }
+        storyboardPopover.onCopyImage = { [weak self] in
+            self?.performCopyStoryboardImage()
+        }
+        storyboardPopover.onCopyPath = { [weak self] in
+            self?.performCopyStoryboardPath()
+        }
+
         glass.addSubview(titleLabel)
         glass.addSubview(metaLabel)
         glass.addSubview(closeBtn)
@@ -1330,10 +1929,13 @@ final class VideoPreviewPanel: NSPanel {
         glass.addSubview(bottomDivider)
         glass.addSubview(footerStack)
         glass.addSubview(exportPopover)
+        glass.addSubview(storyboardPopover)
 
         stageHeightConstraint = stageBg.heightAnchor.constraint(equalToConstant: 260)
         let popoverCenterX = exportPopover.centerXAnchor.constraint(equalTo: exportBtn.centerXAnchor)
         popoverCenterX.priority = .defaultHigh
+        let storyboardCenterX = storyboardPopover.centerXAnchor.constraint(equalTo: storyboardBtn.centerXAnchor)
+        storyboardCenterX.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             outerShadowView.leadingAnchor.constraint(equalTo: outerView.leadingAnchor),
@@ -1411,6 +2013,13 @@ final class VideoPreviewPanel: NSPanel {
             exportPopover.trailingAnchor.constraint(lessThanOrEqualTo: glass.trailingAnchor, constant: -14),
             exportPopover.leadingAnchor.constraint(greaterThanOrEqualTo: glass.leadingAnchor, constant: 14),
             popoverCenterX,
+
+            storyboardPopover.widthAnchor.constraint(equalToConstant: 340),
+            storyboardPopover.bottomAnchor.constraint(equalTo: storyboardBtn.topAnchor, constant: -8),
+            storyboardPopover.topAnchor.constraint(greaterThanOrEqualTo: glass.topAnchor, constant: 8),
+            storyboardPopover.trailingAnchor.constraint(lessThanOrEqualTo: glass.trailingAnchor, constant: -14),
+            storyboardPopover.leadingAnchor.constraint(greaterThanOrEqualTo: glass.leadingAnchor, constant: 14),
+            storyboardCenterX,
         ])
 
         contentView = outerView
@@ -1453,6 +2062,10 @@ final class VideoPreviewPanel: NSPanel {
             return true
         }
         if event.keyCode == 53 { // Esc
+            if isStoryboardPopoverVisible {
+                hideStoryboardPopover()
+                return true
+            }
             if isExportPopoverVisible {
                 hideExportPopover()
                 return true
@@ -1464,23 +2077,51 @@ final class VideoPreviewPanel: NSPanel {
             dismiss()
             return true
         }
-        if isProcessing {
+        if isProcessing || isCapturingFrame {
             switch Int(event.keyCode) {
             case 49, 123, 124:
                 return true
-            case kVK_Return, kVK_ANSI_KeypadEnter where mods.isEmpty:
+            case kVK_Return where mods.isEmpty || mods == .command || mods == [.command, .option],
+                 kVK_ANSI_KeypadEnter where mods.isEmpty || mods == .command || mods == [.command, .option]:
                 return true
             case kVK_ANSI_C where mods == .command:
                 return true
-            case 46, kVK_ANSI_LeftBracket, kVK_ANSI_RightBracket where !mods.contains(.command):
+            case kVK_ANSI_A where mods.isEmpty:
+                return true
+            case kVK_ANSI_F where mods.intersection([.command, .option, .control]).isEmpty:
+                return true
+            case 46 where !mods.contains(.command),
+                 kVK_ANSI_LeftBracket where !mods.contains(.command),
+                 kVK_ANSI_RightBracket where !mods.contains(.command):
                 return true
             default:
                 return false
             }
         }
         switch Int(event.keyCode) {
-        case kVK_Return, kVK_ANSI_KeypadEnter where mods.isEmpty:
-            if isExportPopoverVisible {
+        case kVK_Return, kVK_ANSI_KeypadEnter:
+            if mods == [.command, .option] {
+                presentSendToAIContextMenu(anchoredTo: storyboardBtn)
+                return true
+            }
+            if mods == .command {
+                if isStoryboardPopoverVisible, currentStoryboardOutput != nil {
+                    performSendStoryboardToAI()
+                    return true
+                }
+                if let result = currentResult, let quick = callbacks?.onQuickSendVideoToAI {
+                    dismiss()
+                    quick(result, trimRange)
+                    return true
+                }
+                return isStoryboardPopoverVisible
+            }
+            guard mods.isEmpty else { return false }
+            if isStoryboardPopoverVisible {
+                if currentStoryboardOutput != nil {
+                    performSendStoryboardToAI()
+                }
+            } else if isExportPopoverVisible {
                 performExportMP4()
             } else if trimRange.isTrimmed, callbacks?.onTrim != nil {
                 performTrim()
@@ -1490,6 +2131,18 @@ final class VideoPreviewPanel: NSPanel {
             return true
         case kVK_ANSI_C where mods == .command:
             performCopyFile()
+            return true
+        case kVK_ANSI_A where mods.isEmpty:
+            guard callbacks?.onGenerateStoryboard != nil else { return false }
+            handleStoryboardButtonTap()
+            return true
+        case kVK_ANSI_F where mods.intersection([.command, .option, .control]).isEmpty:
+            guard !isExportPopoverVisible,
+                  !isStoryboardPopoverVisible,
+                  callbacks?.onExtractFrame != nil,
+                  callbacks?.onCaptureFrame != nil
+            else { return false }
+            performFrameCapture(.copy)
             return true
         case 49: // Space
             togglePlayPause()
@@ -2323,6 +2976,8 @@ private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
         }
     }
 
+    var onRightClick: ((NSView) -> Void)?
+
     private let style: Style
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
@@ -2332,8 +2987,24 @@ private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
     /// 处理中置灰：不响应点击（防重入的第一道闸，面板里还有 `isProcessing` 守卫）
     private(set) var isEnabled = true
 
-    init(
+    convenience init(
         symbol: String,
+        title: String,
+        style: Style,
+        fullWidth: Bool = false,
+        onTap: @escaping () -> Void
+    ) {
+        self.init(
+            image: Self.symbolImage(named: symbol),
+            title: title,
+            style: style,
+            fullWidth: fullWidth,
+            onTap: onTap
+        )
+    }
+
+    init(
+        image: NSImage?,
         title: String,
         style: Style,
         fullWidth: Bool = false,
@@ -2348,13 +3019,14 @@ private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
         layer?.backgroundColor = style.idleBg.cgColor
 
         icon.contentTintColor = style.foreground
+        icon.imageScaling = .scaleProportionallyDown
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         label.font = .systemFont(ofSize: 11.5, weight: .medium)
         label.textColor = style.foreground
         label.translatesAutoresizingMaskIntoConstraints = false
 
-        update(symbol: symbol, title: title)
+        update(image: image, title: title)
 
         let stack = NSStackView(views: [icon, label])
         stack.orientation = .horizontal
@@ -2364,12 +3036,13 @@ private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
         addSubview(stack)
 
         translatesAutoresizingMaskIntoConstraints = false
-        if fullWidth {
+        if fullWidth || title.isEmpty {
+            let minPad: CGFloat = title.isEmpty ? 6 : 9
             NSLayoutConstraint.activate([
                 heightAnchor.constraint(equalToConstant: 28),
                 stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-                stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 9),
-                stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -9),
+                stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: minPad),
+                stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -minPad),
                 stack.centerYAnchor.constraint(equalTo: centerYAnchor),
             ])
         } else {
@@ -2384,10 +3057,23 @@ private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
 
     required init?(coder: NSCoder) { fatalError("VideoPreviewPillButton 只走代码创建") }
 
-    func update(symbol: String, title: String) {
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+    private static func symbolImage(named symbol: String) -> NSImage? {
+        NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+    }
+
+    func setCustomImage(_ image: NSImage) {
+        icon.image = image
+    }
+
+    func update(image: NSImage?, title: String) {
+        icon.image = image
         label.stringValue = title
+        label.isHidden = title.isEmpty
+    }
+
+    func update(symbol: String, title: String) {
+        update(image: Self.symbolImage(named: symbol), title: title)
     }
 
     func setEmphasized(_ emphasized: Bool) {
@@ -2441,6 +3127,127 @@ private final class VideoPreviewPillButton: NSView, VideoPreviewDisableable {
             onTap()
         }
     }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard isEnabled, let onRightClick else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        onRightClick(self)
+    }
+}
+
+// MARK: - 浮层共享容器与控件工具
+
+@MainActor
+private func installDarkPopoverSurface(
+    in host: NSView,
+    shadowLayer: CALayer,
+    backdropView: NSVisualEffectView,
+    tintVeil: NSView
+) {
+    host.wantsLayer = true
+    host.layer?.masksToBounds = false
+    host.appearance = NSAppearance(named: .darkAqua)
+
+    shadowLayer.backgroundColor = NSColor.clear.cgColor
+    shadowLayer.shadowColor = NSColor.black.cgColor
+    shadowLayer.shadowOpacity = 0.44
+    shadowLayer.shadowRadius = 16
+    shadowLayer.shadowOffset = CGSize(width: 0, height: -6)
+    host.layer?.addSublayer(shadowLayer)
+
+    backdropView.material = .hudWindow
+    backdropView.blendingMode = .withinWindow
+    backdropView.state = .active
+    backdropView.appearance = NSAppearance(named: .darkAqua)
+    backdropView.wantsLayer = true
+    backdropView.layer?.cornerRadius = 12
+    backdropView.layer?.cornerCurve = .continuous
+    backdropView.layer?.masksToBounds = true
+    backdropView.layer?.borderWidth = 1
+    backdropView.layer?.borderColor = DesignTokens.hair.cgColor
+    backdropView.translatesAutoresizingMaskIntoConstraints = false
+    host.addSubview(backdropView)
+
+    tintVeil.wantsLayer = true
+    tintVeil.layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.72).cgColor
+    tintVeil.translatesAutoresizingMaskIntoConstraints = false
+    backdropView.addSubview(tintVeil)
+}
+
+@MainActor
+private func updateDarkPopoverShadowPath(_ shadowLayer: CALayer, bounds: CGRect) {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    shadowLayer.frame = bounds
+    if bounds.width > 2, bounds.height > 2 {
+        shadowLayer.shadowPath = DesignTokens.Mat.continuousRoundedPath(in: bounds, cornerRadius: 12)
+    }
+    CATransaction.commit()
+}
+
+@MainActor
+private func makePopoverHairline() -> NSView {
+    let v = NSView()
+    v.wantsLayer = true
+    v.layer?.backgroundColor = DesignTokens.hair.cgColor
+    v.translatesAutoresizingMaskIntoConstraints = false
+    return v
+}
+
+@MainActor
+private func makePopoverSwitchRow(
+    titleLabel: NSTextField,
+    subtitleLabel: NSTextField?,
+    control: NSSwitch,
+    target: AnyObject,
+    action: Selector
+) -> NSView {
+    titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+    titleLabel.textColor = DesignTokens.label1
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    let leftView: NSView
+    if let subtitleLabel {
+        subtitleLabel.font = .systemFont(ofSize: 10)
+        subtitleLabel.textColor = DesignTokens.label3
+        subtitleLabel.lineBreakMode = .byTruncatingTail
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let textStack = NSStackView(views: [titleLabel, subtitleLabel])
+        textStack.orientation = .vertical
+        textStack.alignment = .leading
+        textStack.spacing = 1.5
+        textStack.translatesAutoresizingMaskIntoConstraints = false
+        leftView = textStack
+    } else {
+        leftView = titleLabel
+    }
+
+    control.controlSize = .mini
+    control.target = target
+    control.action = action
+    control.translatesAutoresizingMaskIntoConstraints = false
+    control.setContentHuggingPriority(.required, for: .horizontal)
+    control.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+    let row = NSView()
+    row.translatesAutoresizingMaskIntoConstraints = false
+    row.addSubview(leftView)
+    row.addSubview(control)
+
+    NSLayoutConstraint.activate([
+        leftView.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+        leftView.topAnchor.constraint(equalTo: row.topAnchor),
+        leftView.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+        leftView.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -8),
+
+        control.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+        control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+    ])
+    return row
 }
 
 // MARK: - 导出 MP4 紧凑浮层卡片
@@ -2458,7 +3265,14 @@ private final class VideoExportPopoverView: NSView {
 
     private let titleLabel = NSTextField(labelWithString: "导出 MP4")
     private let resolutionLabel = NSTextField(labelWithString: "")
-    private let segmentedControl = VideoExportSegmentedControl()
+    private let segmentedControl = VideoExportSegmentedControl<VideoExportPreset>(
+        items: [
+            (.original, "原画"),
+            (.compact1080p, "1080p"),
+            (.mini720p, "720p"),
+        ],
+        initialValue: .compact1080p
+    )
 
     private let speedTitleLabel = NSTextField(labelWithString: "按当前倍速导出")
     private let speedSubtitleLabel = NSTextField(labelWithString: "当前 1×，可先调倍速")
@@ -2473,35 +3287,12 @@ private final class VideoExportPopoverView: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        wantsLayer = true
-        layer?.masksToBounds = false
-        appearance = NSAppearance(named: .darkAqua)
-
-        shadowLayer.backgroundColor = NSColor.clear.cgColor
-        shadowLayer.shadowColor = NSColor.black.cgColor
-        shadowLayer.shadowOpacity = 0.44
-        shadowLayer.shadowRadius = 16
-        shadowLayer.shadowOffset = CGSize(width: 0, height: -6)
-        layer?.addSublayer(shadowLayer)
-
-        backdropView.material = .hudWindow
-        backdropView.blendingMode = .withinWindow
-        backdropView.state = .active
-        backdropView.appearance = NSAppearance(named: .darkAqua)
-        backdropView.wantsLayer = true
-        backdropView.layer?.cornerRadius = 12
-        backdropView.layer?.cornerCurve = .continuous
-        backdropView.layer?.masksToBounds = true
-        backdropView.layer?.borderWidth = 1
-        backdropView.layer?.borderColor = DesignTokens.hair.cgColor
-        backdropView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(backdropView)
-
-        tintVeil.wantsLayer = true
-        tintVeil.layer?.backgroundColor = NSColor(srgbRed: 0.09, green: 0.09, blue: 0.11, alpha: 0.72).cgColor
-        tintVeil.translatesAutoresizingMaskIntoConstraints = false
-        backdropView.addSubview(tintVeil)
-
+        installDarkPopoverSurface(
+            in: self,
+            shadowLayer: shadowLayer,
+            backdropView: backdropView,
+            tintVeil: tintVeil
+        )
         buildContent()
     }
 
@@ -2513,13 +3304,7 @@ private final class VideoExportPopoverView: NSView {
 
     override func layout() {
         super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        shadowLayer.frame = bounds
-        if bounds.width > 2, bounds.height > 2 {
-            shadowLayer.shadowPath = DesignTokens.Mat.continuousRoundedPath(in: bounds, cornerRadius: 12)
-        }
-        CATransaction.commit()
+        updateDarkPopoverShadowPath(shadowLayer, bounds: bounds)
     }
 
     func configure(
@@ -2532,7 +3317,7 @@ private final class VideoExportPopoverView: NSView {
         stripAudio: Bool,
         estimateText: String
     ) {
-        segmentedControl.selectedPreset = preset
+        segmentedControl.selectedValue = preset
         resolutionLabel.stringValue = resolutionText
 
         if hasCustomSpeed, let rateText = speedRateText {
@@ -2593,20 +3378,22 @@ private final class VideoExportPopoverView: NSView {
         }
         segmentedControl.translatesAutoresizingMaskIntoConstraints = false
 
-        let divider1 = makeHairline()
-        let speedRow = makeSwitchRow(
+        let divider1 = makePopoverHairline()
+        let speedRow = makePopoverSwitchRow(
             titleLabel: speedTitleLabel,
             subtitleLabel: speedSubtitleLabel,
             control: speedSwitch,
+            target: self,
             action: #selector(speedSwitchChanged(_:))
         )
-        let audioRow = makeSwitchRow(
+        let audioRow = makePopoverSwitchRow(
             titleLabel: audioTitleLabel,
             subtitleLabel: audioSubtitleLabel,
             control: audioSwitch,
+            target: self,
             action: #selector(audioSwitchChanged(_:))
         )
-        let divider2 = makeHairline()
+        let divider2 = makePopoverHairline()
 
         estimateLabel.font = DesignTokens.Font.monoDigit(11)
         estimateLabel.textColor = DesignTokens.label2
@@ -2669,60 +3456,6 @@ private final class VideoExportPopoverView: NSView {
         ])
     }
 
-    private func makeHairline() -> NSView {
-        let v = NSView()
-        v.wantsLayer = true
-        v.layer?.backgroundColor = DesignTokens.hair.cgColor
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }
-
-    private func makeSwitchRow(
-        titleLabel: NSTextField,
-        subtitleLabel: NSTextField,
-        control: NSSwitch,
-        action: Selector
-    ) -> NSView {
-        titleLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
-        titleLabel.textColor = DesignTokens.label1
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        subtitleLabel.font = .systemFont(ofSize: 10)
-        subtitleLabel.textColor = DesignTokens.label3
-        subtitleLabel.lineBreakMode = .byTruncatingTail
-        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let textStack = NSStackView(views: [titleLabel, subtitleLabel])
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 1.5
-        textStack.translatesAutoresizingMaskIntoConstraints = false
-
-        control.controlSize = .mini
-        control.target = self
-        control.action = action
-        control.translatesAutoresizingMaskIntoConstraints = false
-        control.setContentHuggingPriority(.required, for: .horizontal)
-        control.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let row = NSView()
-        row.translatesAutoresizingMaskIntoConstraints = false
-        row.addSubview(textStack)
-        row.addSubview(control)
-
-        NSLayoutConstraint.activate([
-            textStack.leadingAnchor.constraint(equalTo: row.leadingAnchor),
-            textStack.topAnchor.constraint(equalTo: row.topAnchor),
-            textStack.bottomAnchor.constraint(equalTo: row.bottomAnchor),
-            textStack.trailingAnchor.constraint(lessThanOrEqualTo: control.leadingAnchor, constant: -8),
-
-            control.trailingAnchor.constraint(equalTo: row.trailingAnchor),
-            control.centerYAnchor.constraint(equalTo: row.centerYAnchor),
-        ])
-        return row
-    }
-
     @objc private func speedSwitchChanged(_ sender: NSSwitch) {
         onApplySpeedChange?(sender.state == .on)
     }
@@ -2732,26 +3465,415 @@ private final class VideoExportPopoverView: NSView {
     }
 }
 
+// MARK: - AI 动态分镜浮层卡片
+
 @MainActor
-private final class VideoExportSegmentedControl: NSView {
-    var onSelect: ((VideoExportPreset) -> Void)?
-    var selectedPreset: VideoExportPreset = .compact1080p {
+private final class AIStoryboardPopoverView: NSView {
+    var onFrameCountChange: ((Int) -> Void)?
+    var onShowClickMarkersChange: ((Bool) -> Void)?
+    var onIncludeTimelineChange: ((Bool) -> Void)?
+    var onSendToAI: (() -> Void)?
+    var onSendButtonRightClick: ((NSView) -> Void)?
+    var onCopyImage: (() -> Void)?
+    var onCopyPath: (() -> Void)?
+
+    private let shadowLayer = CALayer()
+    private let backdropView = NSVisualEffectView()
+    private let tintVeil = NSView()
+
+    private let titleLabel = NSTextField(labelWithString: "AI 动态分镜")
+    private let rangeLabel = NSTextField(labelWithString: "区间 00:00 – 00:00")
+
+    private let previewContainer = NSView()
+    private let previewImageView = NSImageView()
+    private let loadingStack = NSStackView()
+    private let loadingSpinner = NSProgressIndicator()
+    private let loadingLabel = NSTextField(labelWithString: "正在分析画面突变与交互锚点…")
+    private let errorStack = NSStackView()
+    private let errorIcon = NSImageView()
+    private let errorLabel = NSTextField(wrappingLabelWithString: "")
+    private let motionNoticeLabel = NSTextField(labelWithString: "未检测到明显画面突变，已按均匀时间抽帧")
+
+    private let segmentedControl = VideoExportSegmentedControl<Int>(
+        items: [
+            (4, "4 帧"),
+            (6, "6 帧"),
+            (8, "8 帧"),
+        ],
+        initialValue: 6
+    )
+
+    private let clickMarkerTitleLabel = NSTextField(labelWithString: "标出点击位置")
+    private let clickMarkerSwitch = NSSwitch()
+    private let timelineTitleLabel = NSTextField(labelWithString: "附带事件时间轴")
+    private let timelineSwitch = NSSwitch()
+
+    private let estimateLabel = NSTextField(labelWithString: "预计 -- KB · -- tokens")
+    private var sendButton: VideoPreviewPillButton!
+    private var copyImageButton: VideoPreviewPillButton!
+    private var copyPathButton: VideoPreviewPillButton!
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        installDarkPopoverSurface(
+            in: self,
+            shadowLayer: shadowLayer,
+            backdropView: backdropView,
+            tintVeil: tintVeil
+        )
+        buildContent()
+    }
+
+    required init?(coder: NSCoder) { fatalError("AIStoryboardPopoverView 只走代码创建") }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+
+    override func layout() {
+        super.layout()
+        updateDarkPopoverShadowPath(shadowLayer, bounds: bounds)
+    }
+
+    func configure(
+        rangeText: String,
+        frameCount: Int,
+        showClickMarkers: Bool,
+        includeTimeline: Bool,
+        isLoading: Bool,
+        output: StoryboardOutput?,
+        errorMessage: String?,
+        estimateText: String,
+        targetButtonTitle: String,
+        canSendToAI: Bool,
+        canCopyImage: Bool,
+        canCopyPath: Bool,
+        fadeInImage: Bool
+    ) {
+        rangeLabel.stringValue = rangeText
+        segmentedControl.selectedValue = frameCount
+        clickMarkerSwitch.state = showClickMarkers ? .on : .off
+        timelineSwitch.state = includeTimeline ? .on : .off
+        estimateLabel.stringValue = estimateText
+        sendButton.update(image: TBIcon.image(.sendToAI, pointSize: 11.5), title: targetButtonTitle)
+
+        if isLoading {
+            loadingStack.isHidden = false
+            loadingSpinner.startAnimation(nil)
+            errorStack.isHidden = true
+            previewImageView.isHidden = true
+            previewImageView.image = nil
+            motionNoticeLabel.isHidden = true
+            sendButton.setEnabled(false)
+            copyImageButton.setEnabled(false)
+            copyPathButton.setEnabled(false)
+            return
+        }
+
+        loadingSpinner.stopAnimation(nil)
+        loadingStack.isHidden = true
+
+        if let errorMessage, !errorMessage.isEmpty {
+            errorStack.isHidden = false
+            errorLabel.stringValue = "分镜生成失败：\(errorMessage)"
+            previewImageView.isHidden = true
+            previewImageView.image = nil
+            motionNoticeLabel.isHidden = true
+            sendButton.setEnabled(false)
+            copyImageButton.setEnabled(false)
+            copyPathButton.setEnabled(false)
+            return
+        }
+
+        errorStack.isHidden = true
+        if let output {
+            previewImageView.isHidden = false
+            previewImageView.image = NSImage(
+                cgImage: output.image,
+                size: NSSize(width: output.image.width, height: output.image.height)
+            )
+            if fadeInImage {
+                previewImageView.alphaValue = 0
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = DesignTokens.Motion.enterDuration
+                    ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                    previewImageView.animator().alphaValue = 1
+                }
+            } else {
+                previewImageView.alphaValue = 1
+            }
+            motionNoticeLabel.isHidden = output.hadVisualMotion
+            sendButton.setEnabled(canSendToAI)
+            copyImageButton.setEnabled(canCopyImage)
+            copyPathButton.setEnabled(canCopyPath)
+        } else {
+            previewImageView.isHidden = true
+            previewImageView.image = nil
+            motionNoticeLabel.isHidden = true
+            sendButton.setEnabled(false)
+            copyImageButton.setEnabled(false)
+            copyPathButton.setEnabled(false)
+        }
+    }
+
+    private func buildContent() {
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = DesignTokens.label1
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        rangeLabel.font = DesignTokens.Font.monoDigit(11)
+        rangeLabel.textColor = DesignTokens.label2
+        rangeLabel.alignment = .right
+        rangeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        rangeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let headerSpacer = NSView()
+        headerSpacer.translatesAutoresizingMaskIntoConstraints = false
+        headerSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        headerSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let headerRow = NSStackView(views: [titleLabel, headerSpacer, rangeLabel])
+        headerRow.orientation = .horizontal
+        headerRow.alignment = .centerY
+        headerRow.translatesAutoresizingMaskIntoConstraints = false
+
+        previewContainer.wantsLayer = true
+        previewContainer.layer?.cornerRadius = 8
+        previewContainer.layer?.cornerCurve = .continuous
+        previewContainer.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
+        previewContainer.layer?.borderWidth = 0.5
+        previewContainer.layer?.borderColor = DesignTokens.stroke.cgColor
+        previewContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        previewImageView.imageScaling = .scaleProportionallyUpOrDown
+        previewImageView.imageAlignment = .alignCenter
+        previewImageView.wantsLayer = true
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        previewImageView.setContentHuggingPriority(.defaultLow, for: .vertical)
+        previewImageView.isHidden = true
+
+        loadingSpinner.style = .spinning
+        loadingSpinner.controlSize = .small
+        loadingSpinner.translatesAutoresizingMaskIntoConstraints = false
+
+        loadingLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        loadingLabel.textColor = DesignTokens.label2
+        loadingLabel.alignment = .center
+        loadingLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        loadingStack.orientation = .vertical
+        loadingStack.alignment = .centerX
+        loadingStack.spacing = 8
+        loadingStack.addArrangedSubview(loadingSpinner)
+        loadingStack.addArrangedSubview(loadingLabel)
+        loadingStack.translatesAutoresizingMaskIntoConstraints = false
+
+        errorIcon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 16, weight: .medium))
+        errorIcon.contentTintColor = DesignTokens.statusWarn
+        errorIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        errorLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        errorLabel.textColor = DesignTokens.statusError
+        errorLabel.alignment = .center
+        errorLabel.maximumNumberOfLines = 3
+        errorLabel.lineBreakMode = .byTruncatingTail
+        errorLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        errorStack.orientation = .vertical
+        errorStack.alignment = .centerX
+        errorStack.spacing = 6
+        errorStack.addArrangedSubview(errorIcon)
+        errorStack.addArrangedSubview(errorLabel)
+        errorStack.translatesAutoresizingMaskIntoConstraints = false
+        errorStack.isHidden = true
+
+        previewContainer.addSubview(previewImageView)
+        previewContainer.addSubview(loadingStack)
+        previewContainer.addSubview(errorStack)
+
+        motionNoticeLabel.font = .systemFont(ofSize: 10.5, weight: .regular)
+        motionNoticeLabel.textColor = DesignTokens.label3
+        motionNoticeLabel.lineBreakMode = .byTruncatingTail
+        motionNoticeLabel.translatesAutoresizingMaskIntoConstraints = false
+        motionNoticeLabel.isHidden = true
+
+        segmentedControl.onSelect = { [weak self] count in
+            self?.onFrameCountChange?(count)
+        }
+        segmentedControl.translatesAutoresizingMaskIntoConstraints = false
+
+        let divider1 = makePopoverHairline()
+        let clickMarkerRow = makePopoverSwitchRow(
+            titleLabel: clickMarkerTitleLabel,
+            subtitleLabel: nil,
+            control: clickMarkerSwitch,
+            target: self,
+            action: #selector(clickMarkerSwitchChanged(_:))
+        )
+        let timelineRow = makePopoverSwitchRow(
+            titleLabel: timelineTitleLabel,
+            subtitleLabel: nil,
+            control: timelineSwitch,
+            target: self,
+            action: #selector(timelineSwitchChanged(_:))
+        )
+        let divider2 = makePopoverHairline()
+
+        estimateLabel.font = DesignTokens.Font.monoDigit(11)
+        estimateLabel.textColor = DesignTokens.label2
+        estimateLabel.lineBreakMode = .byTruncatingTail
+        estimateLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        sendButton = VideoPreviewPillButton(
+            image: TBIcon.image(.sendToAI, pointSize: 11.5),
+            title: "发给 AI",
+            style: .primary,
+            fullWidth: true
+        ) { [weak self] in
+            self?.onSendToAI?()
+        }
+        sendButton.toolTip = "发送分镜给 AI (Return / ⌘↩，右键切目标)"
+        sendButton.onRightClick = { [weak self] view in
+            self?.onSendButtonRightClick?(view)
+        }
+
+        copyImageButton = VideoPreviewPillButton(
+            symbol: "doc.on.doc",
+            title: "复制分镜",
+            style: .normal,
+            fullWidth: true
+        ) { [weak self] in
+            self?.onCopyImage?()
+        }
+
+        copyPathButton = VideoPreviewPillButton(
+            symbol: "link",
+            title: "复制路径",
+            style: .normal,
+            fullWidth: true
+        ) { [weak self] in
+            self?.onCopyPath?()
+        }
+
+        let secondaryRow = NSStackView(views: [copyImageButton, copyPathButton])
+        secondaryRow.orientation = .horizontal
+        secondaryRow.distribution = .fillEqually
+        secondaryRow.alignment = .centerY
+        secondaryRow.spacing = 8
+        secondaryRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let actionsStack = NSStackView(views: [sendButton, secondaryRow])
+        actionsStack.orientation = .vertical
+        actionsStack.alignment = .leading
+        actionsStack.spacing = 6
+        actionsStack.translatesAutoresizingMaskIntoConstraints = false
+
+        let contentStack = NSStackView(views: [
+            headerRow,
+            previewContainer,
+            motionNoticeLabel,
+            segmentedControl,
+            divider1,
+            clickMarkerRow,
+            timelineRow,
+            divider2,
+            estimateLabel,
+            actionsStack,
+        ])
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = 8
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        backdropView.addSubview(contentStack)
+
+        let previewHeight = previewContainer.heightAnchor.constraint(equalToConstant: 156)
+        previewHeight.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            backdropView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            backdropView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            backdropView.topAnchor.constraint(equalTo: topAnchor),
+            backdropView.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            tintVeil.leadingAnchor.constraint(equalTo: backdropView.leadingAnchor),
+            tintVeil.trailingAnchor.constraint(equalTo: backdropView.trailingAnchor),
+            tintVeil.topAnchor.constraint(equalTo: backdropView.topAnchor),
+            tintVeil.bottomAnchor.constraint(equalTo: backdropView.bottomAnchor),
+
+            contentStack.leadingAnchor.constraint(equalTo: backdropView.leadingAnchor, constant: 14),
+            contentStack.trailingAnchor.constraint(equalTo: backdropView.trailingAnchor, constant: -14),
+            contentStack.topAnchor.constraint(equalTo: backdropView.topAnchor, constant: 11),
+            contentStack.bottomAnchor.constraint(equalTo: backdropView.bottomAnchor, constant: -11),
+
+            headerRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            previewContainer.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            previewHeight,
+            previewContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 96),
+
+            previewImageView.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 4),
+            previewImageView.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -4),
+            previewImageView.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 4),
+            previewImageView.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -4),
+
+            loadingStack.centerXAnchor.constraint(equalTo: previewContainer.centerXAnchor),
+            loadingStack.centerYAnchor.constraint(equalTo: previewContainer.centerYAnchor),
+            loadingStack.leadingAnchor.constraint(greaterThanOrEqualTo: previewContainer.leadingAnchor, constant: 12),
+            loadingStack.trailingAnchor.constraint(lessThanOrEqualTo: previewContainer.trailingAnchor, constant: -12),
+
+            errorStack.centerXAnchor.constraint(equalTo: previewContainer.centerXAnchor),
+            errorStack.centerYAnchor.constraint(equalTo: previewContainer.centerYAnchor),
+            errorStack.leadingAnchor.constraint(greaterThanOrEqualTo: previewContainer.leadingAnchor, constant: 12),
+            errorStack.trailingAnchor.constraint(lessThanOrEqualTo: previewContainer.trailingAnchor, constant: -12),
+            errorLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 280),
+
+            motionNoticeLabel.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            segmentedControl.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            segmentedControl.heightAnchor.constraint(equalToConstant: 26),
+            divider1.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            divider1.heightAnchor.constraint(equalToConstant: 0.5),
+            clickMarkerRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            timelineRow.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            divider2.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            divider2.heightAnchor.constraint(equalToConstant: 0.5),
+            estimateLabel.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            actionsStack.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            sendButton.widthAnchor.constraint(equalTo: actionsStack.widthAnchor),
+            secondaryRow.widthAnchor.constraint(equalTo: actionsStack.widthAnchor),
+        ])
+    }
+
+    @objc private func clickMarkerSwitchChanged(_ sender: NSSwitch) {
+        onShowClickMarkersChange?(sender.state == .on)
+    }
+
+    @objc private func timelineSwitchChanged(_ sender: NSSwitch) {
+        onIncludeTimelineChange?(sender.state == .on)
+    }
+}
+
+@MainActor
+private final class VideoExportSegmentedControl<Value: Equatable>: NSView {
+    var onSelect: ((Value) -> Void)?
+    var selectedValue: Value {
         didSet {
-            guard oldValue != selectedPreset else { return }
+            guard oldValue != selectedValue else { return }
             syncSelection(animated: true)
         }
     }
 
-    private let items: [(preset: VideoExportPreset, title: String)] = [
-        (.original, "原画"),
-        (.compact1080p, "1080p"),
-        (.mini720p, "720p"),
-    ]
+    private let items: [(value: Value, title: String)]
     private var segmentLabels: [NSTextField] = []
     private let pillView = NSView()
 
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+    init(items: [(value: Value, title: String)], initialValue: Value) {
+        self.items = items
+        self.selectedValue = initialValue
+        super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
@@ -2809,17 +3931,17 @@ private final class VideoExportSegmentedControl: NSView {
 
     override func mouseUp(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(pt), bounds.width > 0 else { return }
+        guard bounds.contains(pt), bounds.width > 0, !items.isEmpty else { return }
         let idx = min(items.count - 1, max(0, Int((pt.x / bounds.width) * CGFloat(items.count))))
-        let next = items[idx].preset
-        if next != selectedPreset {
-            selectedPreset = next
+        let next = items[idx].value
+        if next != selectedValue {
+            selectedValue = next
             onSelect?(next)
         }
     }
 
     private func syncSelection(animated: Bool) {
-        let selectedIdx = items.firstIndex(where: { $0.preset == selectedPreset }) ?? 1
+        let selectedIdx = items.firstIndex(where: { $0.value == selectedValue }) ?? 0
         for (idx, label) in segmentLabels.enumerated() {
             let active = (idx == selectedIdx)
             label.font = .systemFont(ofSize: 11, weight: active ? .semibold : .medium)
@@ -2829,10 +3951,10 @@ private final class VideoExportSegmentedControl: NSView {
     }
 
     private func updatePillFrame(animated: Bool) {
-        guard bounds.width > 6, bounds.height > 4 else { return }
+        guard bounds.width > 6, bounds.height > 4, !items.isEmpty else { return }
         let inset: CGFloat = 2
         let segW = (bounds.width - inset * 2) / CGFloat(items.count)
-        let idx = items.firstIndex(where: { $0.preset == selectedPreset }) ?? 1
+        let idx = items.firstIndex(where: { $0.value == selectedValue }) ?? 0
         let target = NSRect(
             x: inset + CGFloat(idx) * segW,
             y: inset,

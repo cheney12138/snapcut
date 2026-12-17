@@ -13,6 +13,7 @@ echo "[test-smart-selection] 编译 Release (-O, swift-version 6, -warnings-as-e
 swiftc -swift-version 6 -warnings-as-errors -O \
     -module-cache-path "$MOD_CACHE" \
     Sources/Core/Domain/SmartSelectionModel.swift \
+    Sources/Core/Domain/OrthogonalTableGridAnalyzer.swift \
     scripts/TestSmartSelectionMain.swift \
     -o "$OUT_DIR/test-smart-selection"
 
@@ -23,6 +24,7 @@ echo "[test-smart-selection] 编译 Debug (-Onone，与 make dev 构建口径一
 swiftc -swift-version 6 -warnings-as-errors -Onone \
     -module-cache-path "$MOD_CACHE" \
     Sources/Core/Domain/SmartSelectionModel.swift \
+    Sources/Core/Domain/OrthogonalTableGridAnalyzer.swift \
     scripts/TestSmartSelectionMain.swift \
     -o "$OUT_DIR/test-smart-selection-debug"
 

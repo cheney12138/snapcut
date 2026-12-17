@@ -259,11 +259,12 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
             let role = Self.stringAttribute(element, kAXRoleAttribute) ?? ""
             if role == "AXApplication" { break }
 
-            // 只为可能产出候选的角色读几何/标题（AXWindow 交给窗口层，IPC 能省就省）
+            // 只为可能产出候选的角色（含可能承担表格语义的 AXUnknown）读几何/标题（AXWindow 交给窗口层，IPC 能省就省）
             var rect: CGRect?
             var title = ""
-            if role != "AXWindow", Self.candidateKind(forRole: role) != nil,
-                let cgRect = Self.cgRect(of: element) {
+            if role != "AXWindow",
+               (Self.candidateKind(forRole: role) != nil || role == "AXUnknown"),
+               let cgRect = Self.cgRect(of: element) {
                 rect = Self.sanitizedAppKitRect(cgRect, mainScreenHeight: mainScreenHeight)
                 if rect != nil { title = Self.label(of: element) }
             }
@@ -285,24 +286,31 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
         candidates.reserveCapacity(chain.count)
         for index in chain.indices {
             let node = chain[index]
-            guard let rect = node.rect,
-                let baseKind = Self.candidateKind(forRole: node.role) else { continue }
+            guard let rect = node.rect else { continue }
+            let isLeaf = (index == 0)
+            let baseKind = Self.candidateKind(forRole: node.role)
+            if baseKind == nil, !(node.role == "AXUnknown" && (enclosingTable[index] || isLeaf)) {
+                continue
+            }
             let parent = index + 1 < chain.count ? chain[index + 1] : nil
-            let kind = Self.refinedKind(
+            let grandParent = index + 2 < chain.count ? chain[index + 2] : nil
+            guard let refined = Self.refinedKind(
                 baseKind,
                 element: node.element,
                 role: node.role,
                 rect: rect,
-                parentRole: parent?.role ?? "",
-                parentRect: parent?.rect,
-                hasEnclosingTable: enclosingTable[index]
-            )
+                parent: parent,
+                grandParent: grandParent,
+                hasEnclosingTable: enclosingTable[index],
+                isLeaf: isLeaf
+            ) else { continue }
             candidates.append(SmartSelectionCandidate(
                 rectGlobal: rect,
-                kind: kind,
+                kind: refined.kind,
                 windowID: nil,
                 ownerName: target.ownerName,
-                title: node.title
+                title: node.title,
+                isVisualMedia: refined.isVisualMedia
             ))
         }
 
@@ -480,34 +488,81 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     ///   父节点是行、自身处于表格内、且宽度明显窄于整行 ⇒ 按 `.tableCell` 处理
     ///   （兼容各种自定义 role / ARIA 表格）。
     private static func refinedKind(
-        _ baseKind: SmartCandidateKind,
+        _ baseKind: SmartCandidateKind?,
         element: AXUIElement,
         role: String,
         rect: CGRect,
-        parentRole: String,
-        parentRect: CGRect?,
-        hasEnclosingTable: Bool
-    ) -> SmartCandidateKind {
+        parent: ProbedNode?,
+        grandParent: ProbedNode?,
+        hasEnclosingTable: Bool,
+        isLeaf: Bool
+    ) -> (kind: SmartCandidateKind, isVisualMedia: Bool)? {
+        if role == "AXImage" {
+            return (.element, true)
+        }
         if rowRoles.contains(role) {
-            return hasEnclosingTable ? .tableRow : .listItem
+            return (hasEnclosingTable ? .tableRow : .listItem, false)
         }
-        guard role == "AXGroup", baseKind == .container else { return baseKind }
-        if hasEnclosingTable, rowRoles.contains(parentRole),
-            let parentRect, parentRect.width > 0, rect.width < parentRect.width * 0.92 {
-            return .tableCell
+        guard role == "AXGroup" || role == "AXUnknown" else {
+            return baseKind.map { ($0, false) }
         }
-        guard parentRole == "AXList" || parentRole == "AXOutline" else { return baseKind }
-        let subrole = stringAttribute(element, kAXSubroleAttribute) ?? ""
-        if subrole.hasPrefix("AXLandmark") { return baseKind }
-        return .listItem
+
+        var cachedSubrole: String?
+        if hasEnclosingTable {
+            let subrole = stringAttribute(element, kAXSubroleAttribute) ?? ""
+            cachedSubrole = subrole
+            if subrole == "AXTable" || subrole == "AXGrid" {
+                return (.table, false)
+            }
+            if subrole == "AXTableRow" || subrole == "AXOutlineRow" {
+                return (.tableRow, false)
+            }
+            if subrole == "AXCell" || subrole == "AXColumnHeader" || subrole == "AXRowHeader" {
+                return (.tableCell, false)
+            }
+        }
+
+        if isLeaf {
+            let subrole = cachedSubrole ?? (stringAttribute(element, kAXSubroleAttribute) ?? "")
+            cachedSubrole = subrole
+            if subrole == "AXCanvas" || subrole == "AXImage" {
+                return (.element, true)
+            }
+        }
+
+        if hasEnclosingTable {
+            if let parent, rowRoles.contains(parent.role),
+               let rowRect = parent.rect, rowRect.width > 0,
+               rect.width < rowRect.width * 0.92, rect.width >= 16 {
+                return (.tableCell, false)
+            }
+            if let parent, parent.role == "AXGroup", let parentRect = parent.rect,
+               let grandParent, rowRoles.contains(grandParent.role),
+               let rowRect = grandParent.rect, rowRect.width > 0,
+               parentRect.width >= rowRect.width * 0.92,
+               rect.width < rowRect.width * 0.92, rect.width >= 16 {
+                return (.tableCell, false)
+            }
+        }
+
+        guard role == "AXGroup", baseKind == .container else {
+            return baseKind.map { ($0, false) }
+        }
+        let parentRole = parent?.role ?? ""
+        guard parentRole == "AXList" || parentRole == "AXOutline" else {
+            return (.container, false)
+        }
+        let subrole = cachedSubrole ?? (stringAttribute(element, kAXSubroleAttribute) ?? "")
+        if subrole.hasPrefix("AXLandmark") { return (.container, false) }
+        return (.listItem, false)
     }
 
     /// 表格：大块矩形优先识别的头号目标
     /// （原先 `AXTable` 被归在容器里，导致整张表被单元格/单行字抢走默认焦点）
     private static let tableRoles: Set<String> = ["AXTable", "AXGrid"]
 
-    /// 表格单元格（从 `elementRoles` 里独立出来：滚轮要能单独选一个格子）
-    private static let cellRoles: Set<String> = ["AXCell"]
+    /// 表格单元格（从 `elementRoles` 里独立出来：滚轮要能单独选一个格子；含 HTML `<th>` 角色）
+    private static let cellRoles: Set<String> = ["AXCell", "AXColumnHeader", "AXRowHeader"]
 
     /// 表格列（原生 AppKit 表格才吐；网页里靠 `synthesizedColumnCandidate` 零 IPC 合成）
     private static let columnRoles: Set<String> = ["AXColumn"]

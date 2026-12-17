@@ -90,29 +90,102 @@ final class EditorSession {
     let store = AnnotationStore()
 
     var currentTool: Tool = .none
-    var colorIndex = 0
-    var strokeWidth: CGFloat = 2   // 连续 2-6pt（工具栏滑杆实时调节；下一个新标注用当前值）
+    var colorIndex = 0 {
+        didSet {
+            if oldValue != colorIndex { persistAnnotationPreferences() }
+        }
+    }
+    var strokeWidth: CGFloat = 2 {   // 连续 2-6pt（工具栏滑杆实时调节；下一个新标注用当前值）
+        didSet {
+            if oldValue != strokeWidth { persistAnnotationPreferences() }
+        }
+    }
     var toolbarVisible = true
 
     /// 马赛克风格（下一个新画 / 智能脱敏生成的 `.mosaic` 采用；二次编辑时以选中标注自身的为准）
-    var redactStyle: AnnotationModel.RedactStyle = .pixelate
+    var redactStyle: AnnotationModel.RedactStyle = .pixelate {
+        didSet {
+            if oldValue != redactStyle { persistAnnotationPreferences() }
+        }
+    }
     /// 聚光灯洞口形态（下一个新画 / 智能生成的 `.spotlight` 采用）
-    var spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded
+    var spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded {
+        didSet {
+            if oldValue != spotlightCornerStyle { persistAnnotationPreferences() }
+        }
+    }
     /// 聚光灯压暗浓度（0.25...0.85，默认 0.55）
-    var spotlightDimOpacity: CGFloat = 0.55
+    var spotlightDimOpacity: CGFloat = 0.55 {
+        didSet {
+            if oldValue != spotlightDimOpacity { persistAnnotationPreferences() }
+        }
+    }
 
     /// 文字工具当前档位（4 档：12/14/17/21，默认 14）
     /// 真相源在 session：浮动字号面板（OverlayWindow）与未来的工具栏控件都读写它
-    var textFontSize: Int = 14
+    var textFontSize: Int = 14 {
+        didSet {
+            if oldValue != textFontSize { persistAnnotationPreferences() }
+        }
+    }
+
+    /// 防止 init 期间赋值触发多次磁盘写入
+    private var isReadyForPersistence = false
 
     /// 克制画框美化样式（每次新会话默认 enabled == false，保留上次色板/边距/比例/均衡偏好）
     var backdropStyle: BackdropStyle = BackdropStyle.loadSavedPreference()
+
+    static func loadSavedAnnotationPreferences() -> AnnotationPreferences {
+        guard let data = UserDefaults.standard.data(forKey: AnnotationPreferences.preferenceDefaultsKey),
+              let decoded = try? JSONDecoder().decode(AnnotationPreferences.self, from: data) else {
+            return .default
+        }
+        return decoded.clamped(paletteCount: AnnotationModel.palette.count)
+    }
+
+    static func saveAnnotationPreferences(_ prefs: AnnotationPreferences) {
+        let clamped = prefs.clamped(paletteCount: AnnotationModel.palette.count)
+        if let data = try? JSONEncoder().encode(clamped) {
+            UserDefaults.standard.set(data, forKey: AnnotationPreferences.preferenceDefaultsKey)
+        }
+    }
+
+    private func persistAnnotationPreferences() {
+        guard isReadyForPersistence else { return }
+        let prefs = AnnotationPreferences(
+            colorIndex: colorIndex,
+            strokeWidth: strokeWidth,
+            textFontSize: CGFloat(textFontSize),
+            redactStyle: redactStyle,
+            spotlightCornerStyle: spotlightCornerStyle,
+            spotlightDimOpacity: spotlightDimOpacity
+        )
+        Self.saveAnnotationPreferences(prefs)
+    }
 
     init(baseImage: CGImage, scale: CGFloat, selectionGlobal: CGRect, screen: NSScreen) {
         self.baseImage = baseImage
         self.scale = scale
         self.selectionGlobal = selectionGlobal
         self.screen = screen
+        let prefs = Self.loadSavedAnnotationPreferences()
+        self.colorIndex = prefs.colorIndex
+        self.strokeWidth = prefs.strokeWidth
+        self.textFontSize = Int(prefs.textFontSize.rounded())
+        self.redactStyle = prefs.redactStyle
+        self.spotlightCornerStyle = prefs.spotlightCornerStyle
+        self.spotlightDimOpacity = prefs.spotlightDimOpacity
+        self.currentTool = .none
+        self.isReadyForPersistence = true
+    }
+
+    @discardableResult
+    func duplicateAnnotation(at index: Int) -> Int? {
+        store.duplicate(
+            at: index,
+            offset: CGPoint(x: 16, y: 16),
+            canvasSize: selectionGlobal.size
+        )
     }
 
     // MARK: - 画框美化

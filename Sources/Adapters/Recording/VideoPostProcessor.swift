@@ -58,6 +58,122 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
         return try await Self.describeVideo(url: url, fallbackDuration: 0, isTemporaryFile: false)
     }
 
+    // MARK: - 抽取单帧全分辨率图像
+
+    func extractFrame(from sourceURL: URL, at time: TimeInterval) async throws -> CGImage {
+        let asset = AVURLAsset(url: sourceURL)
+        try await Self.validateReadable(asset, sourceURL: sourceURL)
+
+        let loadedDuration = (try? await asset.load(.duration).seconds) ?? 0
+        let durationSeconds = (loadedDuration.isFinite && loadedDuration > 0) ? loadedDuration : 0
+        let safeTime = time.isFinite ? time : 0
+        let clampedTime = min(max(safeTime, 0), durationSeconds)
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = .zero
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+
+        let targetTime = CMTime(seconds: clampedTime, preferredTimescale: 600)
+        do {
+            return try await generator.image(at: targetTime).image
+        } catch {
+            if error is CancellationError { throw error }
+            try Task.checkCancellation()
+
+            // ScreenCaptureKit VFR 视频尾帧常略早于容器总时长，零容差易抛 AVError -11832；
+            // 回退到略往前偏移 + 宽松容差重试，彻底兜底尾帧抽图
+            let fallbackTime = max(0, clampedTime - 0.06)
+            let fallbackCMTime = CMTime(seconds: fallbackTime, preferredTimescale: 600)
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
+
+            do {
+                return try await generator.image(at: fallbackCMTime).image
+            } catch {
+                if error is CancellationError { throw error }
+                try Task.checkCancellation()
+
+                generator.requestedTimeToleranceBefore = CMTime(seconds: 1.0, preferredTimescale: 600)
+                generator.requestedTimeToleranceAfter = CMTime(seconds: 1.0, preferredTimescale: 600)
+                return try await generator.image(at: fallbackCMTime).image
+            }
+        }
+    }
+
+    // MARK: - AI 分镜：视频差分扫描与接触表拼图
+
+    func analyzeVideoMotion(sourceURL: URL, range: VideoTrimRange) async throws -> [VideoFrameDeltaSample] {
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let samples = try await VideoStoryboardGenerator.analyzeMotion(sourceURL: sourceURL, range: range)
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
+        Log.event(.recording, "recording.storyboard.done", [
+            "phase": "motion",
+            "samples": "\(samples.count)",
+            "ms": "\(elapsedMs)",
+        ])
+        return samples
+    }
+
+    func generateStoryboard(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        maxFrames: Int,
+        events: [RecordingTelemetryEvent],
+        precomputedDeltas: [VideoFrameDeltaSample]?,
+        showClickMarkers: Bool,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput {
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let output = try await VideoStoryboardGenerator.generate(
+            sourceURL: sourceURL,
+            range: range,
+            maxFrames: maxFrames,
+            events: events,
+            precomputedDeltas: precomputedDeltas,
+            showClickMarkers: showClickMarkers,
+            sourceApp: sourceApp,
+            tier: tier
+        )
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
+        Log.event(.recording, "recording.storyboard.done", [
+            "frames": "\(output.frames.count)",
+            "hadMotion": "\(output.hadVisualMotion)",
+            "pxW": "\(output.layout.totalWidth)",
+            "pxH": "\(output.layout.totalHeight)",
+            "deltas": "\(output.deltaSamples.count)",
+            "reusedDeltas": "\(precomputedDeltas != nil)",
+            "markers": "\(showClickMarkers)",
+            "ms": "\(elapsedMs)",
+        ])
+        return output
+    }
+
+    func generateGIFStoryboard(
+        sourceURL: URL,
+        maxFrames: Int,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput {
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let output = try await VideoStoryboardGenerator.generateGIFStoryboard(
+            sourceURL: sourceURL,
+            maxFrames: maxFrames,
+            sourceApp: sourceApp,
+            tier: tier
+        )
+        let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
+        Log.event(.recording, "recording.gif_storyboard.done", [
+            "frames": "\(output.frames.count)",
+            "pxW": "\(output.layout.totalWidth)",
+            "pxH": "\(output.layout.totalHeight)",
+            "ms": "\(elapsedMs)",
+        ])
+        return output
+    }
+
     // MARK: - 裁剪 MP4
 
     func trimMP4(

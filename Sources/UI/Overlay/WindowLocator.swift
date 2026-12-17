@@ -4,6 +4,7 @@ import CoreGraphics
 /// 屏幕上某个点命中的窗口（用于悬停高亮 / 单击整窗截图）
 struct HoveredWindow: Equatable {
     let windowID: CGWindowID
+    let ownerPID: pid_t
     /// AppKit 全局坐标（Y 向上，原点=主屏左下）
     let rectGlobal: CGRect
     let ownerName: String
@@ -50,11 +51,19 @@ enum WindowLocator {
             )
             return HoveredWindow(
                 windowID: info[kCGWindowNumber as String] as? CGWindowID ?? 0,
+                ownerPID: ownerPID,
                 rectGlobal: appKitRect,
                 ownerName: info[kCGWindowOwnerName as String] as? String ?? "",
                 title: info[kCGWindowName as String] as? String ?? ""
             )
         }
         return nil
+    }
+
+    /// 反查全局点（AppKit Y 向上）下最顶层普通窗口所属应用的 Bundle ID（排除自身 PID）
+    @MainActor
+    static func bundleIdentifier(atGlobalPoint point: CGPoint, excludingPID pid: pid_t) -> String? {
+        guard let hit = window(atGlobalPoint: point, excludingPID: pid) else { return nil }
+        return NSRunningApplication(processIdentifier: hit.ownerPID)?.bundleIdentifier
     }
 }

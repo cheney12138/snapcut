@@ -95,6 +95,33 @@ public struct AppSettings: Equatable, Sendable, Codable {
     /// 「要不要贴图 / 取字」；纯表情包与照片静默跳过（0 打扰）。
     /// 纯数据开关，采样与解码都在适配器层（ClipboardImageWatcher）。
     public var smartClipboardImagePrompt: Bool
+    /// 截图导出图片格式（默认 `.png`）
+    public var imageExportFormat: ImageExportFormat
+    /// 截图导出分辨率模式（默认 `.native` 原图 Retina）
+    public var imageExportScale: ImageExportScale
+    /// 截图导出有损压缩质量（JPEG / HEIC，默认 0.86，范围 0.50...1.00）
+    public var imageExportQuality: Double
+    /// 自动脱敏规则配置（内置类别开关 / 自定义关键词 / 自定义正则 / 白名单）
+    public var redactionConfig: RedactionRuleConfig
+    /// 是否启用系统文本剪贴板历史（可选副驾，默认 false）
+    public var textClipboardEnabled: Bool
+    /// 文本剪贴板历史保留条数（默认 100，取值范围 textClipboardLimitRange）
+    public var textClipboardLimit: Int
+    /// 文本剪贴板历史按时间自动清理档位（默认 .thirtyDays）
+    public var textClipboardAutoCleanDays: HistoryAutoCleanDays
+    /// 回车选中文本条目后是否直接粘贴到前台应用（默认 false，仅复制）
+    public var textClipboardDirectPaste: Bool
+    /// 用户自定义忽略监听的来源应用列表（App 名或 Bundle ID 子串）
+    public var textClipboardIgnoredApps: [String]
+    /// 文本剪贴板历史浮窗全局热键（默认 "ctrl+cmd+v"）
+    public var hotkeyTextClipboard: String
+    /// AI 工作流与宿主投递配置（图片瘦身档位、TUI 路径模板、分镜默认帧数等）
+    public var aiWorkflowConfig: AIWorkflowSettings
+
+    /// 便捷导出参数快照
+    public var imageExportOptions: ImageExportOptions {
+        ImageExportOptions(format: imageExportFormat, scale: imageExportScale, quality: imageExportQuality)
+    }
 
     /// 工具组出厂默认序（纯标注工具 1-8；滚动截图已独立置于后段「取字」前）
     public static let defaultToolbarOrder: [Int] = EditorSession.Tool.allCases
@@ -123,6 +150,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         "scroll": "s",
         "record": "r",
         "recordGIF": "g",
+        "sendToAI": "cmd+return",
     ]
 
     /// 编辑器热键查找（缺失/非法回落默认；解析失败也回落——永不误吞按键）
@@ -148,6 +176,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
 
     /// 历史保留条数的合法范围
     public static let historyLimitRange: ClosedRange<Int> = 1...200
+    /// 文本剪贴板历史保留条数的合法范围
+    public static let textClipboardLimitRange: ClosedRange<Int> = 20...500
 
     public init(
         afterCapture: AfterCaptureAction = .copy,
@@ -168,7 +198,18 @@ public struct AppSettings: Equatable, Sendable, Codable {
         spotlightHotkeys: [String: String] = AppSettings.defaultSpotlightHotkeys,
         recordingOptions: RecordingOptions = RecordingOptions(),
         smartClipboardImagePrompt: Bool = false,
-        historyAutoCleanDays: HistoryAutoCleanDays = .never
+        historyAutoCleanDays: HistoryAutoCleanDays = .never,
+        imageExportFormat: ImageExportFormat = .png,
+        imageExportScale: ImageExportScale = .native,
+        imageExportQuality: Double = ImageExportPolicy.defaultQuality,
+        redactionConfig: RedactionRuleConfig = .default,
+        textClipboardEnabled: Bool = false,
+        textClipboardLimit: Int = 100,
+        textClipboardAutoCleanDays: HistoryAutoCleanDays = .thirtyDays,
+        textClipboardDirectPaste: Bool = false,
+        textClipboardIgnoredApps: [String] = [],
+        hotkeyTextClipboard: String = "ctrl+cmd+v",
+        aiWorkflowConfig: AIWorkflowSettings = .default
     ) {
         self.afterCapture = afterCapture
         self.saveDirectoryPath = saveDirectoryPath
@@ -189,6 +230,17 @@ public struct AppSettings: Equatable, Sendable, Codable {
         self.recordingOptions = recordingOptions
         self.smartClipboardImagePrompt = smartClipboardImagePrompt
         self.historyAutoCleanDays = historyAutoCleanDays
+        self.imageExportFormat = imageExportFormat
+        self.imageExportScale = imageExportScale
+        self.imageExportQuality = ImageExportPolicy.clampedQuality(imageExportQuality)
+        self.redactionConfig = redactionConfig
+        self.textClipboardEnabled = textClipboardEnabled
+        self.textClipboardLimit = textClipboardLimit
+        self.textClipboardAutoCleanDays = textClipboardAutoCleanDays
+        self.textClipboardDirectPaste = textClipboardDirectPaste
+        self.textClipboardIgnoredApps = textClipboardIgnoredApps
+        self.hotkeyTextClipboard = hotkeyTextClipboard
+        self.aiWorkflowConfig = aiWorkflowConfig
     }
 
     /// 出厂默认值
@@ -214,6 +266,17 @@ public struct AppSettings: Equatable, Sendable, Codable {
         case recordingOptions
         case smartClipboardImagePrompt
         case historyAutoCleanDays
+        case imageExportFormat
+        case imageExportScale
+        case imageExportQuality
+        case redactionConfig
+        case textClipboardEnabled
+        case textClipboardLimit
+        case textClipboardAutoCleanDays
+        case textClipboardDirectPaste
+        case textClipboardIgnoredApps
+        case hotkeyTextClipboard
+        case aiWorkflowConfig
     }
 
     /// 兼容旧存档：editorHotkeys 是 2026-11-15 加的字段，旧 JSON 没有 →
@@ -250,6 +313,19 @@ public struct AppSettings: Equatable, Sendable, Codable {
         smartClipboardImagePrompt = (try? container.decodeIfPresent(Bool.self, forKey: .smartClipboardImagePrompt)) ?? false
         // 2026-11-28 新增：历史按时间自动清理。老存档没有这个 key → 回落 .never（绝不偷删老用户的历史）
         historyAutoCleanDays = (try? container.decodeIfPresent(HistoryAutoCleanDays.self, forKey: .historyAutoCleanDays)) ?? .never
+        // 2026-12-11 新增：导出图片格式/分辨率/质量 与 自动脱敏规则配置
+        imageExportFormat = (try? container.decodeIfPresent(ImageExportFormat.self, forKey: .imageExportFormat)) ?? .png
+        imageExportScale = (try? container.decodeIfPresent(ImageExportScale.self, forKey: .imageExportScale)) ?? .native
+        let rawQuality = (try? container.decodeIfPresent(Double.self, forKey: .imageExportQuality)) ?? ImageExportPolicy.defaultQuality
+        imageExportQuality = ImageExportPolicy.clampedQuality(rawQuality)
+        redactionConfig = (try? container.decodeIfPresent(RedactionRuleConfig.self, forKey: .redactionConfig)) ?? .default
+        textClipboardEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .textClipboardEnabled)) ?? false
+        textClipboardLimit = (try? container.decodeIfPresent(Int.self, forKey: .textClipboardLimit)) ?? 100
+        textClipboardAutoCleanDays = (try? container.decodeIfPresent(HistoryAutoCleanDays.self, forKey: .textClipboardAutoCleanDays)) ?? .thirtyDays
+        textClipboardDirectPaste = (try? container.decodeIfPresent(Bool.self, forKey: .textClipboardDirectPaste)) ?? false
+        textClipboardIgnoredApps = (try? container.decodeIfPresent([String].self, forKey: .textClipboardIgnoredApps)) ?? []
+        hotkeyTextClipboard = (try? container.decodeIfPresent(String.self, forKey: .hotkeyTextClipboard)) ?? "ctrl+cmd+v"
+        aiWorkflowConfig = ((try? container.decodeIfPresent(AIWorkflowSettings.self, forKey: .aiWorkflowConfig)) ?? .default).sanitized()
     }
 
     /// 显式 encode：与上面的 CodingKeys 一一对应（新增字段必须同步两处，避免静默丢配置）
@@ -274,5 +350,16 @@ public struct AppSettings: Equatable, Sendable, Codable {
         try container.encode(recordingOptions, forKey: .recordingOptions)
         try container.encode(smartClipboardImagePrompt, forKey: .smartClipboardImagePrompt)
         try container.encode(historyAutoCleanDays, forKey: .historyAutoCleanDays)
+        try container.encode(imageExportFormat, forKey: .imageExportFormat)
+        try container.encode(imageExportScale, forKey: .imageExportScale)
+        try container.encode(imageExportQuality, forKey: .imageExportQuality)
+        try container.encode(redactionConfig, forKey: .redactionConfig)
+        try container.encode(textClipboardEnabled, forKey: .textClipboardEnabled)
+        try container.encode(textClipboardLimit, forKey: .textClipboardLimit)
+        try container.encode(textClipboardAutoCleanDays, forKey: .textClipboardAutoCleanDays)
+        try container.encode(textClipboardDirectPaste, forKey: .textClipboardDirectPaste)
+        try container.encode(textClipboardIgnoredApps, forKey: .textClipboardIgnoredApps)
+        try container.encode(hotkeyTextClipboard, forKey: .hotkeyTextClipboard)
+        try container.encode(aiWorkflowConfig, forKey: .aiWorkflowConfig)
     }
 }

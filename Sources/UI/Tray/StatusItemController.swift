@@ -19,6 +19,7 @@ final class StatusItemController: NSObject {
     private var recordGIFItem: NSMenuItem?
     private var recordVideoItem: NSMenuItem?
     private var historySpotlightItem: NSMenuItem?
+    private var textClipboardItem: NSMenuItem?
 
     override init() {
         super.init()
@@ -162,6 +163,16 @@ final class StatusItemController: NSObject {
         self.historySpotlightItem = historySpotlightItem
         menu.addItem(historySpotlightItem)
 
+        let textClipboardItem = NSMenuItem(
+            title: Self.textClipboardMenuTitle(hotkey: settings.hotkeyTextClipboard),
+            action: #selector(openTextClipboard(_:)),
+            keyEquivalent: ""
+        )
+        textClipboardItem.image = Self.symbolIcon("doc.on.clipboard", accessibilityDescription: "文本历史")
+        textClipboardItem.target = self
+        self.textClipboardItem = textClipboardItem
+        menu.addItem(textClipboardItem)
+
         let recordingsHistoryItem = NSMenuItem(
             title: "录屏 / GIF 历史",
             action: #selector(openRecordingsHistory(_:)),
@@ -222,6 +233,12 @@ final class StatusItemController: NSObject {
         return image
     }
 
+    private static func textClipboardMenuTitle(hotkey: String) -> String {
+        let trimmed = hotkey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "文本历史" }
+        return "文本历史  \(HotkeySpec.display(trimmed))"
+    }
+
     /// 图标被系统隐藏时的替代入口：在光标处弹出同一个菜单（⌥⌘H 触发）
     func showMenuAtCursor() {
         let recActive = coordinator?.isRecordingActive ?? false
@@ -239,6 +256,7 @@ final class StatusItemController: NSObject {
             recordGIFItem?.title = "录制 GIF  \(HotkeySpec.display(settings.hotkeyRecordGIF))"
             recordVideoItem?.title = "录制视频  \(HotkeySpec.display(settings.hotkeyRecordVideo))"
             historySpotlightItem?.title = "搜索视觉记忆  \(HotkeySpec.display(settings.hotkeyHistorySpotlight))"
+            textClipboardItem?.title = Self.textClipboardMenuTitle(hotkey: settings.hotkeyTextClipboard)
         }
         guard let rootMenu else { return }
         let mouse = NSEvent.mouseLocation
@@ -304,6 +322,11 @@ final class StatusItemController: NSObject {
     @objc private func openHistorySpotlight(_ sender: Any?) {
         Log.event(.tray, "tray.action", ["item": "historySpotlight"])
         coordinator?.toggleHistorySpotlight()
+    }
+
+    @objc private func openTextClipboard(_ sender: Any?) {
+        Log.event(.tray, "tray.action", ["item": "textClipboard"])
+        coordinator?.toggleTextClipboardSpotlight()
     }
 
     @objc private func openRecordingsHistory(_ sender: Any?) {

@@ -22,7 +22,8 @@ enum OCRResultPanel {
         text: String,
         nearGlobalRect rect: CGRect,
         on screen: NSScreen,
-        avoidRect: CGRect? = nil
+        avoidRect: CGRect? = nil,
+        autoTranslate: Bool = false
     ) {
         present(
             result: StructuredOCRResult(
@@ -34,7 +35,8 @@ enum OCRResultPanel {
             ),
             nearGlobalRect: rect,
             on: screen,
-            avoidRect: avoidRect
+            avoidRect: avoidRect,
+            autoTranslate: autoTranslate
         )
     }
 
@@ -42,7 +44,8 @@ enum OCRResultPanel {
         result: StructuredOCRResult,
         nearGlobalRect rect: CGRect,
         on screen: NSScreen,
-        avoidRect: CGRect? = nil
+        avoidRect: CGRect? = nil,
+        autoTranslate: Bool = false
     ) {
         controller?.close()
         let newController = OCRPanelController(
@@ -52,7 +55,7 @@ enum OCRResultPanel {
             avoidRect: avoidRect
         )
         controller = newController
-        newController.present()
+        newController.present(autoTranslate: autoTranslate)
     }
 }
 
@@ -80,8 +83,8 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
     private static let bodyLineSpacing: CGFloat = 4.5
     /// 富文本（尤其带表格）需要更宽版面：上限 640pt
     private static let richMaxWidth: CGFloat = 640
-    /// 带表格时的最小宽度，保证一列数字不至于挤成两行
-    private static let richTableMinWidth: CGFloat = 480
+    /// 带表格时的最小宽度，保证一列数字不至于挤成两行，且底栏三按钮（「已复制表格」+「复制 Markdown」+「复制排版」）与提示文案有充足留白
+    private static let richTableMinWidth: CGFloat = 560
     /// 4 列以上宽表的面板宽度上限 / 最小可读宽度（宽度不足时每格反复折行可读性极差）。
     private static let wideTableMaxWidth: CGFloat = 680
     private static let wideTableMinWidth: CGFloat = 560
@@ -95,9 +98,18 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
     private let primaryQR: DetectedQRCode?
     private let isTextEmpty: Bool
     private let hasOnlyQR: Bool
+    private let titleLabel: NSTextField
+    private let countLabel: NSTextField
+    private let originalCountText: String
+    private let originalHintText: String
     private let shortcutHint: NSTextField
     private let copyButton: OCRPrimaryButton
     private let modeButton: OCRSecondaryButton?
+    private let markdownTableButton: OCRSecondaryButton?
+    private let tsvButton: OCRSecondaryButton?
+    private let translateButton: OCRSecondaryButton?
+    private let canCopyTSV: Bool
+    private var tsvFeedbackTask: Task<Void, Never>?
     private let segment: OCRViewModeSegment?
     /// 语义文档（OCR-A 解析产物）：非 nil 且块非空才提供「排版 / Markdown」双视图
     private let document: OCRDocument?
@@ -106,8 +118,20 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
     /// 用户改过的内容（未改过时始终按 document 重新渲染，保证导出最纯净）
     private var formattedCache: NSAttributedString?
     private var markdownCache: NSAttributedString?
+    private var plainOriginalCache: NSAttributedString?
     private var hasEditedFormatted = false
     private var hasEditedMarkdown = false
+    /// 离线翻译缓存（按原文与目标语种命中时 0ms 切换）
+    private struct CachedTranslation {
+        let sourceText: String
+        let targetLanguage: String
+        let result: OfflineTranslationResult
+        var editedText: String?
+    }
+    private var cachedTranslation: CachedTranslation?
+    private var isShowingTranslation = false
+    private var isTranslating = false
+    private var translationTask: Task<Void, Never>?
     /// 程序写入正文时抑制脏状态误判
     private var isApplyingContent = false
     private var keyMonitor: Any?
@@ -143,6 +167,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
+        panel.appearance = NSAppearance(named: .aqua)
         // 严格高于 OverlayWindow (.screenSaver)、ToolbarPanel (+1) 与 Tooltip (+2)，绝不被工具栏压切
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 3)
         // 阴影交给 OuterShadowView 的双层光学投影（贴边接触影 + 柔散环境影），窗口自带的方框阴影不要
@@ -169,22 +194,19 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         outer.addSubview(cardRoot)
         outer.cardRootView = cardRoot
 
-        // 通透液态玻璃本体：macOS 26 原生 NSGlassEffectView(.clear)，macOS 15 回落 AdaptiveGlassView。
-        // 绝不铺实色背景——透过卡片能看原文像素，才是 Snapcut 的玻璃语言。
-        let glassSurface = DesignTokens.Mat.liquidGlass(
+        // 均衡高可读磨砂玻璃（宽半径 .popover 模糊 + 0.64 冷白面纱）：彻底化开底层密集文字，消除 .clear 重影，同时保留玻璃通透感
+        let glassSurface = DesignTokens.Mat.frostedContentGlass(
             cornerRadius: DesignTokens.Radius.xl,
-            style: .clear,
-            tintColor: DesignTokens.Mat.floatingGlassTint,
-            fallbackMaterial: DesignTokens.Mat.hud
+            tintAlpha: 0.64
         )
         let glassHost = glassSurface.hostView
         glassHost.translatesAutoresizingMaskIntoConstraints = false
         cardRoot.addSubview(glassHost)
 
-        // 内容独立宿主（盖在玻璃之上）：隔离 NSGlassEffectView 内容区对模板图的活性反转，
-        // 保证 label1/2/3 与 accent 图标在任何背景亮度下都稳定不失真。
+        // 内容独立宿主（盖在玻璃之上，显式锁定 .aqua 与磨砂亮底成对解析深墨文字）
         let card = NSView()
         card.wantsLayer = true
+        card.appearance = NSAppearance(named: .aqua)
         card.translatesAutoresizingMaskIntoConstraints = false
         cardRoot.addSubview(card)
 
@@ -240,6 +262,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         let countLabel = NSTextField(labelWithString: countText)
         countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         countLabel.textColor = DesignTokens.label3
+        countLabel.lineBreakMode = .byTruncatingTail
         countLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let closeBtn = OCRCloseButton()
@@ -320,11 +343,12 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         bottomDivider.translatesAutoresizingMaskIntoConstraints = false
 
         // 3) 底部操作栏：左侧克制快捷键提示 + 富文本双按钮（次要格式 + 当前格式主按钮）
+        let canCopyTSV = result.hasTable && !(result.tsvText?.isEmpty ?? true)
         let hintText: String
         if hasRichDocument {
-            hintText = "↩ 复制  ·  ⌘M 切视图  ·  Esc"
+            hintText = "↩ 复制  ·  ⌘M 切视图  ·  ⌘L 翻译  ·  Esc"
         } else {
-            hintText = isTextEmpty ? "Esc" : "↩ 复制  ·  Esc"
+            hintText = isTextEmpty ? "Esc" : "↩ 复制  ·  ⌘L 翻译  ·  Esc"
         }
         let shortcutHint = NSTextField(labelWithString: hintText)
         shortcutHint.font = NSFont.systemFont(ofSize: 11, weight: .regular)
@@ -337,27 +361,62 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
 
         let copyButton: OCRPrimaryButton
         let modeButton: OCRSecondaryButton?
+        let markdownTableButton: OCRSecondaryButton?
         if hasRichDocument {
             // 默认「排版」态：主按钮复制排版，次按钮复制 Markdown（切到 Markdown 后互换）
             copyButton = OCRPrimaryButton(title: "复制排版", symbol: "doc.on.doc")
             modeButton = OCRSecondaryButton(title: "复制 Markdown", symbol: "doc.plaintext", height: 28)
+            markdownTableButton = nil
         } else {
             copyButton = OCRPrimaryButton(
                 title: isTextEmpty ? "关闭" : "复制文字",
                 symbol: isTextEmpty ? nil : "doc.on.doc"
             )
             modeButton = nil
+            if result.markdownTable != nil {
+                let btn = OCRSecondaryButton(title: "复制 Markdown 表格", symbol: "tablecells", height: 28)
+                btn.toolTip = "\(result.tableRowCount) 行 × \(result.tableColumnCount) 列 Markdown 表格"
+                markdownTableButton = btn
+            } else {
+                markdownTableButton = nil
+            }
         }
+        let tsvButton: OCRSecondaryButton? = canCopyTSV
+            ? OCRSecondaryButton(title: "复制表格", symbol: "tablecells", height: 28)
+            : nil
+        if let tsvButton {
+            let rows = max(result.tableRowCount, document?.primaryTableDimensions?.rows ?? 0)
+            let cols = max(result.tableColumnCount, document?.primaryTableDimensions?.columns ?? 0)
+            tsvButton.toolTip = rows > 0 && cols > 0
+                ? "复制表格数据（\(rows) 行 × \(cols) 列），⌘V 可直接粘进 Excel / 飞书 / Numbers"
+                : "复制表格数据，⌘V 可直接粘进 Excel / 飞书 / Numbers"
+        }
+        let translateButton: OCRSecondaryButton? = isTextEmpty
+            ? nil
+            : OCRSecondaryButton(title: "翻译", symbol: "translate", height: 28)
+        translateButton?.toolTip = "离线翻译 (⌘L)"
+
         copyButton.translatesAutoresizingMaskIntoConstraints = false
         modeButton?.translatesAutoresizingMaskIntoConstraints = false
+        markdownTableButton?.translatesAutoresizingMaskIntoConstraints = false
+        tsvButton?.translatesAutoresizingMaskIntoConstraints = false
+        translateButton?.translatesAutoresizingMaskIntoConstraints = false
 
         self.panel = panel
         self.textView = textView
         self.scrollView = scrollView
         self.codeBackdrop = codeBackdrop
+        self.titleLabel = titleLabel
+        self.countLabel = countLabel
+        self.originalCountText = countText
+        self.originalHintText = hintText
         self.shortcutHint = shortcutHint
         self.copyButton = copyButton
         self.modeButton = modeButton
+        self.markdownTableButton = markdownTableButton
+        self.tsvButton = tsvButton
+        self.translateButton = translateButton
+        self.canCopyTSV = canCopyTSV
         self.segment = segment
         super.init()
 
@@ -373,6 +432,18 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         if let modeButton {
             modeButton.target = self
             modeButton.action = #selector(copyOtherModeAndClose)
+        }
+        if let markdownTableButton {
+            markdownTableButton.target = self
+            markdownTableButton.action = #selector(copyMarkdownTable)
+        }
+        if let tsvButton {
+            tsvButton.target = self
+            tsvButton.action = #selector(copyTSV)
+        }
+        if let translateButton {
+            translateButton.target = self
+            translateButton.action = #selector(translateTapped)
         }
 
         card.addSubview(headerBar)
@@ -546,31 +617,40 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             }
         }
 
+        // 左侧为翻译按钮，其右依次为表格 / 格式切换次按钮（hidden 时由 StackView 自动收起宽度）
+        var orderedSecondaryButtons: [NSButton] = []
+        if let translateButton {
+            orderedSecondaryButtons.append(translateButton)
+        }
+        if let tsvButton {
+            orderedSecondaryButtons.append(tsvButton)
+        }
         if let modeButton {
             // 富文本双按钮：次按钮（另一格式）+ 主按钮（当前格式），文案随模式即时刷新
-            card.addSubview(modeButton)
-            constraints.append(contentsOf: [
-                modeButton.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -8),
-                modeButton.centerYAnchor.constraint(equalTo: copyButton.centerYAnchor),
-                shortcutHint.trailingAnchor.constraint(lessThanOrEqualTo: modeButton.leadingAnchor, constant: -10),
-            ])
-        } else if result.markdownTable != nil {
-            let markdownButton = OCRSecondaryButton(title: "复制 Markdown 表格", symbol: "tablecells", height: 28)
-            markdownButton.toolTip = "\(result.tableRowCount) 行 × \(result.tableColumnCount) 列 Markdown 表格"
-            markdownButton.target = self
-            markdownButton.action = #selector(copyMarkdownTable)
-            markdownButton.translatesAutoresizingMaskIntoConstraints = false
-            card.addSubview(markdownButton)
+            orderedSecondaryButtons.append(modeButton)
+        } else if let markdownTableButton {
+            orderedSecondaryButtons.append(markdownTableButton)
+        }
 
-            constraints.append(contentsOf: [
-                markdownButton.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -8),
-                markdownButton.centerYAnchor.constraint(equalTo: copyButton.centerYAnchor),
-                shortcutHint.trailingAnchor.constraint(lessThanOrEqualTo: markdownButton.leadingAnchor, constant: -10),
-            ])
-        } else {
+        if orderedSecondaryButtons.isEmpty {
             constraints.append(
                 shortcutHint.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -10)
             )
+        } else {
+            let secondaryStack = NSStackView(views: orderedSecondaryButtons)
+            secondaryStack.orientation = .horizontal
+            secondaryStack.alignment = .centerY
+            secondaryStack.spacing = 8
+            secondaryStack.detachesHiddenViews = true
+            secondaryStack.translatesAutoresizingMaskIntoConstraints = false
+            secondaryStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+            secondaryStack.setContentHuggingPriority(.required, for: .horizontal)
+            card.addSubview(secondaryStack)
+            constraints.append(contentsOf: [
+                secondaryStack.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -8),
+                secondaryStack.centerYAnchor.constraint(equalTo: copyButton.centerYAnchor),
+                shortcutHint.trailingAnchor.constraint(lessThanOrEqualTo: secondaryStack.leadingAnchor, constant: -10),
+            ])
         }
 
         NSLayoutConstraint.activate(constraints)
@@ -579,7 +659,8 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         shadowHost.refreshGeometry()
     }
 
-    func present() {
+    func present(autoTranslate: Bool = false) {
+        resetTranslationState()
         installKeyMonitor()
         let finalFrame = panel.frame
         let reduce = DesignTokens.Motion.reduceMotion
@@ -611,6 +692,9 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             "rich": hasRichDocument ? "1" : "0",
             "blocks": "\(document?.blocks.count ?? 0)",
         ])
+        if autoTranslate, !result.plainText.isEmpty {
+            performTranslation()
+        }
     }
 
     private var modeLabel: String { hasRichDocument ? mode.rawValue : "plain" }
@@ -639,11 +723,19 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
                 self.copyCurrentSelectionOrAll(closeAfter: false)
                 return nil
             }
-            // ⌘M：仅在存在语义结构时于「排版 ↔ Markdown」间切换
+            // ⌘M：仅在存在语义结构且处于原文态时于「排版 ↔ Markdown」间切换
             if mods == .command,
                (Int(event.keyCode) == kVK_ANSI_M || event.charactersIgnoringModifiers?.lowercased() == "m"),
+               !self.isShowingTranslation,
                self.hasRichDocument {
                 self.toggleMode()
+                return nil
+            }
+            // ⌘L：原文 ↔ 离线译文即时切换
+            if mods == .command,
+               (Int(event.keyCode) == kVK_ANSI_L || event.charactersIgnoringModifiers?.lowercased() == "l"),
+               !self.isTextEmpty {
+                self.toggleTranslation()
                 return nil
             }
             // Return（无 Shift 时复制全文并关闭；Shift+Return 允许编辑换行）
@@ -667,6 +759,10 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             } else {
                 close()
             }
+            return
+        }
+        if isShowingTranslation {
+            copyText(textView.string, closeAfter: true, scope: "translation")
             return
         }
         if hasRichDocument {
@@ -701,7 +797,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             close()
             return
         }
-        writeToClipboard(payload)
+        writeToClipboard(payload, origin: .snapcutQR)
         Log.event(.ocr, "ocr.qr.copy", ["chars": "\(payload.count)", "count": "\(result.qrCodes.count)"])
         close()
     }
@@ -711,13 +807,35 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             close()
             return
         }
-        writeToClipboard(markdown)
+        writeToClipboard(markdown, origin: .snapcutTable)
         Log.event(.ocr, "ocr.copy.markdownTable", [
             "rows": "\(result.tableRowCount)",
             "cols": "\(result.tableColumnCount)",
             "chars": "\(markdown.count)",
         ])
         close()
+    }
+
+    @objc private func copyTSV() {
+        guard canCopyTSV, let tsv = result.tsvText, !tsv.isEmpty else { return }
+        writeToClipboard(tsv, origin: .snapcutTable)
+        let rows = max(result.tableRowCount, document?.primaryTableDimensions?.rows ?? 0)
+        let cols = max(result.tableColumnCount, document?.primaryTableDimensions?.columns ?? 0)
+        Log.event(.ocr, "ocr.copy.tsv", [
+            "rows": "\(rows)",
+            "cols": "\(cols)",
+            "chars": "\(tsv.count)",
+        ])
+
+        tsvFeedbackTask?.cancel()
+        tsvButton?.update(title: "已复制表格", symbol: "checkmark")
+        CaptureToast.show(message: "已复制表格数据，可直接 ⌘V 粘进 Excel / 飞书", status: .ok)
+        tsvFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled, let self else { return }
+            self.tsvButton?.update(title: "复制表格", symbol: "tablecells")
+            self.tsvFeedbackTask = nil
+        }
     }
 
     private func copyCurrentSelectionOrAll(closeAfter: Bool) {
@@ -735,10 +853,11 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             && selectedRange.location + selectedRange.length <= fullLength
 
         // 「排版」模式下拖选：选多少复制多少，且带完整列表 / 表格结构（粘进飞书 / 文档不丢表格）
-        if hasRichDocument, mode == .formatted {
+        if !isShowingTranslation, hasRichDocument, mode == .formatted {
             if hasSelection,
                let sub = textView.attributedSubstring(forProposedRange: selectedRange, actualRange: nil) {
                 OCRDocumentRenderer.writeRichToPasteboard(attributed: sub, semanticHTML: nil, plainText: sub.string)
+                recordTextClipboard(sub.string, origin: Self.origin(for: sub.string))
                 logCopied(format: OCRViewMode.formatted.rawValue, scope: "selection", rich: true, chars: sub.string.count)
                 if closeAfter { close() }
                 return
@@ -753,8 +872,8 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             ? (textView.string as NSString).substring(with: selectedRange)
             : textView.string
         let scope = hasSelection ? "selection" : "full"
-        if hasRichDocument, mode == .markdown {
-            writeToClipboard(payload)
+        if !isShowingTranslation, hasRichDocument, mode == .markdown {
+            writeToClipboard(payload, origin: Self.origin(for: payload))
             logCopied(format: OCRViewMode.markdown.rawValue, scope: scope, rich: false, chars: payload.count)
             if closeAfter { close() }
             return
@@ -781,11 +900,13 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         let attributed = edited ?? OCRDocumentRenderer.render(document)
         let html = edited == nil ? document.renderHTML() : nil
         let plain = edited?.string ?? document.renderCleanPlainText()
+        let plainText = plain.isEmpty ? attributed.string : plain
         OCRDocumentRenderer.writeRichToPasteboard(
             attributed: attributed,
             semanticHTML: html,
-            plainText: plain.isEmpty ? attributed.string : plain
+            plainText: plainText
         )
+        recordTextClipboard(plainText, origin: Self.origin(for: plainText))
         logCopied(format: OCRViewMode.formatted.rawValue, scope: "full", rich: true, chars: plain.count)
         if closeAfter { close() }
     }
@@ -797,7 +918,7 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             if closeAfter { close() }
             return
         }
-        writeToClipboard(payload)
+        writeToClipboard(payload, origin: Self.origin(for: payload))
         logCopied(format: OCRViewMode.markdown.rawValue, scope: "full", rich: false, chars: payload.count)
         if closeAfter { close() }
     }
@@ -807,7 +928,8 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             if closeAfter { close() }
             return
         }
-        writeToClipboard(payload)
+        let origin: TextClipboardOrigin = scope == "qr" ? .snapcutQR : Self.origin(for: payload)
+        writeToClipboard(payload, origin: origin)
         logCopied(format: modeLabel, scope: scope, rich: false, chars: payload.count)
         if closeAfter { close() }
     }
@@ -821,14 +943,35 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         ])
     }
 
-    private func writeToClipboard(_ payload: String) {
+    private func writeToClipboard(_ payload: String, origin: TextClipboardOrigin) {
+        let ok: Bool
         if let clipboard = AppCoordinatorShared.deps?.clipboard {
-            _ = clipboard.writeText(payload)
+            ok = clipboard.writeText(payload)
         } else {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
-            pasteboard.setString(payload, forType: .string)
+            ok = pasteboard.setString(payload, forType: .string)
+            if ok {
+                _ = pasteboard.setData(Data([1]), forType: ClipboardWriter.ownWriteMarkerType)
+                ClipboardWriter.markOwnWrite()
+            }
         }
+        if ok {
+            recordTextClipboard(payload, origin: origin)
+        }
+    }
+
+    private func recordTextClipboard(_ text: String, origin: TextClipboardOrigin) {
+        TextClipboardStore.shared.record(
+            text: text,
+            sourceApp: "Snapcut",
+            sourceBundleID: Bundle.main.bundleIdentifier,
+            origin: origin
+        )
+    }
+
+    private static func origin(for text: String) -> TextClipboardOrigin {
+        text.contains("\t") ? .snapcutTable : .snapcutOCR
     }
 
     // MARK: - 视图模式（排版 / Markdown）与脏状态
@@ -927,7 +1070,14 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
 
     /// 底部双按钮文案随模式即时互换，并重算固有宽度避免截断
     private func refreshFooter() {
-        guard hasRichDocument else { return }
+        guard !isShowingTranslation else { return }
+        guard hasRichDocument else {
+            copyButton.update(
+                title: isTextEmpty ? "关闭" : "复制文字",
+                symbol: isTextEmpty ? nil : "doc.on.doc"
+            )
+            return
+        }
         switch mode {
         case .formatted:
             modeButton?.update(title: "复制 Markdown", symbol: "doc.plaintext")
@@ -936,6 +1086,224 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
             modeButton?.update(title: "复制排版", symbol: "text.alignleft")
             copyButton.update(title: "复制 Markdown", symbol: "doc.on.doc")
         }
+    }
+
+    // MARK: - 离线翻译（⌘L 原地切换原文 / 译文）
+
+    @objc private func translateTapped() {
+        toggleTranslation()
+    }
+
+    private func toggleTranslation() {
+        guard !isTextEmpty else { return }
+        if isShowingTranslation {
+            switchToOriginalView()
+            return
+        }
+        performTranslation()
+    }
+
+    private func performTranslation() {
+        guard !isTextEmpty, !isShowingTranslation, !isTranslating else { return }
+
+        let currentText = textView.string
+        let trimmed = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            CaptureToast.show(message: "当前没有可翻译的文字", status: .warn)
+            return
+        }
+
+        let targetLang = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig.translationTargetLanguage ?? "zh-Hans"
+        if let cached = cachedTranslation,
+           cached.sourceText == currentText,
+           cached.targetLanguage == targetLang {
+            saveOriginalBeforeTranslation()
+            applyTranslatedView(
+                cached.result,
+                displayText: cached.editedText ?? cached.result.translatedText
+            )
+            return
+        }
+
+        isTranslating = true
+        translateButton?.isEnabled = false
+        translateButton?.update(title: "翻译中…", symbol: "translate", isActive: true)
+
+        translationTask?.cancel()
+        translationTask = Task { @MainActor [weak self] in
+            do {
+                let translated = try await AppleOfflineTranslator.shared.translateWithSystemPromptIfNeeded(
+                    currentText,
+                    preferredTargetLanguage: targetLang,
+                    anchorWindow: self?.panel
+                )
+                guard !Task.isCancelled, let self else { return }
+                self.isTranslating = false
+                self.translationTask = nil
+                self.translateButton?.isEnabled = true
+
+                // 若用户在等待翻译期间没有离开当前面板，保存原文态并原地切到译文
+                self.saveOriginalBeforeTranslation()
+                self.cachedTranslation = CachedTranslation(
+                    sourceText: currentText,
+                    targetLanguage: targetLang,
+                    result: translated,
+                    editedText: nil
+                )
+                self.applyTranslatedView(translated, displayText: translated.translatedText)
+            } catch is CancellationError {
+                guard let self else { return }
+                self.isTranslating = false
+                self.translationTask = nil
+                self.translateButton?.isEnabled = true
+                if !self.isShowingTranslation {
+                    self.translateButton?.update(title: "翻译", symbol: "translate", isActive: false)
+                    self.translateButton?.toolTip = "离线翻译 (⌘L)"
+                }
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.isTranslating = false
+                self.translationTask = nil
+                self.translateButton?.isEnabled = true
+                if !self.isShowingTranslation {
+                    self.translateButton?.update(title: "翻译", symbol: "translate", isActive: false)
+                    self.translateButton?.toolTip = "离线翻译 (⌘L)"
+                }
+                CaptureToast.show(message: Self.friendlyTranslationErrorMessage(error), status: .warn)
+            }
+        }
+    }
+
+    private func saveOriginalBeforeTranslation() {
+        guard !isShowingTranslation else { return }
+        if hasRichDocument {
+            cacheCurrentEdits()
+        } else {
+            plainOriginalCache = textView.attributedString()
+        }
+    }
+
+    private func applyTranslatedView(_ result: OfflineTranslationResult, displayText: String) {
+        isShowingTranslation = true
+        isApplyingContent = true
+        defer { isApplyingContent = false }
+
+        let bodyParagraph = NSMutableParagraphStyle()
+        bodyParagraph.lineSpacing = Self.bodyLineSpacing
+        bodyParagraph.lineBreakMode = .byWordWrapping
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: Self.bodyFont,
+            .foregroundColor: DesignTokens.label1,
+            .paragraphStyle: bodyParagraph,
+        ]
+        textView.isRichText = false
+        textView.textStorage?.setAttributedString(NSAttributedString(string: displayText, attributes: attrs))
+        textView.font = Self.bodyFont
+        textView.typingAttributes = attrs
+        textView.isEditable = true
+        codeBackdrop?.alphaValue = 0
+
+        let len = (textView.string as NSString).length
+        textView.setSelectedRange(NSRange(location: len, length: 0))
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+
+        let srcName = AppleOfflineTranslator.displayName(for: result.sourceLanguageCode)
+        let dstName = AppleOfflineTranslator.displayName(for: result.targetLanguageCode)
+        titleLabel.stringValue = "译文"
+        countLabel.stringValue = "\(displayText.count) 字"
+        shortcutHint.stringValue = "\(srcName) → \(dstName) · ⌘L 回原文"
+        segment?.isHidden = true
+        modeButton?.isHidden = true
+        markdownTableButton?.isHidden = true
+        tsvButton?.isHidden = true
+        copyButton.update(title: "复制译文", symbol: "doc.on.doc")
+        translateButton?.update(title: "原文", symbol: "arrow.uturn.backward", isActive: true)
+        translateButton?.toolTip = "切回原文 (⌘L)"
+    }
+
+    private func switchToOriginalView() {
+        if isShowingTranslation {
+            cachedTranslation?.editedText = textView.string
+        }
+        isShowingTranslation = false
+        applyOriginalContent()
+        titleLabel.stringValue = "识别结果"
+        countLabel.stringValue = originalCountText
+        shortcutHint.stringValue = originalHintText
+        segment?.isHidden = false
+        modeButton?.isHidden = false
+        markdownTableButton?.isHidden = false
+        tsvButton?.isHidden = false
+        refreshFooter()
+        translateButton?.update(title: "翻译", symbol: "translate", isActive: false)
+        translateButton?.toolTip = "离线翻译 (⌘L)"
+    }
+
+    private func applyOriginalContent() {
+        guard !isTextEmpty else { return }
+        if hasRichDocument {
+            applyContent()
+            updateCodeBackdrop(animated: false)
+        } else {
+            isApplyingContent = true
+            defer { isApplyingContent = false }
+
+            let bodyParagraph = NSMutableParagraphStyle()
+            bodyParagraph.lineSpacing = Self.bodyLineSpacing
+            bodyParagraph.lineBreakMode = .byWordWrapping
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: Self.bodyFont,
+                .foregroundColor: DesignTokens.label1,
+                .paragraphStyle: bodyParagraph,
+            ]
+            let restored = plainOriginalCache ?? NSAttributedString(string: result.plainText, attributes: attrs)
+            textView.isRichText = false
+            textView.textStorage?.setAttributedString(restored)
+            textView.font = Self.bodyFont
+            textView.typingAttributes = attrs
+            textView.isEditable = true
+            let len = (textView.string as NSString).length
+            textView.setSelectedRange(NSRange(location: len, length: 0))
+        }
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func resetTranslationState() {
+        translationTask?.cancel()
+        translationTask = nil
+        isTranslating = false
+        cachedTranslation = nil
+        plainOriginalCache = nil
+        if isShowingTranslation {
+            switchToOriginalView()
+        } else {
+            translateButton?.isEnabled = true
+            translateButton?.update(title: "翻译", symbol: "translate", isActive: false)
+            translateButton?.toolTip = "离线翻译 (⌘L)"
+        }
+    }
+
+    private static func friendlyTranslationErrorMessage(_ error: Error) -> String {
+        if let txError = error as? OfflineTranslationError {
+            switch txError {
+            case .emptyInput:
+                return "没有可翻译的文字"
+            case .unsupportedLanguagePair(let source, let target):
+                let src = AppleOfflineTranslator.displayName(for: source)
+                let dst = AppleOfflineTranslator.displayName(for: target)
+                return "暂不支持从\(src)到\(dst)的离线翻译"
+            case .languagePackDownloadRequired(let source, let target):
+                let src = AppleOfflineTranslator.displayName(for: source)
+                let dst = AppleOfflineTranslator.displayName(for: target)
+                return "需先下载 \(src) → \(dst) 离线语言包"
+            case .translationFailed(let reason):
+                return reason.isEmpty ? "离线翻译失败，请稍后重试" : "离线翻译失败：\(reason)"
+            }
+        }
+        return "离线翻译失败：\(error.localizedDescription)"
     }
 
     // MARK: - 内容快照（未编辑走 document 语义导出，已编辑走 textView）
@@ -972,8 +1340,16 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
         guard !isApplyingContent,
               let changed = notification.object as? NSTextView,
-              changed === textView,
-              hasRichDocument else { return }
+              changed === textView else { return }
+        if isShowingTranslation {
+            cachedTranslation?.editedText = textView.string
+            countLabel.stringValue = "\(textView.string.count) 字"
+            return
+        }
+        guard hasRichDocument else {
+            plainOriginalCache = textView.attributedString()
+            return
+        }
         switch mode {
         case .formatted:
             hasEditedFormatted = true
@@ -985,6 +1361,13 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
     }
 
     func close() {
+        tsvFeedbackTask?.cancel()
+        tsvFeedbackTask = nil
+        translationTask?.cancel()
+        translationTask = nil
+        isTranslating = false
+        cachedTranslation = nil
+        plainOriginalCache = nil
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
@@ -1012,18 +1395,21 @@ private final class OCRPanelController: NSObject, NSTextViewDelegate {
         let hasRich = result.hasRichStructure && !(document?.blocks.isEmpty ?? true)
         let hasRichTable = document?.hasTable == true
         let hasTable = hasLegacyTable || hasRichTable
+        let hasTSV = result.hasTable && !(result.tsvText?.isEmpty ?? true)
         let hasOnlyQR = result.plainText.isEmpty && hasQR
 
-        // 富文本（尤其带表格）需要更宽的版面：上限 640pt，表格场景最小 480pt
+        // 富文本（尤其带表格）需要更宽的版面：上限 640pt，含表格时最小 560pt
         let minDesiredW: CGFloat
         var capW: CGFloat
         if hasRich {
-            // 底栏「↩ 复制 · ⌘M 切视图 · Esc」+ 双按钮实测需 430pt，留出余量
-            minDesiredW = hasTable ? richTableMinWidth : 480
+            // 底栏「↩ 复制 · ⌘M 切视图 · ⌘L 翻译 · Esc」+ 次按钮与主按钮留足宽度，避免截断
+            let baseRichMinW: CGFloat = (hasTable || hasTSV) ? max(richTableMinWidth, 600) : 540
+            minDesiredW = result.plainText.isEmpty ? baseRichMinW : max(540, baseRichMinW)
             capW = richMaxWidth
         } else {
-            minDesiredW = hasTable ? 436 : (hasQR ? 400 : 360)
-            capW = (hasTable || hasQR) ? 540 : 500
+            let basePlainMinW: CGFloat = hasTSV ? max(richTableMinWidth, 600) : (hasTable ? 520 : (hasQR ? 440 : (result.plainText.isEmpty ? 360 : 460)))
+            minDesiredW = result.plainText.isEmpty ? basePlainMinW : max(460, basePlainMinW)
+            capW = (hasTable || hasQR) ? 580 : 520
         }
         // 4 列以上宽表：每格被挤得太窄会反复折行、表头撕裂，适度放宽面板上限（屏幕可用宽留 64pt 余量）
         let tableColumnCount = max(
@@ -1475,6 +1861,7 @@ private final class OCRPrimaryButton: NSButton {
 private final class OCRSecondaryButton: NSButton {
     private var isHot = false
     private var isPressed = false
+    private var isActive = false
     private var trackingArea: NSTrackingArea?
     private var labelText: String
     private let buttonHeight: CGFloat
@@ -1498,9 +1885,10 @@ private final class OCRSecondaryButton: NSButton {
         applyStyle()
     }
 
-    /// 视图模式切换时动态换文案 / 图标（重算固有宽度，避免长文案被截断）
-    func update(title: String, symbol: String) {
+    /// 视图模式 / 翻译态切换时动态换文案、图标与激活高亮（重算固有宽度，避免长文案被截断）
+    func update(title: String, symbol: String, isActive: Bool = false) {
         labelText = title
+        self.isActive = isActive
         imagePosition = .imageLeading
         imageHugsTitle = true
         image = TBIcon.symbolImage(named: symbol, pointSize: max(10.5, fontSize - 0.5), weight: .medium, hierarchical: false)
@@ -1561,13 +1949,24 @@ private final class OCRSecondaryButton: NSButton {
 
     private func applyStyle() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let bg: NSColor = isPressed ? DesignTokens.fillPress : (isHot ? DesignTokens.fillHover : DesignTokens.fill)
+            let bg: NSColor
+            let border: NSColor
+            let fg: NSColor
+            if isActive {
+                bg = DesignTokens.accentSoft
+                border = DesignTokens.accent.withAlphaComponent(0.5)
+                fg = DesignTokens.accent
+            } else {
+                bg = isPressed ? DesignTokens.fillPress : (isHot ? DesignTokens.fillHover : DesignTokens.fill)
+                border = DesignTokens.stroke
+                fg = DesignTokens.label1
+            }
             layer?.backgroundColor = bg.cgColor
-            layer?.borderColor = DesignTokens.stroke.cgColor
-            contentTintColor = DesignTokens.label1
+            layer?.borderColor = border.cgColor
+            contentTintColor = fg
             attributedTitle = NSAttributedString(string: " \(labelText)", attributes: [
                 .font: NSFont.systemFont(ofSize: fontSize, weight: .medium),
-                .foregroundColor: DesignTokens.label1,
+                .foregroundColor: fg,
             ])
         }
     }

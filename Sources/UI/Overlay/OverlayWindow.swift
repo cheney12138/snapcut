@@ -221,9 +221,24 @@ final class OverlayWindow: NSWindow {
         overlayView.updateSmartVisionRects(rects)
     }
 
+    /// 二维码 / 二维条码识别回填
+    func updateSmartVisionBarcodes(_ rects: [CGRect]) {
+        overlayView.updateSmartVisionBarcodes(rects)
+    }
+
     /// 表格结构识别回填（单元格 / 行 / 列）
     func updateSmartVisionTables(_ tables: [DetectedVisualTable]) {
         overlayView.updateSmartVisionTables(tables)
+    }
+
+    /// 正交灰度图回填（供 AX 可见边界验真与表格网格分析复用）
+    func updateSmartOrthogonalGray(_ gray: OrthogonalGrayImage?) {
+        overlayView.updateSmartOrthogonalGray(gray)
+    }
+
+    func setMCPHintBanner(_ text: String?) {
+        overlayView.mcpHintBannerText = text
+        overlayView.needsDisplay = true
     }
 }
 
@@ -305,12 +320,28 @@ final class OverlayView: NSView {
     private var draggedEventCount = 0
     /// 空格按下（临时切「整体移动」）
     private var spacePressed = false
+    /// 像素测距模式（F6）：工具栏「像素测距」锁定态 或 编辑态按住 ⌃ 临时预览态
+    private var isRulerModeToggled = false
+    private var controlKeyHeldInEditor = false
+    private var shiftKeyHeldInEditor = false
+    private var currentRulerProbe: PixelRulerProbeResult?
+    private var rulerMouseDownStart: CGPoint?
+    private var rulerMouseDownProbe: PixelRulerProbeResult?
+    private var isRulerActive: Bool {
+        phase == .editing
+            && textField == nil
+            && !scrollMode
+            && recordingMode == .none
+            && (isRulerModeToggled || controlKeyHeldInEditor)
+    }
     /// 悬停中的手柄（绘制手柄高亮 + 光标反馈）
     private var hoverEdge: SelectionEdge?
 
     // MARK: 已画标注二次编辑（选中 / 悬停 / 原地改字）
     /// 编辑态当前选中的标注下标（nil = 未选中）
     private var selectedAnnotationIndex: Int?
+    /// 刚放完序号徽章时抑制就近大浮条弹出（防止遮挡继续连点放下一枚序号），主动点击序号后再恢复
+    private var suppressSelectionPillForSequence = false
     /// 悬停反馈：命中的标注下标与操控柄（决定光标与悬停虚线）
     private var hoveredAnnotationIndex: Int?
     private var hoveredAnnotationHandle: AnnotationHandle?
@@ -322,16 +353,21 @@ final class OverlayView: NSView {
     private var lastKnownTool: EditorSession.Tool = .none
     /// 取色复制格式（HEX → RGB → HSL，⇧C 轮换后落盘，下次沿用）
     private var colorCopyFormat: ColorCopyFormat = ColorCopyFormat.persisted
+    /// 取色历史本地缓存（进入遮罩时加载、取色时同步更新，避免每帧 mouseMoved 读磁盘）
+    private var recentColorHistory: [ColorHistoryEntry] = ColorHistoryStore.entries()
     /// 放大镜采样器（安装冻结帧时构建一次）
     private var frozenSampler: FrozenSampler?
     /// 光标本地坐标（放大镜跟随；Y 向下）
     private var cursorLocal: CGPoint = .zero
 
-    /// 智能框选：视觉探测缓存（文本行 / 识别区域，均为 AppKit 全局坐标 Y 向上）
+    /// 智能框选：视觉探测缓存（文本行 / 识别区域 / 二维码，均为 AppKit 全局坐标 Y 向上）
     private var smartTextLines: [CGRect] = []
     private var smartVisualRects: [CGRect] = []
+    private var smartBarcodes: [CGRect] = []
     /// 智能框选：视觉表格结构缓存（单元格 / 行 / 列，AppKit 全局坐标 Y 向上）
     private var smartVisualTables: [DetectedVisualTable] = []
+    /// 智能框选：1x 对比度保留灰度图缓存（AX 可见边界验真）
+    private var smartGrayImage: OrthogonalGrayImage?
     /// 智能框选：最近一次 AX 探测结果 + 防乱序代际
     private var smartProbeTask: Task<Void, Never>?
     private var smartProbeEpoch: UInt64 = 0
@@ -420,8 +456,12 @@ final class OverlayView: NSView {
     /// 关键：允许非激活窗口的首笔鼠标按下/拖拽直接进入框选流程（杜绝重启后首次 F1 必须拖 2–3 次才选中的根因）
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    /// 选区等待态由 MCP `request_user_capture` 注入的顶部人工框选提示文案
+    var mcpHintBannerText: String?
+
     /// 复用重置：彻底清空上一轮选区/编辑/滚动/悬停状态，避免销毁重建 4K OverlayWindow
     func resetForReuse() {
+        mcpHintBannerText = nil
         resetSmartSelectionState()
         standaloneZoomHudWork?.cancel()
         standaloneZoomHudWork = nil
@@ -453,13 +493,16 @@ final class OverlayView: NSView {
         editGesture = .none
         draggedEventCount = 0
         spacePressed = false
+        resetRulerState()
         hoverEdge = nil
         selectedAnnotationIndex = nil
+        suppressSelectionPillForSequence = false
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
         editingTextAnnotationIndex = nil
         stylePreviewSnapshot = nil
         lastKnownTool = .none
+        recentColorHistory = ColorHistoryStore.entries()
         frozenImage = nil
         frozenSampler = nil
         ignoreNextMouseUpAfterEarlyCommit = false
@@ -496,11 +539,13 @@ final class OverlayView: NSView {
         }
         // 新会话：清掉上一轮标注选中/悬停/改字状态
         selectedAnnotationIndex = nil
+        suppressSelectionPillForSequence = false
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
         editingTextAnnotationIndex = nil
         stylePreviewSnapshot = nil
         lastKnownTool = session.currentTool
+        resetRulerState()
         needsDisplay = true
     }
 
@@ -625,11 +670,13 @@ final class OverlayView: NSView {
     func exitEditorIfNeeded() {
         controller.setEditorCanvasInteractionActive(false)
         selectedAnnotationIndex = nil
+        suppressSelectionPillForSequence = false
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
         editingTextAnnotationIndex = nil
         stylePreviewSnapshot = nil
         lastKnownTool = .none
+        resetRulerState()
         if case .editing = phase {
             phase = .waitingForDrag
             needsDisplay = true
@@ -671,6 +718,7 @@ final class OverlayView: NSView {
     func installFrozenImage(_ image: CGImage) {
         frozenImage = image
         frozenSampler = nil
+        recentColorHistory = ColorHistoryStore.entries()
         needsDisplay = true
         Task.detached(priority: .userInitiated) { [weak self] in
             let sampler = FrozenSampler(image: image)
@@ -757,7 +805,11 @@ final class OverlayView: NSView {
         case .editing:
             updateHoverEdge(at: local)
             updateHoverAutoRedact(at: local)
-            updateAnnotationHover(at: local)
+            if isRulerActive {
+                updateRulerProbe(at: local)
+            } else {
+                updateAnnotationHover(at: local)
+            }
         default:
             break
         }
@@ -791,13 +843,18 @@ final class OverlayView: NSView {
         return AnnotationTextMetrics(width: width, ascent: ascent, descent: descent)
     }
 
-    /// 是否有「已选中标注」（工具栏据此在 `.none` 选择态也浮出颜色/线宽样式胶囊）
+    /// 是否有「已选中标注」（工具栏据此在选中态浮出样式胶囊）
     var hasSelectedAnnotation: Bool {
-        guard phase == .editing, editingTextAnnotationIndex == nil else { return false }
+        guard phase == .editing, textField == nil, editingTextAnnotationIndex == nil else { return false }
         return selectedAnnotationIndex != nil
     }
 
-    /// 当前选中标注的样式上下文（供工具栏二级浮岛呈献马赛克 / 聚光灯专属选项）
+    /// 是否允许弹出就近选中样式浮条（刚放完序号时暂时抑制，避免遮挡继续放下一枚序号）
+    var shouldShowSelectionPill: Bool {
+        hasSelectedAnnotation && !suppressSelectionPillForSequence
+    }
+
+    /// 当前选中标注的样式上下文（供浮条按「选中标注自身」呈献颜色/线宽/字号/马赛克/聚光灯选项）
     var selectedAnnotationStyleContext: ToolbarPanel.SelectionStyleContext? {
         guard phase == .editing,
               editingTextAnnotationIndex == nil,
@@ -805,28 +862,71 @@ final class OverlayView: NSView {
               let idx = selectedAnnotationIndex,
               session.store.annotations.indices.contains(idx) else { return nil }
         let annotation = session.store.annotations[idx]
+        let slot = ((annotation.colorIndex % AnnotationModel.palette.count) + AnnotationModel.palette.count)
+            % AnnotationModel.palette.count
+        var context = ToolbarPanel.SelectionStyleContext()
         switch annotation.shape {
+        case .text:
+            context.isText = true
+            context.colorIndex = slot
+            context.textFontSize = Self.nearestTextFontSize(to: annotation.fontSize)
         case .mosaic:
-            var context = ToolbarPanel.SelectionStyleContext()
             context.isMosaic = true
             context.redactStyle = annotation.redactStyle
+            context.strokeWidth = annotation.strokeWidth
             context.mosaicStrokeWidth = annotation.strokeWidth
-            return context
         case .spotlight:
-            var context = ToolbarPanel.SelectionStyleContext()
             context.isSpotlight = true
             context.spotlightCornerStyle = annotation.spotlightCornerStyle
             context.spotlightDimOpacity = annotation.spotlightDimOpacity
-            return context
-        default:
-            return nil
+        case .arrow, .rect, .ellipse, .highlight, .sequence, .ruler:
+            context.colorIndex = slot
+            context.strokeWidth = annotation.strokeWidth
+        }
+        return context
+    }
+
+    /// 统一标注本体命中助手：画图工具激活时实体块仅命中描边环（内部穿透以支持亮区/框内叠画）
+    private func hitTestExistingAnnotation(at annotPt: CGPoint, for tool: EditorSession.Tool) -> Int? {
+        guard let session = editorSession else { return nil }
+        return AnnotationEditorGeometry.hitTestBody(
+            at: annotPt,
+            in: session.store.annotations,
+            textMetricsProvider: { [self] in self.measuredTextMetrics(for: $0) },
+            solidShapesBorderOnly: tool != .none
+        )
+    }
+
+    /// 当前选中标注在 AppKit 全局坐标下的轴对齐包框（供属性/操作浮条就近定位）
+    var selectedAnnotationGlobalRect: CGRect? {
+        guard phase == .editing,
+              editingTextAnnotationIndex == nil,
+              let session = editorSession,
+              let idx = selectedAnnotationIndex,
+              session.store.annotations.indices.contains(idx) else { return nil }
+        let annotBox = annotationFrameRect(for: session.store.annotations[idx])
+        let localRect = CGRect(origin: annotationToLocal(annotBox.origin), size: annotBox.size)
+        return convertToGlobalRect(localRect)
+    }
+
+    /// 离开已有标注回到空白画布时恢复对应光标（`.none` 独立图恢复 `.openHand`，其余恢复 `.crosshair`）
+    private func restoreEditorEmptySpaceCursor() {
+        guard hoverEdge == nil, hoveredAutoRedactRect == nil else { return }
+        if isStandaloneImage, editorSession?.currentTool == EditorSession.Tool.none {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.crosshair.set()
         }
     }
 
-    /// `.none`（选择与移动态）下的悬停反馈：选中标注的操控柄 → `.crosshair`，本体 → `.openHand`
+    /// 全工具态悬停反馈：选中标注的操控柄 → `.crosshair`，任意已有标注本体 → `.openHand`
     private func updateAnnotationHover(at local: CGPoint) {
-        guard let session = editorSession,
-              session.currentTool == .none,
+        guard phase == .editing,
+              !scrollMode,
+              recordingMode == .none,
+              textField == nil,
+              editingTextAnnotationIndex == nil,
+              let session = editorSession,
               case .none = editGesture,
               hoverEdge == nil,
               hoveredAutoRedactRect == nil,
@@ -847,11 +947,7 @@ final class OverlayView: NSView {
             }
         }
         if nextHandle == nil,
-           let idx = AnnotationEditorGeometry.hitTestBody(
-                at: annotPt,
-                in: session.store.annotations,
-                textMetricsProvider: { [self] in self.measuredTextMetrics(for: $0) }
-           ) {
+           let idx = hitTestExistingAnnotation(at: annotPt, for: session.currentTool) {
             nextIndex = idx
             nextHandle = .body
         }
@@ -866,8 +962,7 @@ final class OverlayView: NSView {
                 NSCursor.crosshair.set()
             }
         } else if hadHover, hoverEdge == nil, hoveredAutoRedactRect == nil {
-            // 刚离开标注：只把光标恢复成准星，不碰「独立图内 openHand」等其它态
-            NSCursor.crosshair.set()
+            restoreEditorEmptySpaceCursor()
         }
         if changed { needsDisplay = true }
     }
@@ -876,7 +971,7 @@ final class OverlayView: NSView {
         guard hoveredAnnotationIndex != nil || hoveredAnnotationHandle != nil else { return }
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
-        if hoverEdge == nil, hoveredAutoRedactRect == nil { NSCursor.crosshair.set() }
+        restoreEditorEmptySpaceCursor()
         needsDisplay = true
     }
 
@@ -884,6 +979,7 @@ final class OverlayView: NSView {
     func dismissAnnotationSelectionIfNeeded() -> Bool {
         guard phase == .editing, selectedAnnotationIndex != nil else { return false }
         selectedAnnotationIndex = nil
+        suppressSelectionPillForSequence = false
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
         needsDisplay = true
@@ -897,6 +993,7 @@ final class OverlayView: NSView {
         guard let idx = selectedAnnotationIndex else { return }
         guard let session = editorSession, session.store.annotations.indices.contains(idx) else {
             selectedAnnotationIndex = nil
+            suppressSelectionPillForSequence = false
             hoveredAnnotationIndex = nil
             hoveredAnnotationHandle = nil
             needsDisplay = true
@@ -912,21 +1009,31 @@ final class OverlayView: NSView {
         guard tool != lastKnownTool else { return }
         lastKnownTool = tool
         clampAnnotationSelection()
+        if tool != .mosaic {
+            hoveredAutoRedactRect = nil
+        }
         if tool != .none {
             selectedAnnotationIndex = nil
+            suppressSelectionPillForSequence = false
             hoveredAnnotationIndex = nil
             hoveredAnnotationHandle = nil
             needsDisplay = true
             controller.refreshToolbar()
+        } else {
+            if hoveredAnnotationIndex == nil {
+                restoreEditorEmptySpaceCursor()
+            }
+            needsDisplay = true
         }
     }
 
-    /// 工具栏改颜色 / 线宽 / 打码风格 / 聚光灯形态与浓度 → 实时套到当前选中的标注（可单步 ⌘Z 撤销）
+    /// 工具栏改颜色 / 线宽 / 字号 / 打码风格 / 聚光灯形态与浓度 → 实时套到当前选中的标注（可单步 ⌘Z 撤销）
     /// - `commit == false`：滑杆拖动中的逐帧预览（不压撤销栈）
     /// - `commit == true`：颜色点选 / 胶囊切换 / 滑杆松手，整段拖动只占一步撤销
     func applyStyleChangeToSelectedAnnotation(
         colorIndex: Int? = nil,
         strokeWidth: CGFloat? = nil,
+        fontSize: Int? = nil,
         redactStyle: AnnotationModel.RedactStyle? = nil,
         spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle? = nil,
         spotlightDimOpacity: CGFloat? = nil,
@@ -941,6 +1048,7 @@ final class OverlayView: NSView {
         var updated = session.store.annotations[index]
         if let colorIndex { updated.colorIndex = colorIndex }
         if let strokeWidth { updated.strokeWidth = strokeWidth }
+        if let fontSize { updated.fontSize = CGFloat(fontSize) }
         if let redactStyle { updated.redactStyle = redactStyle }
         if let spotlightCornerStyle { updated.spotlightCornerStyle = spotlightCornerStyle }
         if let spotlightDimOpacity { updated.spotlightDimOpacity = spotlightDimOpacity }
@@ -965,6 +1073,7 @@ final class OverlayView: NSView {
                 at: index,
                 colorIndex: colorIndex,
                 strokeWidth: strokeWidth,
+                fontSize: fontSize.map { CGFloat($0) },
                 redactStyle: redactStyle,
                 spotlightCornerStyle: spotlightCornerStyle,
                 spotlightDimOpacity: spotlightDimOpacity
@@ -1008,8 +1117,8 @@ final class OverlayView: NSView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
     }
 
-    /// 编辑器画布顶部轻提示胶囊（1.6s 后自动收起，仅屏幕可见，绝不入导出图）
-    func showEditorToast(_ text: String) {
+    /// 编辑器画布顶部轻提示胶囊（默认 1.6s 后自动收起，仅屏幕可见，绝不入导出图）
+    func showEditorToast(_ text: String, duration: TimeInterval = 1.6) {
         editorToastWork?.cancel()
         editorToastText = text
         needsDisplay = true
@@ -1018,7 +1127,7 @@ final class OverlayView: NSView {
             self?.needsDisplay = true
         }
         editorToastWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     /// 编辑态：光标是否压在手柄上（决定光标形状 + 手柄高亮）
@@ -1242,7 +1351,9 @@ final class OverlayView: NSView {
         smartScrollAccumulator = 0
         smartTextLines = []
         smartVisualRects = []
+        smartBarcodes = []
         smartVisualTables = []
+        smartGrayImage = nil
         hoveredLocalRect = nil
         edgeFullScreenHover = false
         hoverMorphFromRect = nil
@@ -1262,9 +1373,21 @@ final class OverlayView: NSView {
         refreshSmartStackAfterVisionUpdate()
     }
 
+    /// 视觉探测回填：二维码 / 二维条码（光学验真）
+    func updateSmartVisionBarcodes(_ rects: [CGRect]) {
+        smartBarcodes = rects
+        refreshSmartStackAfterVisionUpdate()
+    }
+
     /// 视觉探测回填：表格结构（单元格 / 行 / 列）
     func updateSmartVisionTables(_ tables: [DetectedVisualTable]) {
         smartVisualTables = tables
+        refreshSmartStackAfterVisionUpdate()
+    }
+
+    /// 视觉探测回填：1x 对比度保留灰度图（AX 可见边界验真）
+    func updateSmartOrthogonalGray(_ gray: OrthogonalGrayImage?) {
+        smartGrayImage = gray
         refreshSmartStackAfterVisionUpdate()
     }
 
@@ -1276,16 +1399,18 @@ final class OverlayView: NSView {
         rebuildSmartStack(atGlobalPoint: global, screenFrame: frame, resetIndex: false)
     }
 
-    /// 用「当前缓存的文本行 + 识别区域 + 表格结构 + AX 控件 + 窗口」重算候选栈，并平滑变形到当前层级
+    /// 用「当前缓存的文本行 + 识别区域 + 二维码 + 表格结构 + AX 控件 + 窗口」重算候选栈，并平滑变形到当前层级
     private func rebuildSmartStack(atGlobalPoint global: CGPoint, screenFrame: CGRect, resetIndex: Bool) {
         let stack = SmartCandidateResolver.buildStack(
             atGlobalPoint: global,
             screenFrame: screenFrame,
             textLines: smartTextLines,
             visualRects: smartVisualRects,
+            barcodeRects: smartBarcodes,
             visualTables: smartVisualTables,
             axCandidates: latestAXCandidates,
-            windowCandidate: latestWindowCandidate
+            windowCandidate: latestWindowCandidate,
+            grayImage: smartGrayImage
         )
         let count = stack.candidates.count
         if resetIndex {
@@ -1415,10 +1540,21 @@ final class OverlayView: NSView {
                 )
             }
 
-        // ② 点已移出上一轮 AX 候选范围：立刻丢弃，绝不让过期控件框跟着光标跑
-        if !latestAXCandidates.isEmpty,
-           !latestAXCandidates.contains(where: { $0.rectGlobal.contains(global) }) {
-            latestAXCandidates = []
+        // ② 点已移出上一轮 AX 候选范围：立刻丢弃，绝不让过期控件框跟着光标跑；
+        // 若光标已离开上一轮的 AX 单元格（但仍落在外层 AXRow/AXTable 内），清掉旧 cell/row/column，
+        // 让缓存的 smartVisualTables 立即 0ms 切到新单元格，同时保留外层非表格单元候选待新 AX 回填。
+        if !latestAXCandidates.isEmpty {
+            if !latestAXCandidates.contains(where: { $0.rectGlobal.contains(global) }) {
+                latestAXCandidates = []
+            } else if latestAXCandidates.contains(where: { $0.kind == .tableCell }),
+                      !latestAXCandidates.contains(where: { $0.kind == .tableCell && $0.rectGlobal.contains(global) }) {
+                latestAXCandidates = latestAXCandidates.filter { candidate in
+                    candidate.kind != .tableCell
+                        && candidate.kind != .tableRow
+                        && candidate.kind != .tableColumn
+                        && candidate.rectGlobal.contains(global)
+                }
+            }
         }
 
         // ③ 文本行 / 识别区域 / 窗口都是已缓存结果：同步重算，0ms 出框
@@ -1437,9 +1573,25 @@ final class OverlayView: NSView {
         )
     }
 
-    /// Option 键：按住临时禁用智能框选（立刻清智能高亮，保留手动拖选），松开后重算悬停
+    /// Option 键：选区阶段按住临时禁用智能框选；编辑态按住 ⌃ 临时开启像素测距、⇧ 实时切换 pt/px
     override func flagsChanged(with event: NSEvent) {
         super.flagsChanged(with: event)
+        if phase == .editing, !scrollMode, recordingMode == .none, textField == nil {
+            let newCtrl = event.modifierFlags.contains(.control)
+            let newShift = event.modifierFlags.contains(.shift)
+            let wasActive = isRulerActive
+            controlKeyHeldInEditor = newCtrl
+            shiftKeyHeldInEditor = newShift
+            let nowActive = isRulerActive
+            if nowActive {
+                updateRulerProbe(at: cursorLocal)
+                needsDisplay = true
+            } else if wasActive {
+                currentRulerProbe = nil
+                needsDisplay = true
+            }
+            return
+        }
         guard phase == .waitingForDrag, !scrollMode, recordingMode == .none else { return }
         if event.modifierFlags.contains(.option) {
             smartProbeTask?.cancel()
@@ -1792,17 +1944,80 @@ final class OverlayView: NSView {
 
         let annotPt = localToAnnotation(point)
 
-        // 3.5) 双击已有 `.text` 标注 = 原地改字（.none / .text 工具；已有输入框时不抢）
+        // 3.2) 像素测距模式（F6）：单击直接定格吸附标尺，拖拽 ≥ 4pt 自动回落轴对齐手拉标尺
+        if isRulerActive {
+            rulerMouseDownStart = annotPt
+            rulerMouseDownProbe = currentRulerProbe
+            shiftKeyHeldInEditor = event.modifierFlags.contains(.shift)
+            return
+        }
+
+        // 3.5) 双击任意已有 `.text` 标注 = 原地改字（全工具态可用；已有输入框时不抢）
         if textField == nil,
-           session.currentTool == .none || session.currentTool == .text,
            event.clickCount >= 2,
-           let idx = AnnotationEditorGeometry.hitTestBody(
-                at: annotPt,
-                in: session.store.annotations,
-                textMetricsProvider: { [self] in self.measuredTextMetrics(for: $0) }
-           ),
+           let idx = hitTestExistingAnnotation(at: annotPt, for: session.currentTool),
            case .text = session.store.annotations[idx].shape {
             beginInlineReeditText(atIndex: idx)
+            return
+        }
+
+        // 3.6) 智能混合编辑：任意工具下（textField == nil）均可点选/拖动/缩放已有标注，点击空白立即顺滑画新标注
+        if textField == nil {
+            // 新的手势开始：丢掉上一轮可能残留的样式预览快照
+            stylePreviewSnapshot = nil
+            // ① 当前选中标注的操控柄优先（贴着角/端点的拖拽走缩放，不切走当前画笔）
+            if let sel = selectedAnnotationIndex, session.store.annotations.indices.contains(sel) {
+                let annot = session.store.annotations[sel]
+                if let handle = AnnotationEditorGeometry.hitTestHandle(
+                    at: annotPt, for: annot, textSize: measuredTextSize(for: annot)
+                ) {
+                    selectedAnnotationIndex = sel
+                    suppressSelectionPillForSequence = false
+                    editGesture = .editAnnotation(
+                        index: sel,
+                        handle: handle,
+                        startPoint: annotPt,
+                        initialAnnotation: annot,
+                        preMutationSnapshot: session.store.annotations
+                    )
+                    Log.event(.editor, "editor.annotation.handle", ["handle": "\(handle)"])
+                    needsDisplay = true
+                    controller.refreshToolbar()
+                    return
+                }
+            }
+            // ② 本体命中：单击选中（按住同一手势即可直接拖走，保留当前画笔激活态）
+            // 例外：`.mosaic` 工具下点中自动脱敏块仍走「单击取消该处脱敏」专属手势，与 pointingHand 光标提示一致
+            if let idx = hitTestExistingAnnotation(at: annotPt, for: session.currentTool),
+               !(session.currentTool == .mosaic && session.store.annotations[idx].isAutoRedacted) {
+                let annot = session.store.annotations[idx]
+                selectedAnnotationIndex = idx
+                hoveredAnnotationIndex = idx
+                hoveredAnnotationHandle = .body
+                suppressSelectionPillForSequence = false
+                editGesture = .editAnnotation(
+                    index: idx,
+                    handle: .body,
+                    startPoint: annotPt,
+                    initialAnnotation: annot,
+                    preMutationSnapshot: session.store.annotations
+                )
+                Log.event(.editor, "editor.annotation.select", ["index": "\(idx)", "shape": "\(annot.shape)"])
+                needsDisplay = true
+                controller.refreshToolbar()
+                return
+            }
+            // ③ 点击空白处：清选中后直接继续走下面工具分支，不吞掉这次点击/起拖
+            if selectedAnnotationIndex != nil {
+                selectedAnnotationIndex = nil
+                hoveredAnnotationIndex = nil
+                hoveredAnnotationHandle = nil
+                suppressSelectionPillForSequence = false
+                needsDisplay = true
+                controller.refreshToolbar()
+            }
+        } else if session.currentTool != .text {
+            commitTextFieldIfNeeded()
             return
         }
 
@@ -1818,6 +2033,9 @@ final class OverlayView: NSView {
                 strokeWidth: session.strokeWidth,
                 index: session.store.nextSequenceNumber()
             ))
+            selectedAnnotationIndex = session.store.annotations.count - 1
+            suppressSelectionPillForSequence = true
+            controller.refreshToolbar()
         case .arrow:
             pendingStartPoint = localToAnnotation(point)
             pendingAnnotation = AnnotationModel(
@@ -1871,63 +2089,8 @@ final class OverlayView: NSView {
         needsDisplay = true
     }
 
-    /// `.none` 工具态：操控柄 → 本体（单击选中 / 按住直接拖走）→ 空白（清选中 + 原有选区行为）
+    /// `.none` 工具态空白处手势（独立图双击缩放 / 拖动整体移动选区；操控柄与本体命中已在前置智能混合路由处理）
     private func handleSelectionToolMouseDown(at point: CGPoint, annotationPoint annotPt: CGPoint, clickCount: Int) {
-        guard let session = editorSession else { return }
-        // 新的手势开始：丢掉上一轮可能残留的样式预览快照
-        stylePreviewSnapshot = nil
-        // ① 当前选中标注的操控柄优先（贴着角的拖拽走缩放，不被当成本体平移）
-        if let sel = selectedAnnotationIndex, session.store.annotations.indices.contains(sel) {
-            let annot = session.store.annotations[sel]
-            if let handle = AnnotationEditorGeometry.hitTestHandle(
-                at: annotPt, for: annot, textSize: measuredTextSize(for: annot)
-            ) {
-                selectedAnnotationIndex = sel
-                editGesture = .editAnnotation(
-                    index: sel,
-                    handle: handle,
-                    startPoint: annotPt,
-                    initialAnnotation: annot,
-                    preMutationSnapshot: session.store.annotations
-                )
-                controller.setEditorCanvasInteractionActive(true)
-                Log.event(.editor, "editor.annotation.handle", ["handle": "\(handle)"])
-                needsDisplay = true
-                controller.refreshToolbar()
-                return
-            }
-        }
-        // ② 本体命中：单击选中（按住同一手势即可直接拖走）
-        if let idx = AnnotationEditorGeometry.hitTestBody(
-            at: annotPt,
-            in: session.store.annotations,
-            textMetricsProvider: { [self] in self.measuredTextMetrics(for: $0) }
-        ) {
-            let annot = session.store.annotations[idx]
-            selectedAnnotationIndex = idx
-            hoveredAnnotationIndex = idx
-            hoveredAnnotationHandle = .body
-            needsDisplay = true
-            editGesture = .editAnnotation(
-                index: idx,
-                handle: .body,
-                startPoint: annotPt,
-                initialAnnotation: annot,
-                preMutationSnapshot: session.store.annotations
-            )
-            controller.setEditorCanvasInteractionActive(true)
-            Log.event(.editor, "editor.annotation.select", ["index": "\(idx)", "shape": "\(annot.shape)"])
-            controller.refreshToolbar()
-            return
-        }
-        // ③ 空白处：清选中，保持原有行为（独立图双击缩放 / 拖动整体移动选区）
-        if selectedAnnotationIndex != nil {
-            selectedAnnotationIndex = nil
-            hoveredAnnotationIndex = nil
-            hoveredAnnotationHandle = nil
-            needsDisplay = true
-            controller.refreshToolbar()
-        }
         if isStandaloneImage && clickCount >= 2 {
             toggleStandaloneDoubleClickZoom(at: point)
             return
@@ -1975,6 +2138,9 @@ final class OverlayView: NSView {
             // 已画标注二次编辑：每帧用「按下快照 + 累计 delta」重算，幂等无漂移
             let annotPt = localToAnnotation(point)
             let delta = CGSize(width: annotPt.x - startPoint.x, height: annotPt.y - startPoint.y)
+            if hypot(delta.width, delta.height) > 2 {
+                controller.setEditorCanvasInteractionActive(true)
+            }
             let updated = AnnotationEditorGeometry.transformed(
                 initialAnnotation, handle: handle, delta: delta
             )
@@ -1983,6 +2149,26 @@ final class OverlayView: NSView {
             return
         case .none:
             break
+        }
+
+        // 像素测距拖拽回落（F6）：按下后位移 ≥ 4pt 自动转为轴对齐自由手拉标尺
+        if let start = rulerMouseDownStart, let session = editorSession {
+            let a = localToAnnotation(point)
+            if pendingAnnotation != nil || hypot(a.x - start.x, a.y - start.y) >= 4 {
+                let snapped = PixelRulerProbe.axisSnappedLine(from: start, to: a)
+                let showPx = NSEvent.modifierFlags.contains(.shift)
+                shiftKeyHeldInEditor = showPx
+                pendingStartPoint = snapped.from
+                pendingAnnotation = AnnotationModel(
+                    shape: .ruler(from: snapped.from, to: snapped.to),
+                    colorIndex: session.colorIndex,
+                    strokeWidth: 2,
+                    rulerShowPixels: showPx
+                )
+                controller.setEditorCanvasInteractionActive(true)
+                needsDisplay = true
+            }
+            return
         }
 
         guard var pending = pendingAnnotation else { return }
@@ -2091,13 +2277,18 @@ final class OverlayView: NSView {
         reclaimKeyboard()
     }
 
-    /// 取色：采样冻结帧光标处像素 → 写剪贴板（hex）→ 结束会话
-    /// 取色闭环：采样冻结帧光标处像素 → 按当前格式写剪贴板 → 音效 + 色卡轻提示 → 结束会话
-    private func copyColorUnderCursor() {
+    /// 取色闭环：采样冻结帧光标处像素 → 记录历史 → 按当前格式写剪贴板 → 音效 + 色卡轻提示 → 按需结束会话
+    private func copyColorUnderCursor(keepOverlayOpen: Bool = false) {
         guard let sampler = frozenSampler, let frozen = frozenImage else { return }
         let px = Int(cursorLocal.x / max(1, bounds.width) * CGFloat(frozen.width))
         let py = Int(cursorLocal.y / max(1, bounds.height) * CGFloat(frozen.height))
         guard let rgba = sampler.rgba(x: px, y: py) else { return }
+        let updatedStack = ColorHistoryStore.record(
+            r: UInt8(clamping: rgba.r),
+            g: UInt8(clamping: rgba.g),
+            b: UInt8(clamping: rgba.b)
+        )
+        recentColorHistory = updatedStack.entries
         let formatted = sampler.formatted(x: px, y: py, format: colorCopyFormat)
         let secondary = sampler.secondaryInfo(x: px, y: py, format: colorCopyFormat)
         _ = AppCoordinatorShared.deps?.clipboard.writeText(formatted)
@@ -2106,13 +2297,45 @@ final class OverlayView: NSView {
             "format": colorCopyFormat.rawValue,
             "value": formatted,
             "x": "\(px)", "y": "\(py)",
+            "continuous": "\(keepOverlayOpen)",
         ])
-        controller.perform(action: .cancel)
+        if keepOverlayOpen {
+            needsDisplay = true
+        } else {
+            controller.perform(action: .cancel)
+        }
         CaptureToast.showColorCopied(
             formatted: formatted,
             secondary: secondary,
             r: rgba.r, g: rgba.g, b: rgba.b
         )
+    }
+
+    /// 复刻选中标注（⌘D）；返回 true = 消费此次按键
+    @discardableResult
+    func duplicateSelectedAnnotationIfNeeded() -> Bool {
+        guard phase == .editing,
+              !scrollMode,
+              recordingMode == .none,
+              textField == nil,
+              editingTextAnnotationIndex == nil,
+              let session = editorSession,
+              let idx = selectedAnnotationIndex,
+              let newIdx = session.duplicateAnnotation(at: idx) else {
+            return false
+        }
+        selectedAnnotationIndex = newIdx
+        hoveredAnnotationIndex = newIdx
+        hoveredAnnotationHandle = .body
+        suppressSelectionPillForSequence = false
+        stylePreviewSnapshot = nil
+        controller.refreshToolbar()
+        needsDisplay = true
+        Log.event(.editor, "editor.annotation.duplicate", [
+            "from": "\(idx)",
+            "to": "\(newIdx)",
+        ])
+        return true
     }
 
     /// ⇧C：轮换取色格式（HEX → RGB → HSL）并落盘，不关遮罩（可直接接着取下一个颜色）
@@ -2136,15 +2359,16 @@ final class OverlayView: NSView {
         return true
     }
 
-    /// 删除选中标注（Delete / ⌦）；返回 true = 吃掉这次按键
+    /// 删除选中标注（Delete / ⌦ / 浮条删除按钮）；返回 true = 吃掉这次按键
     @discardableResult
-    private func deleteSelectedAnnotationIfNeeded() -> Bool {
+    func deleteSelectedAnnotationIfNeeded() -> Bool {
         guard let session = editorSession,
               let idx = selectedAnnotationIndex,
               session.store.remove(at: idx) else { return false }
         selectedAnnotationIndex = nil
         hoveredAnnotationIndex = nil
         hoveredAnnotationHandle = nil
+        suppressSelectionPillForSequence = false
         stylePreviewSnapshot = nil
         controller.refreshToolbar()
         needsDisplay = true
@@ -2186,6 +2410,7 @@ final class OverlayView: NSView {
             editGesture = .none
             pendingAnnotation = nil
             stylePreviewSnapshot = nil
+            controller.setEditorCanvasInteractionActive(false)
             controller.refreshToolbar()
             needsDisplay = true
             return
@@ -2201,6 +2426,35 @@ final class OverlayView: NSView {
             editGesture = .none
             pendingAnnotation = nil
             needsDisplay = true
+            return
+        }
+        if rulerMouseDownStart != nil {
+            let probe = rulerMouseDownProbe
+            rulerMouseDownStart = nil
+            rulerMouseDownProbe = nil
+            if pendingAnnotation != nil {
+                _ = finalizePendingAnnotation(at: point)
+                return
+            }
+            if let session = editorSession, let span = probe?.primary {
+                let showPx = NSEvent.modifierFlags.contains(.shift)
+                let ruler = AnnotationModel(
+                    shape: .ruler(from: span.from, to: span.to),
+                    colorIndex: session.colorIndex,
+                    strokeWidth: 2,
+                    rulerShowPixels: showPx
+                )
+                controller.addAnnotation(ruler)
+                selectedAnnotationIndex = session.store.annotations.count - 1
+                suppressSelectionPillForSequence = false
+                controller.refreshToolbar()
+                needsDisplay = true
+                Log.event(.editor, "editor.ruler.stamp", [
+                    "axis": span.axis.rawValue,
+                    "pt": "\(span.lengthPt)",
+                    "pxMode": "\(showPx)",
+                ])
+            }
             return
         }
         _ = finalizePendingAnnotation(at: point)
@@ -2224,6 +2478,17 @@ final class OverlayView: NSView {
         case .highlight(let from, _):
             if hypot(a.x - from.x, a.y - from.y) < 4 { pendingAnnotation = nil; needsDisplay = true; return false }
             final.shape = .highlight(from: from, to: a)
+        case .ruler(let from, _):
+            let start = pendingStartPoint ?? from
+            let snapped = PixelRulerProbe.axisSnappedLine(from: start, to: a)
+            if hypot(snapped.to.x - snapped.from.x, snapped.to.y - snapped.from.y) < 4 {
+                pendingAnnotation = nil
+                pendingStartPoint = nil
+                needsDisplay = true
+                return false
+            }
+            final.shape = .ruler(from: snapped.from, to: snapped.to)
+            final.rulerShowPixels = NSEvent.modifierFlags.contains(.shift)
         case .rect:
             let rect = rectFromPoints(pendingStartPoint ?? a, a)
             if rect.width < 3 || rect.height < 3 { pendingAnnotation = nil; needsDisplay = true; return false }
@@ -2264,8 +2529,11 @@ final class OverlayView: NSView {
             "shape": "\(final.shape)", "color": "\(final.color)",
         ])
         controller.addAnnotation(final)
+        selectedAnnotationIndex = session.store.annotations.count - 1
+        suppressSelectionPillForSequence = false
         pendingAnnotation = nil
         pendingStartPoint = nil
+        controller.refreshToolbar()
         needsDisplay = true
         return true
     }
@@ -2296,6 +2564,13 @@ final class OverlayView: NSView {
                 return
             }
             final.shape = .highlight(from: from, to: to)
+        case .ruler(let from, let to):
+            if hypot(to.x - from.x, to.y - from.y) < 4 {
+                Log.event(.editor, "editor.shape.flush.drop", [:])
+                cancelPendingLocal()
+                return
+            }
+            final.shape = .ruler(from: from, to: to)
         case .rect(let r), .mosaic(let r), .spotlight(let r):
             if r.width < 3 || r.height < 3 {
                 Log.event(.editor, "editor.shape.flush.drop", [:])
@@ -2340,6 +2615,13 @@ final class OverlayView: NSView {
 
     private func beginTextEditing(at annotationPoint: CGPoint, prefill: String = "") {
         commitTextFieldIfNeeded()
+        if editingTextAnnotationIndex == nil, selectedAnnotationIndex != nil {
+            selectedAnnotationIndex = nil
+            suppressSelectionPillForSequence = false
+            hoveredAnnotationIndex = nil
+            hoveredAnnotationHandle = nil
+            controller.refreshToolbar()
+        }
 
         let pointSize = CGFloat(editorSession?.textFontSize ?? OverlayView.textFontSizes[1])
         let localPoint = annotationToLocal(annotationPoint)
@@ -2389,6 +2671,7 @@ final class OverlayView: NSView {
         commitTextFieldIfNeeded()
         selectedAnnotationIndex = index
         editingTextAnnotationIndex = index
+        suppressSelectionPillForSequence = false
         // 工具栏同步该标注的样式：改字同时可换色 / 改字号
         let slot = ((annot.colorIndex % AnnotationModel.palette.count) + AnnotationModel.palette.count)
             % AnnotationModel.palette.count
@@ -2633,6 +2916,10 @@ final class OverlayView: NSView {
                 index: nil,
                 fontSize: CGFloat(session.textFontSize)
             ))
+            selectedAnnotationIndex = session.store.annotations.count - 1
+            suppressSelectionPillForSequence = false
+            controller.refreshToolbar()
+            needsDisplay = true
         }
         reclaimEditorFirstResponderAfterText()
     }
@@ -2655,6 +2942,7 @@ final class OverlayView: NSView {
         if trimmed.isEmpty {
             session.store.remove(at: index)
             selectedAnnotationIndex = nil
+            suppressSelectionPillForSequence = false
             Log.event(.editor, "editor.text.reedit.remove", ["index": "\(index)"])
         } else {
             var updated = original
@@ -2664,6 +2952,7 @@ final class OverlayView: NSView {
             // shape 保持原 `.text(anchor:)` 不变：锚点不漂移，改完字原位不位移
             session.store.replace(at: index, with: updated)
             selectedAnnotationIndex = index
+            suppressSelectionPillForSequence = false
             Log.event(.editor, "editor.text.reedit.commit", [
                 "index": "\(index)",
                 "chars": "\(text.count)",
@@ -2713,8 +3002,25 @@ final class OverlayView: NSView {
         }
         // 正在打字时把 ⌘A/⌘C/⌘V/⌘Z 留给文字输入框自己处理
         if textField != nil { return super.performKeyEquivalent(with: event) }
+        // 选区阶段 ⌥C 连续取色（macOS 下 ⌥C 输入字符为 ç，必须用 keyCode 判定）
+        let inSelectionPhase: Bool = {
+            switch phase {
+            case .waitingForDrag, .dragging: return true
+            default: return false
+            }
+        }()
+        if inSelectionPhase, !scrollMode, recordingMode == .none,
+           mods == .option, event.keyCode == UInt16(kVK_ANSI_C) {
+            copyColorUnderCursor(keepOverlayOpen: true)
+            return true
+        }
         guard event.modifierFlags.contains(.command) else {
             return super.performKeyEquivalent(with: event)
+        }
+        if phase == .editing, !scrollMode, recordingMode == .none,
+           mods == .command, event.keyCode == UInt16(kVK_ANSI_D),
+           duplicateSelectedAnnotationIfNeeded() {
+            return true
         }
         if Int(event.keyCode) == kVK_ANSI_S,
            event.modifierFlags.contains(.option) {
@@ -2725,6 +3031,13 @@ final class OverlayView: NSView {
                 controller.perform(action: .quickSave)
                 return true
             }
+        }
+        // 编辑态 ⌥⌘↵：弹出 AI 目标宿主与压图档位选单
+        if (Int(event.keyCode) == kVK_Return || Int(event.keyCode) == kVK_ANSI_KeypadEnter),
+           event.modifierFlags.intersection([.command, .option, .control, .shift]) == [.command, .option],
+           recordingMode == .none, !scrollMode, phase == .editing {
+            controller.presentAIContextMenu()
+            return true
         }
         if case .dragging = phase,
            EditorKeyRouter.matchHotkey(event) != nil,
@@ -2748,7 +3061,7 @@ final class OverlayView: NSView {
         guard phase == .waitingForDrag, !scrollMode, recordingMode == .none,
               let screen = hostScreen else { return false }
         guard let hotkey = EditorKeyRouter.matchHotkey(event),
-              hotkey == "ocr" || hotkey == "pin" else { return false }
+              hotkey == "ocr" || hotkey == "pin" || hotkey == "sendToAI" else { return false }
         // 悬停目标：屏幕四边 → 整屏；否则当前智能候选层（窗口候选才带 windowID）
         var targetRect: CGRect?
         var windowID: CGWindowID?
@@ -2761,8 +3074,10 @@ final class OverlayView: NSView {
         guard let targetRect else { return false }
         if hotkey == "ocr" {
             controller.performSmartDirectOCR(rect: targetRect, on: screen, windowID: windowID)
-        } else {
+        } else if hotkey == "pin" {
             controller.performSmartDirectPin(rect: targetRect, on: screen, windowID: windowID)
+        } else {
+            controller.performSmartDirectSendToAI(rect: targetRect, on: screen, windowID: windowID)
         }
         return true
     }
@@ -2805,14 +3120,26 @@ final class OverlayView: NSView {
             default: return false
             }
         }()
-        if Int(event.keyCode) == kVK_ANSI_C, inSelectionPhase,
-           !event.modifierFlags.contains(.command) {
-            // ⇧C = 轮换取色格式（HEX → RGB → HSL，不关遮罩）；裸 C = 复制光标处颜色
-            if event.modifierFlags.contains(.shift) {
+        if event.keyCode == UInt16(kVK_ANSI_C), inSelectionPhase, !scrollMode, recordingMode == .none {
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            // ⇧C = 轮换取色格式（HEX → RGB → HSL，不关遮罩）；⌥C = 连续取色不退场；裸 C = 复制并退场
+            // （macOS 下 ⌥C 产生字符 ç，必须按 keyCode 判定）
+            if mods == .shift {
                 cycleColorCopyFormat()
-            } else {
-                copyColorUnderCursor()
+                return
+            } else if mods == .option {
+                copyColorUnderCursor(keepOverlayOpen: true)
+                return
+            } else if mods.isEmpty {
+                copyColorUnderCursor(keepOverlayOpen: false)
+                return
             }
+        }
+        // 编辑态 ⌘D 复刻选中标注（兜底未走 performKeyEquivalent 的直达 keyDown）
+        if phase == .editing, !scrollMode, recordingMode == .none, textField == nil,
+           event.keyCode == UInt16(kVK_ANSI_D),
+           event.modifierFlags.intersection([.command, .option, .control, .shift]) == .command,
+           duplicateSelectedAnnotationIfNeeded() {
             return
         }
         // 智能框选态：↑ 向外扩一层 / ↓ 向内缩一层（单元格 → 行 → 列 → 整表 → 窗口），
@@ -2876,6 +3203,15 @@ final class OverlayView: NSView {
                 }
             }
         }
+        // 选中标注 + 无修饰 Delete/⌦：优先于自定义热键直删，全工具态 100% 可用
+        if phase == .editing, !scrollMode, recordingMode == .none,
+           textField == nil, editingTextAnnotationIndex == nil,
+           selectedAnnotationIndex != nil,
+           event.modifierFlags.intersection([.command, .option, .control]).isEmpty,
+           (Int(event.keyCode) == kVK_Delete || Int(event.keyCode) == kVK_ForwardDelete),
+           deleteSelectedAnnotationIfNeeded() {
+            return
+        }
         // 编辑器自定义热键（工具栏后半段 8 动作，settings.editorHotkeys）：
         // 匹配优先于下述系统语义（Return/Esc 先走文字输入态，S 滚动/⌘⌥S 快存
         // 等内置键序保留——自定义组合撞内置键时内置先行，设置页有冲突提示）。
@@ -2898,12 +3234,17 @@ final class OverlayView: NSView {
                 window?.makeFirstResponder(self)
                 return
             }
-            // 已选中标注：Esc 先只取消选中（不关截图），再按一次才取消整个会话
+            // 像素测距锁定态：Esc 先退测距模式（不关截图）
+            if exitRulerModeIfNeeded() { return }
+            // 已选中标注：Esc 先只取消选中（不关截图）
             if dismissAnnotationSelectionIfNeeded() { return }
+            // 有激活画图工具：Esc 先退回无工具纯移动态（方便整体挪选区），再按一次才退出截图
+            if controller.exitActiveDrawingToolIfNeeded() { return }
             controller.perform(action: .cancel)
         case kVK_Delete, kVK_ForwardDelete:
             // 选中标注 + Delete/⌦ = 删除该条（可 ⌘Z 恢复）
-            if deleteSelectedAnnotationIfNeeded() { return }
+            if phase == .editing, textField == nil, editingTextAnnotationIndex == nil,
+               deleteSelectedAnnotationIfNeeded() { return }
             super.keyDown(with: event)
         case kVK_Return, kVK_ANSI_KeypadEnter:
             if scrollMode {
@@ -2968,10 +3309,17 @@ final class OverlayView: NSView {
         redo: { [weak self] in self?.controller.redoAnnotation() },
         toggleVisibility: { [weak self] in self?.controller.toggleToolbarVisibility() },
         ocr: { [weak self] in self?.controller.toolbarAction(.ocr) },
+        translate: { [weak self] in self?.controller.toolbarAction(.translate) },
         pin: { [weak self] in self?.controller.toolbarAction(.pin) },
         save: { [weak self] in self?.controller.perform(action: .save) },
         done: { [weak self] in self?.controller.perform(action: .copy) },
-        cancel: { [weak self] in self?.controller.perform(action: .cancel) },
+        cancel: { [weak self] in
+            guard let self else { return }
+            if self.cancelActiveTextEditingIfNeeded() { return }
+            if self.dismissAnnotationSelectionIfNeeded() { return }
+            if self.controller.exitActiveDrawingToolIfNeeded() { return }
+            self.controller.perform(action: .cancel)
+        },
         scroll: { [weak self] in
             guard let self else { return }
             Log.event(.scroll, "scroll.keyReceived")
@@ -2982,6 +3330,9 @@ final class OverlayView: NSView {
         },
         recordGIF: { [weak self] in
             self?.controller.toolbarAction(.recordGIF)
+        },
+        sendToAI: { [weak self] in
+            self?.controller.toolbarAction(.sendToAI)
         },
         selectTool: { [weak self] tool in
             guard let self else { return }
@@ -3083,11 +3434,56 @@ final class OverlayView: NSView {
         switch phase {
         case .editing:
             drawEditor(ctx: ctx)
+            drawMCPHintBannerIfNeeded(ctx: ctx)
         default:
             drawSelection(ctx: ctx)
             drawSelectionOverlays(ctx: ctx)
             drawAccessibilityHintIfNeeded(ctx: ctx)
+            drawMCPHintBannerIfNeeded(ctx: ctx)
         }
+    }
+
+    /// MCP `request_user_capture` 人类在环顶部轻提示条（绝不静默偷截，明确告知用户 Agent 请求）
+    private func drawMCPHintBannerIfNeeded(ctx: CGContext) {
+        guard let raw = mcpHintBannerText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return }
+        let title = "AI 请求截图：\(raw)  ·  框选确认 / Esc 取消"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.96),
+        ]
+        let attributed = NSAttributedString(string: title, attributes: attrs)
+        let textSize = attributed.size()
+        let padH: CGFloat = 16
+        let padV: CGFloat = 8
+        let pillW = min(bounds.width - 40, ceil(textSize.width) + padH * 2)
+        let pillH = ceil(textSize.height) + padV * 2
+        let pillRect = CGRect(
+            x: (bounds.width - pillW) / 2,
+            y: 36,
+            width: pillW,
+            height: pillH
+        )
+
+        ctx.saveGState()
+        let path = CGPath(roundedRect: pillRect, cornerWidth: pillH / 2, cornerHeight: pillH / 2, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(srgbRed: 0.08, green: 0.10, blue: 0.14, alpha: 0.86).cgColor)
+        ctx.fillPath()
+
+        ctx.addPath(path)
+        ctx.setStrokeColor(DesignTokens.accent.withAlphaComponent(0.75).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let drawRect = CGRect(
+            x: pillRect.minX + padH,
+            y: pillRect.minY + (pillH - textSize.height) / 2,
+            width: pillRect.width - padH * 2,
+            height: textSize.height
+        )
+        attributed.draw(in: drawRect)
     }
 
     private func drawRecordingPreparing(ctx: CGContext) {
@@ -3219,17 +3615,31 @@ final class OverlayView: NSView {
         return false
     }
 
-    /// 悬停角标文案：保持极简，只显示尺寸（整屏 / 窗口带精简标识，不铺「区域 / 滚轮切层」等冗长提示污染视线）
+    /// 悬停角标文案：保持极简，只显示尺寸（整屏 / 窗口带精简标识，表格带取字快捷键提示，不铺「区域 / 滚轮切层」等冗长提示污染视线）
     private func hoverBadgeLabel(candidate: SmartSelectionCandidate?, rect: CGRect) -> String {
         let scale = hostScreen?.backingScaleFactor ?? 1
         let pxW = Int((rect.width * scale).rounded())
         let pxH = Int((rect.height * scale).rounded())
         if edgeFullScreenHover { return "全屏 · \(pxW) × \(pxH)" }
         guard let candidate else { return "" }
-        if Self.isWindowKind(candidate.kind), !candidate.ownerName.isEmpty {
-            return "\(candidate.ownerName) · \(pxW) × \(pxH)"
+        if candidate.isBarcode {
+            return "二维码 · \(pxW) × \(pxH)"
         }
-        return "\(pxW) × \(pxH)"
+        switch candidate.kind {
+        case .table, .tableRow, .tableColumn, .tableCell:
+            let ocrCombo = AppCoordinatorShared.coordinator?.settings.editorHotkey(for: "ocr") ?? "o"
+            let trimmedCombo = ocrCombo.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ocrKey = trimmedCombo.isEmpty ? "" : HotkeySpec.compactDisplay(trimmedCombo)
+            let kindLabel = candidate.kind.displayName
+            if ocrKey.isEmpty {
+                return "\(kindLabel) · \(pxW) × \(pxH)"
+            }
+            return "\(kindLabel) · \(pxW) × \(pxH) · \(ocrKey) 取字"
+        case .window where !candidate.ownerName.isEmpty:
+            return "\(candidate.ownerName) · \(pxW) × \(pxH)"
+        default:
+            return "\(pxW) × \(pxH)"
+        }
     }
 
     /// 选区阶段收尾：放大镜（独立方法，draw() 里在蒙层/选框之后调用）
@@ -3523,7 +3933,18 @@ final class OverlayView: NSView {
         ctx.saveGState()
         ctx.clip(to: editorRectLocal)
         ctx.translateBy(x: annotationOrigin.x, y: annotationOrigin.y)
-        CGRenderer.render(annotations: annotations, in: editorRectLocal.size, context: ctx, contextIsYDown: true)
+        CGRenderer.render(
+            annotations: annotations,
+            in: editorRectLocal.size,
+            context: ctx,
+            contextIsYDown: true,
+            scale: session.scale
+        )
+
+        // 3.4 像素测距实时辅助线（F6，仅屏幕预览，绝不入导出图）
+        if isRulerActive, !isDraggingBox, pendingAnnotation == nil {
+            drawLiveRulerPreview(in: ctx, session: session)
+        }
 
         // 3.5 自动脱敏视觉反馈（仅屏幕展示，绝不入导出图）：刚命中时的轻蓝闪框 + 悬停可点消虚线框
         if !flashedAutoRedactRects.isEmpty {
@@ -3615,6 +4036,445 @@ final class OverlayView: NSView {
         //    快捷键教学放设置面板与首次引导，不占编辑画布）
     }
 
+    // MARK: - 像素测距实时探测与预览（F6）
+
+    func toggleRulerMode() -> Bool {
+        guard phase == .editing, !scrollMode, recordingMode == .none else { return false }
+        isRulerModeToggled.toggle()
+        if isRulerModeToggled {
+            commitTextFieldIfNeeded()
+            selectedAnnotationIndex = nil
+            hoveredAnnotationIndex = nil
+            hoveredAnnotationHandle = nil
+            updateRulerProbe(at: cursorLocal)
+        } else if !controlKeyHeldInEditor {
+            currentRulerProbe = nil
+            rulerMouseDownStart = nil
+            rulerMouseDownProbe = nil
+        }
+        needsDisplay = true
+        return isRulerModeToggled
+    }
+
+    @discardableResult
+    func exitRulerModeIfNeeded() -> Bool {
+        guard isRulerModeToggled else { return false }
+        isRulerModeToggled = false
+        if !controlKeyHeldInEditor {
+            currentRulerProbe = nil
+        }
+        rulerMouseDownStart = nil
+        rulerMouseDownProbe = nil
+        controller.setRulerModeFromOverlay(false)
+        needsDisplay = true
+        return true
+    }
+
+    func rulerGrayImageDidBecomeReady() {
+        guard isRulerActive else { return }
+        updateRulerProbe(at: cursorLocal)
+        needsDisplay = true
+    }
+
+    private func resetRulerState() {
+        isRulerModeToggled = false
+        controlKeyHeldInEditor = false
+        shiftKeyHeldInEditor = false
+        currentRulerProbe = nil
+        rulerMouseDownStart = nil
+        rulerMouseDownProbe = nil
+    }
+
+    private func updateRulerProbe(at local: CGPoint) {
+        guard isRulerActive, editorRectLocal.contains(local) else {
+            if currentRulerProbe != nil {
+                currentRulerProbe = nil
+                needsDisplay = true
+            }
+            return
+        }
+        guard let scene = controller.currentEditorRulerScene() else {
+            return
+        }
+        let annotPt = localToAnnotation(local)
+        let next = PixelRulerProbe.probe(at: annotPt, in: scene)
+        if next != currentRulerProbe {
+            currentRulerProbe = next
+            needsDisplay = true
+        }
+    }
+
+    private func drawLiveRulerPreview(in ctx: CGContext, session: EditorSession) {
+        let showPx = shiftKeyHeldInEditor || NSEvent.modifierFlags.contains(.shift)
+        let accentLine = NSColor(srgbRed: 1.0, green: 59 / 255.0, blue: 48 / 255.0, alpha: 0.94)
+        let accentPill = NSColor(srgbRed: 1.0, green: 59 / 255.0, blue: 48 / 255.0, alpha: 0.96)
+        let darkGlassPrimary = NSColor(srgbRed: 28 / 255.0, green: 28 / 255.0, blue: 30 / 255.0, alpha: 0.84)
+        let darkGlassSecondary = NSColor(srgbRed: 28 / 255.0, green: 28 / 255.0, blue: 30 / 255.0, alpha: 0.80)
+        let canvasBounds = CGRect(origin: .zero, size: session.selectionGlobal.size)
+
+        guard let probe = currentRulerProbe else {
+            // 弱对比渐变底色未命中边缘：在光标处画克制十字准星提示可自由拖拽测距
+            guard editorRectLocal.contains(cursorLocal) else { return }
+            let pt = localToAnnotation(cursorLocal)
+            ctx.saveGState()
+            ctx.setStrokeColor(accentLine.withAlphaComponent(0.75).cgColor)
+            ctx.setLineWidth(1.0)
+            ctx.move(to: CGPoint(x: pt.x - 8, y: pt.y))
+            ctx.addLine(to: CGPoint(x: pt.x + 8, y: pt.y))
+            ctx.move(to: CGPoint(x: pt.x, y: pt.y - 8))
+            ctx.addLine(to: CGPoint(x: pt.x, y: pt.y + 8))
+            ctx.strokePath()
+            ctx.restoreGState()
+            return
+        }
+
+        // Mode A：锁定表格单元格或闭合 UI 容器外框（外置尺寸线 + 零遮挡双胶囊）
+        if let box = probe.lockedRect {
+            drawLockedBoxRulerPreview(
+                box: box,
+                primaryAxis: probe.primary.axis,
+                canvasBounds: canvasBounds,
+                scale: session.scale,
+                showPixels: showPx,
+                accentLine: accentLine,
+                accentPill: accentPill,
+                darkGlassPill: darkGlassPrimary,
+                in: ctx
+            )
+            return
+        }
+
+        // Mode B：自由间距探测（统一红线主轴 + 克制虚线辅轴 + 零碰撞胶囊）
+        let secondarySpan: PixelRulerSpan? = {
+            if let h = probe.horizontal, h != probe.primary { return h }
+            if let v = probe.vertical, v != probe.primary { return v }
+            return nil
+        }()
+
+        if let sec = secondarySpan {
+            drawAxisHairlineSpan(
+                sec,
+                color: accentLine.withAlphaComponent(0.32),
+                lineWidth: 0.75,
+                capHalf: 3.0,
+                dashed: true,
+                in: ctx
+            )
+        }
+
+        drawAxisHairlineSpan(
+            probe.primary,
+            color: accentLine,
+            lineWidth: 1.25,
+            capHalf: 5.0,
+            dashed: false,
+            in: ctx
+        )
+
+        let primaryLabel = AnnotationModel.formattedRulerLabel(
+            from: probe.primary.from,
+            to: probe.primary.to,
+            scale: session.scale,
+            showPixels: showPx
+        )
+        let primaryLayout = measureRulerPill(label: primaryLabel, fontSize: 11, padH: 6, padV: 2)
+        let primaryPillRect = offsetRulerPillRect(
+            for: probe.primary,
+            pillSize: primaryLayout.size,
+            horizontalOffset: 14,
+            verticalPad: 8,
+            in: canvasBounds
+        )
+        drawRulerPill(
+            label: primaryLabel,
+            layout: primaryLayout,
+            rect: primaryPillRect,
+            fillColor: accentPill,
+            strokeColor: NSColor.white.withAlphaComponent(0.90),
+            strokeWidth: 0.75,
+            in: ctx
+        )
+
+        if let sec = secondarySpan {
+            let secLabel = AnnotationModel.formattedRulerLabel(
+                from: sec.from,
+                to: sec.to,
+                scale: session.scale,
+                showPixels: showPx
+            )
+            let secLayout = measureRulerPill(label: secLabel, fontSize: 10, padH: 5, padV: 2)
+            let secPillRect = offsetRulerPillRect(
+                for: sec,
+                pillSize: secLayout.size,
+                horizontalOffset: 13,
+                verticalPad: 7,
+                in: canvasBounds
+            )
+            if !secPillRect.insetBy(dx: -6, dy: -6).intersects(primaryPillRect),
+               !secPillRect.insetBy(dx: -4, dy: -4).contains(probe.anchor) {
+                drawRulerPill(
+                    label: secLabel,
+                    layout: secLayout,
+                    rect: secPillRect,
+                    fillColor: darkGlassSecondary,
+                    strokeColor: NSColor.white.withAlphaComponent(0.22),
+                    strokeWidth: 0.5,
+                    in: ctx
+                )
+            }
+        }
+
+        // 锚点微圆点（4pt 直径，白底红边）
+        ctx.saveGState()
+        let dotRect = CGRect(x: probe.anchor.x - 2.0, y: probe.anchor.y - 2.0, width: 4.0, height: 4.0)
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fillEllipse(in: dotRect)
+        ctx.setStrokeColor(accentLine.cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokeEllipse(in: dotRect)
+        ctx.restoreGState()
+    }
+
+    private func drawLockedBoxRulerPreview(
+        box: CGRect,
+        primaryAxis: PixelRulerAxis,
+        canvasBounds: CGRect,
+        scale: CGFloat,
+        showPixels: Bool,
+        accentLine: NSColor,
+        accentPill: NSColor,
+        darkGlassPill: NSColor,
+        in ctx: CGContext
+    ) {
+        // 1. 轻透红底 + 1pt 精准内贴合框线
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(srgbRed: 1.0, green: 59 / 255.0, blue: 48 / 255.0, alpha: 0.045).cgColor)
+        ctx.fill(box)
+        ctx.setStrokeColor(accentLine.cgColor)
+        ctx.setLineWidth(1.0)
+        let strokeBox = (box.width >= 2 && box.height >= 2) ? box.insetBy(dx: 0.5, dy: 0.5) : box
+        ctx.stroke(strokeBox)
+        ctx.restoreGState()
+
+        let guideGap: CGFloat = 7
+        let tickHalf: CGFloat = 4
+        let isHorizontalPrimary = (primaryAxis == .horizontal)
+
+        // 2. 外置宽度标线与胶囊
+        let widthLabel = AnnotationModel.formattedRulerLabel(
+            from: CGPoint(x: box.minX, y: box.minY),
+            to: CGPoint(x: box.maxX, y: box.minY),
+            scale: scale,
+            showPixels: showPixels
+        )
+        let wLayout = measureRulerPill(label: widthLabel, fontSize: isHorizontalPrimary ? 11 : 10, padH: isHorizontalPrimary ? 6 : 5, padV: 2)
+        let topGuideY = box.minY - guideGap
+        let flipWidthBelow = (topGuideY - 22 < canvasBounds.minY + 4)
+            && (box.maxY + guideGap + wLayout.size.height + 12 <= canvasBounds.maxY - 4)
+        let rawWGuideY = flipWidthBelow ? (box.maxY + guideGap) : topGuideY
+        let wGuideY = min(max(rawWGuideY, canvasBounds.minY + 2), max(canvasBounds.minY + 2, canvasBounds.maxY - 2))
+
+        ctx.saveGState()
+        ctx.setStrokeColor(accentLine.cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.move(to: CGPoint(x: box.minX, y: wGuideY))
+        ctx.addLine(to: CGPoint(x: box.maxX, y: wGuideY))
+        ctx.move(to: CGPoint(x: box.minX, y: wGuideY - tickHalf))
+        ctx.addLine(to: CGPoint(x: box.minX, y: wGuideY + tickHalf))
+        ctx.move(to: CGPoint(x: box.maxX, y: wGuideY - tickHalf))
+        ctx.addLine(to: CGPoint(x: box.maxX, y: wGuideY + tickHalf))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let wPillOutward = max(11, wLayout.size.height * 0.5 + 5)
+        let wPillCenter = CGPoint(
+            x: box.midX,
+            y: flipWidthBelow ? (wGuideY + wPillOutward) : (wGuideY - wPillOutward)
+        )
+        let wPillRect = clampedPillRect(center: wPillCenter, size: wLayout.size, in: canvasBounds, margin: 4)
+
+        // 3. 外置高度标线与胶囊
+        let heightLabel = AnnotationModel.formattedRulerLabel(
+            from: CGPoint(x: box.minX, y: box.minY),
+            to: CGPoint(x: box.minX, y: box.maxY),
+            scale: scale,
+            showPixels: showPixels
+        )
+        let hLayout = measureRulerPill(label: heightLabel, fontSize: isHorizontalPrimary ? 10 : 11, padH: isHorizontalPrimary ? 5 : 6, padV: 2)
+        let rightGuideX = box.maxX + guideGap
+        let flipHeightLeft = (rightGuideX + hLayout.size.width + 14 > canvasBounds.maxX - 4)
+            && (box.minX - guideGap - hLayout.size.width - 14 >= canvasBounds.minX + 4)
+        let rawHGuideX = flipHeightLeft ? (box.minX - guideGap) : rightGuideX
+        let hGuideX = min(max(rawHGuideX, canvasBounds.minX + 2), max(canvasBounds.minX + 2, canvasBounds.maxX - 2))
+
+        ctx.saveGState()
+        ctx.setStrokeColor(accentLine.cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.move(to: CGPoint(x: hGuideX, y: box.minY))
+        ctx.addLine(to: CGPoint(x: hGuideX, y: box.maxY))
+        ctx.move(to: CGPoint(x: hGuideX - tickHalf, y: box.minY))
+        ctx.addLine(to: CGPoint(x: hGuideX + tickHalf, y: box.minY))
+        ctx.move(to: CGPoint(x: hGuideX - tickHalf, y: box.maxY))
+        ctx.addLine(to: CGPoint(x: hGuideX + tickHalf, y: box.maxY))
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let hPillOutward = hLayout.size.width * 0.5 + 6
+        let hPillCenter = CGPoint(
+            x: flipHeightLeft ? (hGuideX - hPillOutward) : (hGuideX + hPillOutward),
+            y: box.midY
+        )
+        var hPillRect = clampedPillRect(center: hPillCenter, size: hLayout.size, in: canvasBounds, margin: 4)
+        if wPillRect.insetBy(dx: -4, dy: -4).intersects(hPillRect) {
+            let nudgedY = flipWidthBelow
+                ? (wPillRect.minY - 4 - hLayout.size.height * 0.5)
+                : (wPillRect.maxY + 4 + hLayout.size.height * 0.5)
+            hPillRect = clampedPillRect(
+                center: CGPoint(x: hPillRect.midX, y: nudgedY),
+                size: hLayout.size,
+                in: canvasBounds,
+                margin: 4
+            )
+        }
+
+        drawRulerPill(
+            label: widthLabel,
+            layout: wLayout,
+            rect: wPillRect,
+            fillColor: isHorizontalPrimary ? accentPill : darkGlassPill,
+            strokeColor: isHorizontalPrimary ? NSColor.white.withAlphaComponent(0.90) : NSColor.white.withAlphaComponent(0.24),
+            strokeWidth: isHorizontalPrimary ? 0.75 : 0.5,
+            in: ctx
+        )
+        drawRulerPill(
+            label: heightLabel,
+            layout: hLayout,
+            rect: hPillRect,
+            fillColor: isHorizontalPrimary ? darkGlassPill : accentPill,
+            strokeColor: isHorizontalPrimary ? NSColor.white.withAlphaComponent(0.24) : NSColor.white.withAlphaComponent(0.90),
+            strokeWidth: isHorizontalPrimary ? 0.5 : 0.75,
+            in: ctx
+        )
+    }
+
+    private func drawAxisHairlineSpan(
+        _ span: PixelRulerSpan,
+        color: NSColor,
+        lineWidth: CGFloat,
+        capHalf: CGFloat,
+        dashed: Bool,
+        in ctx: CGContext
+    ) {
+        let isHorizontal = (span.axis == .horizontal)
+        let nx: CGFloat = isHorizontal ? 0 : 1
+        let ny: CGFloat = isHorizontal ? -1 : 0
+
+        ctx.saveGState()
+        ctx.setStrokeColor(color.cgColor)
+        ctx.setLineWidth(lineWidth)
+        if dashed {
+            ctx.setLineDash(phase: 0, lengths: [3, 2])
+        }
+        ctx.move(to: span.from)
+        ctx.addLine(to: span.to)
+        ctx.strokePath()
+        ctx.setLineDash(phase: 0, lengths: [])
+        ctx.move(to: CGPoint(x: span.from.x - nx * capHalf, y: span.from.y - ny * capHalf))
+        ctx.addLine(to: CGPoint(x: span.from.x + nx * capHalf, y: span.from.y + ny * capHalf))
+        ctx.move(to: CGPoint(x: span.to.x - nx * capHalf, y: span.to.y - ny * capHalf))
+        ctx.addLine(to: CGPoint(x: span.to.x + nx * capHalf, y: span.to.y + ny * capHalf))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private struct RulerPillLayout {
+        let size: CGSize
+        let textSize: CGSize
+        let padH: CGFloat
+        let attrs: [NSAttributedString.Key: Any]
+    }
+
+    private func measureRulerPill(label: String, fontSize: CGFloat, padH: CGFloat, padV: CGFloat) -> RulerPillLayout {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .semibold),
+            .foregroundColor: NSColor.white,
+        ]
+        let textSize = (label as NSString).size(withAttributes: attrs)
+        let pillW = ceil(textSize.width + padH * 2)
+        let pillH = ceil(textSize.height + padV * 2)
+        return RulerPillLayout(
+            size: CGSize(width: pillW, height: pillH),
+            textSize: textSize,
+            padH: padH,
+            attrs: attrs
+        )
+    }
+
+    private func offsetRulerPillRect(
+        for span: PixelRulerSpan,
+        pillSize: CGSize,
+        horizontalOffset: CGFloat,
+        verticalPad: CGFloat,
+        in canvasBounds: CGRect
+    ) -> CGRect {
+        let mid = CGPoint(x: (span.from.x + span.to.x) * 0.5, y: (span.from.y + span.to.y) * 0.5)
+        var center: CGPoint
+        if span.axis == .horizontal {
+            let upY = mid.y - horizontalOffset
+            let flipDown = (upY - pillSize.height * 0.5 < canvasBounds.minY + 4)
+                && (mid.y + horizontalOffset + pillSize.height * 0.5 <= canvasBounds.maxY - 4)
+            center = CGPoint(x: mid.x, y: flipDown ? (mid.y + horizontalOffset) : upY)
+        } else {
+            let rightOffset = pillSize.width * 0.5 + verticalPad
+            let flipLeft = (mid.x + rightOffset + pillSize.width * 0.5 > canvasBounds.maxX - 4)
+                && (mid.x - rightOffset - pillSize.width * 0.5 >= canvasBounds.minX + 4)
+            center = CGPoint(x: flipLeft ? (mid.x - rightOffset) : (mid.x + rightOffset), y: mid.y)
+        }
+        return clampedPillRect(center: center, size: pillSize, in: canvasBounds, margin: 4)
+    }
+
+    private func clampedPillRect(center: CGPoint, size: CGSize, in bounds: CGRect, margin: CGFloat) -> CGRect {
+        let minX = bounds.minX + size.width * 0.5 + margin
+        let maxX = max(minX, bounds.maxX - size.width * 0.5 - margin)
+        let minY = bounds.minY + size.height * 0.5 + margin
+        let maxY = max(minY, bounds.maxY - size.height * 0.5 - margin)
+        let cx = min(max(center.x, minX), maxX)
+        let cy = min(max(center.y, minY), maxY)
+        return CGRect(x: cx - size.width * 0.5, y: cy - size.height * 0.5, width: size.width, height: size.height)
+    }
+
+    private func drawRulerPill(
+        label: String,
+        layout: RulerPillLayout,
+        rect: CGRect,
+        fillColor: NSColor,
+        strokeColor: NSColor,
+        strokeWidth: CGFloat,
+        in ctx: CGContext
+    ) {
+        let radius = rect.height * 0.5
+        let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 1), blur: 3, color: NSColor.black.withAlphaComponent(0.24).cgColor)
+        ctx.setFillColor(fillColor.cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.setStrokeColor(strokeColor.cgColor)
+        ctx.setLineWidth(strokeWidth)
+        ctx.addPath(path)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        (label as NSString).draw(
+            at: CGPoint(x: rect.minX + layout.padH, y: rect.minY + (rect.height - layout.textSize.height) * 0.5),
+            withAttributes: layout.attrs
+        )
+    }
+
     // MARK: - 已画标注二次编辑（绘制）
 
     /// 标注轴对齐包框（文字用与 CGRenderer 同字体的实测尺寸，命中框 = 视觉像素）
@@ -3628,8 +4488,8 @@ final class OverlayView: NSView {
         let items = session.store.annotations
         let isReediting = editingTextAnnotationIndex != nil
 
-        // 悬停（非选中）：极克制浅蓝细虚线轮廓，提示「这里可点」
-        if session.currentTool == .none, !isReediting,
+        // 悬停（非选中）：全工具态极克制浅蓝细虚线轮廓，提示「这里可点」
+        if !isReediting, textField == nil,
            let hovered = hoveredAnnotationIndex, hovered != selectedAnnotationIndex,
            items.indices.contains(hovered) {
             drawAnnotationHoverOutline(for: items[hovered], ctx: ctx)
@@ -3654,7 +4514,7 @@ final class OverlayView: NSView {
         ctx.setLineWidth(1)
         ctx.setLineDash(phase: 0, lengths: [3, 3])
         switch annotation.shape {
-        case .arrow(let from, let to), .highlight(let from, let to):
+        case .arrow(let from, let to), .highlight(let from, let to), .ruler(let from, let to):
             // 线形标注沿走向描一条虚线，比斜向包围盒更读懂是「哪一条」
             ctx.move(to: from)
             ctx.addLine(to: to)
@@ -3671,8 +4531,8 @@ final class OverlayView: NSView {
 
     private func drawAnnotationSelectionFrame(for annotation: AnnotationModel, ctx: CGContext) {
         switch annotation.shape {
-        case .arrow, .highlight:
-            // 箭头/高亮不画多余方框，直接高亮两个端点操控柄
+        case .arrow, .highlight, .ruler:
+            // 箭头/高亮/标尺不画多余方框，直接高亮两个端点操控柄
             return
         default:
             break
@@ -3847,7 +4707,8 @@ final class OverlayView: NSView {
             screenPoints: screen.frame.size,
             globalOrigin: CGPoint(x: frame.minX, y: screen.frame.maxY),
             ctx: ctx,
-            format: colorCopyFormat
+            format: colorCopyFormat,
+            recentColors: recentColorHistory
         )
     }
 

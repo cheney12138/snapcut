@@ -27,9 +27,8 @@ import Vision
 struct VisionSmartDetector: SmartVisionDetecting {
     /// 视觉大块矩形参数：专攻网页/文档/图片里的**表格框与大块卡片**
     ///
-    /// 口径：宁可多吐几个候选（后面还有 AX 与领域层闸门），也不要漏掉那张
-    /// 用户真正想要的表格；但下限要够硬，避免图标碎片 / 单字笔画混进来。
-    private static let maxVisualObservations = 24
+    /// 口径：聚焦高置信、严格正交的规则矩形，避免不规则图形/斜边形干扰。
+    private static let maxVisualObservations = 20
     private static let visualRectMinWidth: CGFloat = 48
     private static let visualRectMinHeight: CGFloat = 32
 
@@ -89,7 +88,66 @@ struct VisionSmartDetector: SmartVisionDetecting {
         return rects
     }
 
+    /// 识别二维码 / 二维条码（光学验真，无边框白底二维码亦能精准命中）
+    func detectBarcodes(in image: CGImage, screenFrame: CGRect) async -> [CGRect] {
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return [] }
+        if Task.isCancelled { return [] }
+        let start = ContinuousClock.now
+        let normalizedBoxes = await runBarcodeDetection(image)
+        if Task.isCancelled { return [] }
+
+        var rects: [CGRect] = []
+        rects.reserveCapacity(normalizedBoxes.count)
+        for box in normalizedBoxes {
+            let global = Self.globalRect(fromNormalized: box, screenFrame: screenFrame)
+            guard !global.isNull, !global.isEmpty else { continue }
+            guard global.width >= 24, global.height >= 24 else { continue }
+
+            let side = min(global.width, global.height)
+            let pad = min(10, max(4, (side * 0.045).rounded()))
+            let padded = global.insetBy(dx: -pad, dy: -pad).intersection(screenFrame)
+            guard !padded.isNull, !padded.isEmpty else { continue }
+
+            let coversAll = padded.width >= screenFrame.width * 0.92
+                && padded.height >= screenFrame.height * 0.90
+            guard !coversAll else { continue }
+            rects.append(padded)
+        }
+
+        Log.event(.overlay, "smartVision.barcodes", [
+            "ms": Self.elapsedMs(since: start),
+            "n": "\(rects.count)",
+        ])
+        return rects
+    }
+
     // MARK: - 后台执行
+
+    /// 二维码 / 二维条码检测（仅 2D 矩阵码，返回 Vision 归一化框，Y 上）
+    private func runBarcodeDetection(_ image: CGImage) async -> [CGRect] {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                if Task.isCancelled {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let request = VNDetectBarcodesRequest()
+                request.symbologies = [.qr, .microQR, .aztec, .dataMatrix, .pdf417]
+                let handler = VNImageRequestHandler(cgImage: image, options: [:])
+                do {
+                    try handler.perform([request])
+                } catch {
+                    Log.error(.overlay, "smartVision.barcodes.fail", [
+                        "err": "\(error.localizedDescription)",
+                    ])
+                    continuation.resume(returning: [])
+                    return
+                }
+                let boxes = (request.results ?? []).map(\.boundingBox)
+                continuation.resume(returning: boxes)
+            }
+        }
+    }
 
     /// 文本行检测（返回 Vision 归一化框，Y 上）
     private func runTextRectangles(_ image: CGImage) async -> [CGRect] {
@@ -113,17 +171,18 @@ struct VisionSmartDetector: SmartVisionDetecting {
         }
     }
 
-    /// 规整矩形检测（返回 Vision 归一化框，Y 上）
+    /// 规整矩形检测（返回严格正交校验后的 Vision 归一化框，Y 上）
     private func runRectangleDetection(_ image: CGImage) async -> [CGRect] {
-        await withCheckedContinuation { continuation in
+        let imageAspect = image.height > 0 ? CGFloat(image.width) / CGFloat(image.height) : 1
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let request = VNDetectRectanglesRequest()
                 request.maximumObservations = Self.maxVisualObservations
-                request.minimumConfidence = 0.55
+                request.minimumConfidence = 0.72
                 request.minimumAspectRatio = 0.08
                 request.maximumAspectRatio = 1.0
                 request.minimumSize = 0.04
-                request.quadratureTolerance = 18
+                request.quadratureTolerance = 5
                 let handler = VNImageRequestHandler(cgImage: image, options: [:])
                 do {
                     try handler.perform([request])
@@ -134,233 +193,256 @@ struct VisionSmartDetector: SmartVisionDetecting {
                     continuation.resume(returning: [])
                     return
                 }
-                let boxes = (request.results ?? []).map(\.boundingBox)
+                let boxes = (request.results ?? [])
+                    .filter { Self.isAxisAlignedRectangle($0, imageAspect: imageAspect) }
+                    .map(\.boundingBox)
                 continuation.resume(returning: boxes)
             }
         }
     }
 
-    // MARK: - 视觉表格网格线切分
+    /// 四顶点严格正交校验：换算回等比例坐标后验证四边贴近水平/竖直轴（<= 2.5°）且面积占比 >= 0.94，
+    /// 彻底过滤倾斜平行四边形、梯形与不规则多边形。
+    private static func isAxisAlignedRectangle(_ obs: VNRectangleObservation, imageAspect: CGFloat) -> Bool {
+        guard imageAspect.isFinite, imageAspect > 0 else { return false }
+        let rawPoints = [obs.topLeft, obs.topRight, obs.bottomRight, obs.bottomLeft]
+        guard rawPoints.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return false }
 
-    /// 候选表格区域下限（逻辑点）：小于它的矩形是按钮/卡片/单行，不值得做网格线扫描
-    private static let tableRegionMinWidth: CGFloat = 160
-    private static let tableRegionMinHeight: CGFloat = 80
-    /// 一次最多扫几个区域（按面积降序）
-    private static let tableRegionCap = 8
+        let tl = CGPoint(x: obs.topLeft.x * imageAspect, y: obs.topLeft.y)
+        let tr = CGPoint(x: obs.topRight.x * imageAspect, y: obs.topRight.y)
+        let br = CGPoint(x: obs.bottomRight.x * imageAspect, y: obs.bottomRight.y)
+        let bl = CGPoint(x: obs.bottomLeft.x * imageAspect, y: obs.bottomLeft.y)
 
-    /// 灰度网格线解析参数
-    private static let lineEdgeDelta = 6
-    private static let horizontalCoverage = 0.58
-    private static let verticalCoverage = 0.50
-    private static let rowMergeGap: CGFloat = 18
-    private static let columnMergeGap: CGFloat = 28
-    private static let rowEdgeMargin = 16
-    private static let columnEdgeMargin = 24
-    private static let maxRowCount = 60
-    private static let maxColumnCount = 20
-    private static let minAverageRowHeight: CGFloat = 20
+        let slopeLimit: CGFloat = 0.044  // tan(2.5°) ≈ 0.04366
 
-    /// 从像素里直接切出表格网格（行 / 列 / 单元格）
+        let topDx = abs(tr.x - tl.x)
+        let topDy = abs(tr.y - tl.y)
+        guard topDx > 0, topDy <= topDx * slopeLimit else { return false }
+
+        let bottomDx = abs(br.x - bl.x)
+        let bottomDy = abs(br.y - bl.y)
+        guard bottomDx > 0, bottomDy <= bottomDx * slopeLimit else { return false }
+
+        let leftDx = abs(tl.x - bl.x)
+        let leftDy = abs(tl.y - bl.y)
+        guard leftDy > 0, leftDx <= leftDy * slopeLimit else { return false }
+
+        let rightDx = abs(tr.x - br.x)
+        let rightDy = abs(tr.y - br.y)
+        guard rightDy > 0, rightDx <= rightDy * slopeLimit else { return false }
+
+        let bbox = obs.boundingBox
+        guard bbox.width.isFinite, bbox.height.isFinite else { return false }
+        let bboxArea = (bbox.width * imageAspect) * bbox.height
+        guard bboxArea > 0 else { return false }
+
+        let shoelace =
+            (tl.x * tr.y - tr.x * tl.y) +
+            (tr.x * br.y - br.x * tr.y) +
+            (br.x * bl.y - bl.x * br.y) +
+            (bl.x * tl.y - tl.x * bl.y)
+        let quadArea = 0.5 * abs(shoelace)
+        return quadArea / bboxArea >= 0.94
+    }
+
+    // MARK: - 视觉表格网格线切分（全屏正交网格引擎）
+
+    /// 生成 1x 对比度保留灰度图（异步后台构建，供 AX 可见边界验真与表格网格分析共用）
+    func makeOrthogonalGrayImage(in image: CGImage, screenFrame: CGRect) async -> OrthogonalGrayImage? {
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return nil }
+        if Task.isCancelled { return nil }
+        let start = ContinuousClock.now
+        let gray: OrthogonalGrayImage? = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: Self.buildOrthogonalGrayImage(from: image, screenFrame: screenFrame))
+            }
+        }
+        if Task.isCancelled { return nil }
+        if let gray {
+            Log.event(.overlay, "smartVision.gray", [
+                "ms": Self.elapsedMs(since: start),
+                "w": "\(gray.width)",
+                "h": "\(gray.height)",
+            ])
+        }
+        return gray
+    }
+
+    /// 从整屏冻结帧中直接提取正交表格结构（行 / 列 / 单元格）
     ///
-    /// ## 为什么需要它
-    /// AX 树只在「能激活 + 授权成功」时才有表格语义；纯静态表格截图、Canvas 表格、
-    /// 没给辅助功能权限的网页大表格，AX 层什么都给不出。而表格在像素上就是一组
-    /// 浅灰分隔线构成的二维网格，直接读像素反而最稳。
-    ///
-    /// ## 做法
-    /// 1. 从候选矩形里挑出够大的几张（去重、最多 8 张）；
-    /// 2. 每张按「逻辑点 1x」重采样成 8-bit 灰度图（`#EAEAEA` 这类浅线也能拉开 ≥ 6 的台阶）；
-    /// 3. 扫横向线（行分隔线）/ 纵向线（列分隔线），合并相邻线、去掉贴边线；
-    /// 4. 有效性闸门（防把普通卡片当表格）→ 回推成 AppKit 全局矩形。
+    /// 不依赖 `candidateRects`，优先复用已算好的 1x 对比度保留灰度图，
+    /// 再交给领域层 `OrthogonalTableGridAnalyzer` 统一做横纵网格与文本行辅助推导。
     func detectVisualTables(
         in image: CGImage,
         screenFrame: CGRect,
-        candidateRects: [CGRect]
+        textLines: [CGRect],
+        candidateRects: [CGRect],
+        precomputedGray: OrthogonalGrayImage? = nil
     ) async -> [DetectedVisualTable] {
-        guard !candidateRects.isEmpty,
-            screenFrame.width > 0, screenFrame.height > 0 else { return [] }
-        let regions = Self.tableRegions(from: candidateRects, screenFrame: screenFrame)
-        guard !regions.isEmpty else { return [] }
-        let start = ContinuousClock.now
-        let tables = await runTableGridDetection(image, screenFrame: screenFrame, regions: regions)
+        guard screenFrame.width > 0, screenFrame.height > 0 else { return [] }
         if Task.isCancelled { return [] }
+        let start = ContinuousClock.now
+        let tables: [DetectedVisualTable] = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let gray = precomputedGray ?? Self.buildOrthogonalGrayImage(from: image, screenFrame: screenFrame) else {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let detected = OrthogonalTableGridAnalyzer.detectTables(
+                    in: gray,
+                    screenFrame: screenFrame,
+                    textLines: textLines
+                )
+                continuation.resume(returning: detected)
+            }
+        }
+        if Task.isCancelled { return [] }
+        let cellCount = tables.reduce(0) { $0 + $1.cellRects.count }
         Log.event(.overlay, "smartVision.tables", [
             "ms": Self.elapsedMs(since: start),
             "n": "\(tables.count)",
+            "cells": "\(cellCount)",
+            "reusedGray": precomputedGray != nil ? "1" : "0",
         ])
         return tables
     }
 
-    /// 挑候选区域：够大、按面积降序、去掉互相高度重叠的重复框（Vision 常对同一张表吐多个框）
-    private static func tableRegions(from candidateRects: [CGRect], screenFrame: CGRect) -> [CGRect] {
-        var eligible: [CGRect] = []
-        eligible.reserveCapacity(candidateRects.count)
-        for rect in candidateRects {
-            let clipped = rect.intersection(screenFrame)
-            guard !clipped.isNull,
-                  clipped.width >= tableRegionMinWidth,
-                  clipped.height >= tableRegionMinHeight else { continue }
-            eligible.append(clipped)
-        }
-        eligible.sort { lhs, rhs in
-            (lhs.width * lhs.height) > (rhs.width * rhs.height)
-        }
-
-        var picked: [CGRect] = []
-        for rect in eligible {
-            let duplicated = picked.contains { kept in
-                let overlap = kept.intersection(rect)
-                guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return false }
-                let smaller = min(kept.width * kept.height, rect.width * rect.height)
-                guard smaller > 0 else { return false }
-                // 大半落在已选区域内 ⇒ 同一张表的重复框
-                return overlap.width * overlap.height / smaller >= 0.7
-            }
-            guard !duplicated else { continue }
-            picked.append(rect)
-            if picked.count >= tableRegionCap { break }
-        }
-        return picked
-    }
-
-    // MARK: - 后台执行（网格线解析）
-
-    private func runTableGridDetection(
-        _ image: CGImage,
-        screenFrame: CGRect,
-        regions: [CGRect]
-    ) async -> [DetectedVisualTable] {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var tables: [DetectedVisualTable] = []
-                tables.reserveCapacity(regions.count)
-                for region in regions {
-                    if let table = Self.tableGrid(for: region, image: image, screenFrame: screenFrame) {
-                        tables.append(table)
-                    }
-                }
-                continuation.resume(returning: tables)
-            }
-        }
-    }
-
-    /// 单张候选区域的网格切分
-    ///
-    /// ## 坐标映射（Y 方向是唯一容易错的地方，按这段写）
-    /// - `rectGlobal` / `screenFrame`：AppKit 全局，原点主屏左下，**Y 向上**
-    /// - `CGImage` 像素：原点左上，**Y 向下**
-    /// - 像素偏移：`pxY = (screenFrame.maxY - rectGlobal.maxY) * sy`
-    ///   （屏幕顶到区域顶的距离就是 Y 向下的起点，**这一步就是翻转全部**）
-    /// - 灰度缓冲区第 0 行 = 区域顶部 = `rectGlobal.maxY`；所以 `[y0, y1]` 回推为
-    ///   `globalMinY = rectGlobal.maxY - y1`、`height = y1 - y0`，无需再翻
-    private static func tableGrid(
-        for region: CGRect,
-        image: CGImage,
+    /// 对比度保留灰度降采样：先以原图分辨率（超 3x 先 clamp 到 2x）渲染进 8-bit 灰度缓冲，
+    /// 再按逻辑像素块统计均值 `luma`、最小值 `minLuma` 与最大值 `maxLuma`，
+    /// 避免 Retina 2x 上 0.5pt / 1px 浅灰网格线被普通缩放插值冲淡。
+    private static func buildOrthogonalGrayImage(
+        from image: CGImage,
         screenFrame: CGRect
-    ) -> DetectedVisualTable? {
-        let sx = CGFloat(image.width) / screenFrame.width
-        let sy = CGFloat(image.height) / screenFrame.height
-        guard sx > 0, sy > 0 else { return nil }
+    ) -> OrthogonalGrayImage? {
+        let logicalW = Int(screenFrame.width.rounded())
+        let logicalH = Int(screenFrame.height.rounded())
+        guard logicalW > 8, logicalH > 8, image.width > 0, image.height > 0 else { return nil }
 
-        let pixelRect = CGRect(
-            x: (region.minX - screenFrame.minX) * sx,
-            y: (screenFrame.maxY - region.maxY) * sy,  // ← Y 反转：屏幕顶往下量
-            width: region.width * sx,
-            height: region.height * sy
-        ).integral.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        guard !pixelRect.isNull, pixelRect.width >= 4, pixelRect.height >= 4,
-            let cropped = image.cropping(to: pixelRect) else { return nil }
+        let useNativeSize = image.width <= logicalW * 3 && image.height <= logicalH * 3
+        let srcW = useNativeSize ? image.width : logicalW * 2
+        let srcH = useNativeSize ? image.height : logicalH * 2
 
-        // 渲染到 1x 逻辑分辨率灰度图：既快（比 Retina 少 4 倍像素）又自动抹平细线采样抖动
-        let width = Int(region.width.rounded())
-        let height = Int(region.height.rounded())
-        guard let raster = GrayRaster(width: width, height: height, image: cropped) else { return nil }
+        var srcBuffer = [UInt8](repeating: 255, count: srcW * srcH)
+        let drawn = srcBuffer.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(
+                data: raw.baseAddress,
+                width: srcW,
+                height: srcH,
+                bitsPerComponent: 8,
+                bytesPerRow: srcW,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGBitmapInfo(rawValue: 0).rawValue
+            ) else { return false }
+            if !useNativeSize {
+                context.interpolationQuality = .high
+            }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+            return true
+        }
+        guard drawn else { return nil }
 
-        // 1) 行分隔线（横向）
-        let rawRows = raster.horizontalLinePositions(edgeDelta: lineEdgeDelta,
-                                                    coverage: horizontalCoverage)
-        let rowLines = Self.mergedLines(rawRows, minGap: rowMergeGap)
-            .filter { $0 >= rowEdgeMargin && $0 <= height - rowEdgeMargin }
-        let rowSplits = [0] + rowLines + [height]
-
-        // 2) 列分隔线（纵向）
-        let rawColumns = raster.verticalLinePositions(edgeDelta: lineEdgeDelta,
-                                                     coverage: verticalCoverage)
-        let columnLines = Self.mergedLines(rawColumns, minGap: columnMergeGap)
-            .filter { $0 >= columnEdgeMargin && $0 <= width - columnEdgeMargin }
-        let colSplits = [0] + columnLines + [width]
-
-        // 3) 有效性闸门：至少 2 行，且「有竖线（真二维网格）」或「至少 3 行（无竖线表格）」
-        let rowCount = rowSplits.count - 1
-        let columnCount = colSplits.count - 1
-        guard rowCount >= 2 else { return nil }
-        guard colSplits.count >= 3 || rowSplits.count >= 4 else { return nil }
-        guard rowCount <= maxRowCount, columnCount <= maxColumnCount else { return nil }
-        guard CGFloat(height) / CGFloat(rowCount) >= minAverageRowHeight else { return nil }
-
-        // 4) 回推 AppKit 全局坐标（Y 向上）
-        func globalRect(x0: Int, x1: Int, y0: Int, y1: Int) -> CGRect {
-            CGRect(
-                x: region.minX + CGFloat(x0),
-                y: region.maxY - CGFloat(y1),  // ← 唯一翻转点：灰度 y 从区域顶往下
-                width: CGFloat(x1 - x0),
-                height: CGFloat(y1 - y0)
+        if srcW == logicalW && srcH == logicalH {
+            return OrthogonalGrayImage(
+                width: logicalW,
+                height: logicalH,
+                luma: srcBuffer,
+                minLuma: srcBuffer,
+                maxLuma: srcBuffer
             )
         }
 
-        var rowRects: [CGRect] = []
-        rowRects.reserveCapacity(rowCount)
-        for index in 0..<rowCount {
-            rowRects.append(globalRect(
-                x0: 0, x1: width, y0: rowSplits[index], y1: rowSplits[index + 1]
-            ))
-        }
+        let totalLogical = logicalW * logicalH
+        var luma = [UInt8](repeating: 0, count: totalLogical)
+        var minLuma = [UInt8](repeating: 0, count: totalLogical)
+        var maxLuma = [UInt8](repeating: 0, count: totalLogical)
 
-        var columnRects: [CGRect] = []
-        var cellRects: [CGRect] = []
-        if colSplits.count >= 3 {
-            columnRects.reserveCapacity(columnCount)
-            for index in 0..<columnCount {
-                columnRects.append(globalRect(
-                    x0: colSplits[index], x1: colSplits[index + 1], y0: 0, y1: height
-                ))
-            }
-            cellRects.reserveCapacity(rowCount * columnCount)
-            for rowIndex in 0..<rowCount {
-                for columnIndex in 0..<columnCount {
-                    cellRects.append(globalRect(
-                        x0: colSplits[columnIndex], x1: colSplits[columnIndex + 1],
-                        y0: rowSplits[rowIndex], y1: rowSplits[rowIndex + 1]
-                    ))
+        srcBuffer.withUnsafeBufferPointer { srcBuf in
+            luma.withUnsafeMutableBufferPointer { lumaBuf in
+                minLuma.withUnsafeMutableBufferPointer { minBuf in
+                    maxLuma.withUnsafeMutableBufferPointer { maxBuf in
+                        guard let srcPtr = srcBuf.baseAddress,
+                              let dstLuma = lumaBuf.baseAddress,
+                              let dstMin = minBuf.baseAddress,
+                              let dstMax = maxBuf.baseAddress else { return }
+
+                        if srcW == logicalW * 2 && srcH == logicalH * 2 {
+                            for ly in 0..<logicalH {
+                                let p0 = srcPtr + (ly * 2) * srcW
+                                let p1 = p0 + srcW
+                                let dstRow = ly * logicalW
+                                var sx = 0
+                                for lx in 0..<logicalW {
+                                    let a = p0[sx]
+                                    let b = p0[sx &+ 1]
+                                    let c = p1[sx]
+                                    let d = p1[sx &+ 1]
+                                    let minAB = a < b ? a : b
+                                    let maxAB = a > b ? a : b
+                                    let minCD = c < d ? c : d
+                                    let maxCD = c > d ? c : d
+                                    let dstIdx = dstRow &+ lx
+                                    dstLuma[dstIdx] = UInt8((Int(a) &+ Int(b) &+ Int(c) &+ Int(d)) >> 2)
+                                    dstMin[dstIdx] = minAB < minCD ? minAB : minCD
+                                    dstMax[dstIdx] = maxAB > maxCD ? maxAB : maxCD
+                                    sx &+= 2
+                                }
+                            }
+                        } else {
+                            var sx0s = [Int](repeating: 0, count: logicalW)
+                            var sx1s = [Int](repeating: 0, count: logicalW)
+                            for lx in 0..<logicalW {
+                                let sx0 = min(srcW - 1, (lx * srcW) / logicalW)
+                                let sx1 = max(sx0 + 1, min(srcW, ((lx + 1) * srcW) / logicalW))
+                                sx0s[lx] = sx0
+                                sx1s[lx] = sx1
+                            }
+
+                            sx0s.withUnsafeBufferPointer { sx0Buf in
+                                sx1s.withUnsafeBufferPointer { sx1Buf in
+                                    guard let sx0Ptr = sx0Buf.baseAddress,
+                                          let sx1Ptr = sx1Buf.baseAddress else { return }
+                                    for ly in 0..<logicalH {
+                                        let sy0 = min(srcH - 1, (ly * srcH) / logicalH)
+                                        let sy1 = max(sy0 + 1, min(srcH, ((ly + 1) * srcH) / logicalH))
+                                        let dstRow = ly * logicalW
+                                        for lx in 0..<logicalW {
+                                            let sx0 = sx0Ptr[lx]
+                                            let sx1 = sx1Ptr[lx]
+                                            var sum = 0
+                                            var minVal: UInt8 = 255
+                                            var maxVal: UInt8 = 0
+                                            var count = 0
+                                            for sy in sy0..<sy1 {
+                                                let rowPtr = srcPtr + sy * srcW
+                                                for sx in sx0..<sx1 {
+                                                    let v = rowPtr[sx]
+                                                    sum &+= Int(v)
+                                                    if v < minVal { minVal = v }
+                                                    if v > maxVal { maxVal = v }
+                                                    count &+= 1
+                                                }
+                                            }
+                                            let dstIdx = dstRow &+ lx
+                                            dstLuma[dstIdx] = UInt8(sum / count)
+                                            dstMin[dstIdx] = minVal
+                                            dstMax[dstIdx] = maxVal
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        return DetectedVisualTable(
-            tableRect: region,
-            rowRects: rowRects,
-            columnRects: columnRects,
-            cellRects: cellRects
+        return OrthogonalGrayImage(
+            width: logicalW,
+            height: logicalH,
+            luma: luma,
+            minLuma: minLuma,
+            maxLuma: maxLuma
         )
-    }
-
-    /// 相邻候选线合并为其中心（扫描时同一条粗线会命中好几行像素）
-    private static func mergedLines(_ raw: [Int], minGap: CGFloat) -> [Int] {
-        guard let first = raw.first else { return [] }
-        var merged: [Int] = []
-        var groupStart = first
-        var groupLast = first
-        for value in raw.dropFirst() {
-            if CGFloat(value - groupLast) < minGap {
-                groupLast = value
-            } else {
-                merged.append((groupStart + groupLast) / 2)
-                groupStart = value
-                groupLast = value
-            }
-        }
-        merged.append((groupStart + groupLast) / 2)
-        return merged
     }
 
     // MARK: - 坐标换算
@@ -385,118 +467,5 @@ struct VisionSmartDetector: SmartVisionDetecting {
         let (seconds, attoseconds) = (ContinuousClock.now - start).components
         let ms = Double(seconds) * 1000 + Double(attoseconds) / 1e15
         return String(format: "%.0f", ms)
-    }
-}
-
-// MARK: - 灰度光栅（网格线解析用）
-
-/// 1x 逻辑分辨率的 8-bit 灰度缓冲，只在后台队列里短暂存活。
-///
-/// 行序实测口径（不要凭印象改）：`CGBitmapContext` 用恒等 CTM + `CGContext.draw(image:)`
-/// 画进去后，缓冲区第 0 行就是图像的**最上面一行**，因此 `y = 0` 对应区域顶部。
-private struct GrayRaster {
-    /// 横/纵扫描时两端各留的内边距（逻辑点）：贴边的圆角/阴影会被当成线
-    private static let scanPad = 4
-
-    let width: Int
-    let height: Int
-    private let pixels: [UInt8]
-
-    init?(width: Int, height: Int, image: CGImage) {
-        guard width > 4, height > 4 else { return nil }
-        var buffer = [UInt8](repeating: 255, count: width * height)
-        let drawn = buffer.withUnsafeMutableBytes { raw -> Bool in
-            guard let context = CGContext(
-                data: raw.baseAddress,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: width,
-                space: CGColorSpaceCreateDeviceGray(),
-                bitmapInfo: CGBitmapInfo(rawValue: 0).rawValue
-            ) else { return false }
-            // 缩小要用高质量插值，否则 Retina 上的 1px 浅灰线会被最近邻采样直接丢掉
-            context.interpolationQuality = .high
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard drawn else { return nil }
-        self.width = width
-        self.height = height
-        self.pixels = buffer
-    }
-
-    @inline(__always)
-    private func level(_ x: Int, _ y: Int) -> Int {
-        Int(pixels[y * width + x])
-    }
-
-    /// 横线候选（行分隔线）的 y 集合，升序；`coverage` = 该行上需满足边判据的横向像素占比
-    ///
-    /// 判据 1 抓「细网格线」：本行亮度明显偏离上下两行的均值
-    /// （`#EAEAEA` 压在白底上只有 ~21 的台阶，采样到 1x 后仍剩 ≥ 6，能稳定抓到）；
-    /// 判据 2 抓「底色切换」：表头灰底→正文白底、斑马纹行交替，
-    /// 两侧颜色不同而中间行介于两者之间。
-    func horizontalLinePositions(edgeDelta: Int, coverage: Double) -> [Int] {
-        let padX = min(Self.scanPad, max(0, width / 4))
-        guard height > 2, width > 2 * padX + 1 else { return [] }
-        var hits: [Int] = []
-        for y in 1..<(height - 1) {
-            var matched = 0
-            var total = 0
-            var x = padX
-            while x < width - padX {
-                total += 1
-                if Self.isHorizontalEdge(
-                    center: level(x, y),
-                    up: level(x, y - 1),
-                    down: level(x, y + 1),
-                    edgeDelta: edgeDelta
-                ) {
-                    matched += 1
-                }
-                x += 1
-            }
-            guard total > 0 else { continue }
-            if Double(matched) / Double(total) >= coverage { hits.append(y) }
-        }
-        return hits
-    }
-
-    /// 竖线候选（列分隔线）的 x 集合，升序；50% 覆盖率就够稳（文字偶尔压线不影响）
-    func verticalLinePositions(edgeDelta: Int, coverage: Double) -> [Int] {
-        let padY = min(Self.scanPad, max(0, height / 4))
-        guard width > 2, height > 2 * padY + 1 else { return [] }
-        var hits: [Int] = []
-        for x in 1..<(width - 1) {
-            var matched = 0
-            var total = 0
-            var y = padY
-            while y < height - padY {
-                let center = level(x, y)
-                let left = level(x - 1, y)
-                let right = level(x + 1, y)
-                total += 1
-                if abs(center - (left + right) / 2) >= edgeDelta || abs(right - left) >= edgeDelta {
-                    matched += 1
-                }
-                y += 1
-            }
-            guard total > 0 else { continue }
-            if Double(matched) / Double(total) >= coverage { hits.append(x) }
-        }
-        return hits
-    }
-
-    private static func isHorizontalEdge(
-        center: Int,
-        up: Int,
-        down: Int,
-        edgeDelta: Int
-    ) -> Bool {
-        if abs(center - (up + down) / 2) >= edgeDelta { return true }
-        return abs(down - up) >= edgeDelta
-            && abs(center - up) <= edgeDelta
-            && abs(down - center) <= edgeDelta
     }
 }

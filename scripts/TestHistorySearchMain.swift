@@ -32,6 +32,7 @@ struct TestHistorySearchMain {
             try test13EdgeCases()
             try test14ExpiredRecordIDsByDays()
             try test15AutoCleanDaysConfigCompat()
+            try test16SourceBundleIDCompatAndFilter()
             print("[TestHistorySearch] ALL PASS ✅")
         } catch {
             print("[TestHistorySearch] FAILED ❌: \(error)")
@@ -607,6 +608,71 @@ struct TestHistorySearchMain {
             coordinator.contains("func applyHistoryAutoCleanSettings() -> Int"),
             "AppCoordinator 提供档位同步 + 即时清理入口"
         )
+    }
+
+    // MARK: - 场景 16：sourceBundleID Codable 兼容与过滤
+
+    static func test16SourceBundleIDCompatAndFilter() throws {
+        print("[TestHistorySearch] 场景16: sourceBundleID Codable 向后兼容与精准/子串过滤")
+
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let withBundle = HistoryRecord(
+            id: "xcode-rec",
+            createdAt: base.addingTimeInterval(30),
+            width: 1200,
+            height: 800,
+            sourceApp: "Xcode",
+            sourceBundleID: "com.apple.dt.Xcode",
+            ocrText: "build succeeded"
+        )
+
+        // 1) Codable 往返保留 sourceBundleID；旧数据缺省时解码为 nil
+        let encoded = try JSONEncoder().encode(withBundle)
+        let decodedWithBundle = try JSONDecoder().decode(HistoryRecord.self, from: encoded)
+        try expectEqual(decodedWithBundle.sourceBundleID, "com.apple.dt.Xcode", "sourceBundleID 往返保留")
+
+        guard var jsonObj = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+            throw Failure.message("编码结果不是 JSON 对象")
+        }
+        jsonObj.removeValue(forKey: "sourceBundleID")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObj)
+        let decodedWithoutBundle = try JSONDecoder().decode(HistoryRecord.self, from: legacyData)
+        try expectTrue(decodedWithoutBundle.sourceBundleID == nil, "缺 sourceBundleID 字段时解码为 nil")
+        try expectEqual(decodedWithoutBundle.sourceApp, "Xcode", "缺失 sourceBundleID 不影响其它字段")
+
+        // 2) 过滤：exact criteria.sourceApp 匹配与 @bundle 子串匹配
+        let records = [
+            withBundle,
+            HistoryRecord(
+                id: "xcode-beta",
+                createdAt: base.addingTimeInterval(20),
+                width: 1200,
+                height: 800,
+                sourceApp: "Xcode Beta",
+                sourceBundleID: "com.apple.dt.Xcode.beta",
+                ocrText: "beta build"
+            ),
+            HistoryRecord(
+                id: "chrome-rec",
+                createdAt: base.addingTimeInterval(10),
+                width: 1200,
+                height: 800,
+                sourceApp: "Google Chrome",
+                sourceBundleID: "com.google.Chrome",
+                ocrText: "tab loaded"
+            ),
+        ]
+
+        let exactBundle = self.ids(
+            HistorySearch.filter(records, criteria: HistoryFilterCriteria(sourceApp: "COM.APPLE.DT.XCODE"))
+        )
+        try expectEqual(exactBundle, ["xcode-rec"], "criteria.sourceApp 应精确匹配 sourceBundleID（大小写不敏感，不吞 beta）")
+
+        let atBundleSubstr = self.ids(HistorySearch.filter(records, query: "@google.chrome"))
+        try expectEqual(atBundleSubstr, ["chrome-rec"], "@bundle 子串应命中 sourceBundleID")
+
+        let atAppleDt = self.ids(HistorySearch.filter(records, query: "@apple.dt"))
+        try expectEqual(atAppleDt, ["xcode-rec", "xcode-beta"], "@apple.dt 命中所有匹配 bundle ID 的条目")
     }
 
     // MARK: - 构造与断言工具

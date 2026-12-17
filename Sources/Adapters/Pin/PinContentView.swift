@@ -82,6 +82,9 @@ final class PinContentView: NSView {
         liveTextHost.onCopyCompleted = { [weak self] in
             self?.controller?.showHUD("已复制文字")
         }
+        liveTextHost.onShowHUD = { [weak self] message in
+            self?.controller?.showHUD(message)
+        }
         liveTextHost.onRequestExit = { [weak self] in
             self?.controller?.setLiveTextActive(false)
         }
@@ -249,6 +252,18 @@ final class PinContentView: NSView {
     @discardableResult
     func copySelectedLiveText() -> Bool {
         liveTextHost.copySelectedText()
+    }
+
+    /// 实况文本划词态下是否有非空选区
+    var hasSelectedLiveText: Bool {
+        isLiveTextActive
+            && liveTextHost.hasSelection
+            && !liveTextHost.selectedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 离线翻译当前实况文本选区
+    func translateSelectedLiveText() {
+        liveTextHost.translateSelectedText()
     }
 
     func selectAllLiveText() {
@@ -557,6 +572,9 @@ final class PinContentView: NSView {
     override func keyDown(with event: NSEvent) {
         let keyCode = Int(event.keyCode)
         if keyCode == kVK_Escape { // Esc（仅窗口为 key 时事件才会到达这里）
+            if liveTextHost.dismissTranslateBubbleIfVisible() {
+                return
+            }
             // 划词态先退划词（不关窗），再按一次才关贴图
             if isLiveTextActive {
                 controller?.setLiveTextActive(false)
@@ -566,6 +584,19 @@ final class PinContentView: NSView {
             return
         }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if matchesSendToAIHotkey(keyCode: keyCode, mods: mods) {
+            controller?.sendToAI()
+            return
+        }
+        let isL = keyCode == kVK_ANSI_L || event.charactersIgnoringModifiers?.lowercased() == "l"
+        if mods == .command, isL {
+            if hasSelectedLiveText {
+                liveTextHost.translateSelectedText()
+            } else {
+                controller?.openStructuredOCRPanel(autoTranslate: true)
+            }
+            return
+        }
         let isW = keyCode == kVK_ANSI_W || event.charactersIgnoringModifiers?.lowercased() == "w"
         if mods == .command, isW {
             controller?.close()
@@ -604,6 +635,25 @@ final class PinContentView: NSView {
         super.keyDown(with: event)
     }
 
+    private func resolvedSendToAIHotkey() -> (raw: String, spec: HotkeySpec?) {
+        let raw = (AppCoordinatorShared.coordinator?.settings.editorHotkey(for: "sendToAI") ?? "cmd+return")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let spec = raw.isEmpty ? nil : HotkeySpec.parse(raw, allowBare: false)
+        return (raw, spec)
+    }
+
+    private func matchesSendToAIHotkey(keyCode: Int, mods: NSEvent.ModifierFlags) -> Bool {
+        let (raw, spec) = resolvedSendToAIHotkey()
+        guard !raw.isEmpty else { return false }
+        if let spec {
+            let targetMods = EditorKeyRouter.nsEventFlags(spec.modifiers)
+            guard mods == targetMods else { return false }
+            return UInt32(keyCode) == spec.keyCode
+                || (Int(spec.keyCode) == kVK_Return && keyCode == kVK_ANSI_KeypadEnter)
+        }
+        return mods == .command && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
+    }
+
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -621,11 +671,29 @@ final class PinContentView: NSView {
         )
         liveTextItem.state = isLiveTextActive ? .on : .off
         liveTextItem.isEnabled = hasLiveText || isLiveTextActive
+        let aiHostSuffix = AppCoordinatorShared.coordinator?.preferredAIHostLabel().map { "（\($0)）" } ?? ""
+        let (rawSendHotkey, sendSpec) = resolvedSendToAIHotkey()
+        let isDefaultSendHotkey = sendSpec?.modifiers == .command && sendSpec.map { Int($0.keyCode) == kVK_Return } == true
+        let sendHotkeyTitleSuffix: String = {
+            guard !rawSendHotkey.isEmpty, !isDefaultSendHotkey else { return "" }
+            let compact = HotkeySpec.compactDisplay(rawSendHotkey)
+            return compact.isEmpty ? "" : " (\(compact))"
+        }()
+        let sendItem = NSMenuItem(
+            title: "发给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)",
+            action: #selector(menuSendToAI),
+            keyEquivalent: isDefaultSendHotkey ? "\r" : ""
+        )
+        if isDefaultSendHotkey {
+            sendItem.keyEquivalentModifierMask = [.command]
+        }
         var items: [NSMenuItem] = [
+            sendItem,
             NSMenuItem(title: "复制图像", action: #selector(menuCopyImage), keyEquivalent: ""),
             NSMenuItem(title: "标注 / 编辑贴图 (E)", action: #selector(menuEditPin), keyEquivalent: ""),
             liveTextItem,
             NSMenuItem(title: "结构化取字…", action: #selector(menuStructuredOCR), keyEquivalent: ""),
+            NSMenuItem(title: "离线翻译…", action: #selector(menuOfflineTranslate), keyEquivalent: ""),
             NSMenuItem(title: "缩放 100%", action: #selector(menuResetZoom), keyEquivalent: ""),
             compareItem,
             buildOpacityMenuItem(),
@@ -686,8 +754,10 @@ final class PinContentView: NSView {
         controller?.setOpacityLevel(CGFloat(level), label: PinWindowController.opacityHUDText(CGFloat(level)))
     }
     @objc private func menuCopyImage() { controller?.copyImageToPasteboard() }
+    @objc private func menuSendToAI() { controller?.sendToAI() }
     @objc private func menuToggleLiveText() { controller?.toggleLiveText() }
     @objc private func menuStructuredOCR() { controller?.openStructuredOCRPanel() }
+    @objc private func menuOfflineTranslate() { controller?.openStructuredOCRPanel(autoTranslate: true) }
     @objc private func menuResetZoom() { controller?.resetZoom(anchor: CGPoint(x: bounds.midX, y: bounds.midY)) }
     @objc private func menuToggleCompareOpacity() { controller?.toggleCompareOpacity() }
     @objc private func menuUngroup() { controller?.ungroupCurrentGroup() }

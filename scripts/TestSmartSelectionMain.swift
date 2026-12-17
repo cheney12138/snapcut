@@ -37,6 +37,13 @@ struct TestSmartSelectionMain {
             try test13RowOnlyTableSelectsRow()
             try test14VisualTablesFallback()
             try test15AXGranularitySuppressesVisualTables()
+            try test16CompactTableInteriorNotHijackedByOuterEdge()
+            try test17AXRowOnlyFusesVisualCells()
+            try test18PreciseAXElementBeatsRoughVisualRect()
+            try test19GhostDOMFilteredAndVisibleCardKept()
+            try test20OffsetAXTableYieldsToPixelGrid()
+            try test21BarcodeSurvivesGrayImageAndBeatsContainer()
+            try test22AXVisualMediaSurvivesGrayImageWhileGhostDivFiltered()
             print("[TestSmartSelection] ALL PASS ✅")
         } catch {
             print("[TestSmartSelection] FAILED ❌: \(error)")
@@ -981,6 +988,452 @@ struct TestSmartSelectionMain {
         try expectTrue(!stack.candidates.contains { $0.kind == .tableRow }, "不应凭空多出视觉表格行")
         try expectTrue(!stack.candidates.contains { $0.kind == .tableColumn }, "不应凭空多出视觉表格列")
         try expectEqual(stack.candidates[stack.defaultIndex].kind, .tableCell, "默认仍是 AX 的单元格")
+    }
+
+    // MARK: - 场景 K：紧凑 24pt 表格内部距顶边 6pt 稳稳命中单元格（仅 <= 4pt 才整表）
+
+    static func test16CompactTableInteriorNotHijackedByOuterEdge() throws {
+        print("[TestSmartSelection] 场景K: 24pt 紧凑表格首行距顶边 6pt 不误跳整表，3pt 仍切整表")
+
+        let tableRect = CGRect(x: 400, y: 300, width: 600, height: 120)
+        let topRow = CGRect(x: 400, y: 396, width: 600, height: 24)
+        let topCell = CGRect(x: 600, y: 396, width: 200, height: 24)
+
+        // 距顶边 6pt（> tableEdgeTolerance 4pt）→ 稳稳命中单元格
+        let interiorStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: CGPoint(x: 700, y: 414),
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: topCell, kind: .tableCell),
+                SmartSelectionCandidate(rectGlobal: topRow, kind: .tableRow),
+                SmartSelectionCandidate(rectGlobal: tableRect, kind: .table),
+            ],
+            windowCandidate: nil
+        )
+        try expectEqual(interiorStack.candidates[interiorStack.defaultIndex].kind, .tableCell,
+                        "24pt 紧凑首行内距顶边 6pt 默认命中单元格")
+        try expectEqual(interiorStack.candidates[interiorStack.defaultIndex].rectGlobal, topCell,
+                        "命中对应紧凑单元格")
+
+        // 距顶边 3pt（<= tableEdgeTolerance 4pt）→ 仍一键整表
+        let edgeStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: CGPoint(x: 700, y: 417),
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: topCell, kind: .tableCell),
+                SmartSelectionCandidate(rectGlobal: topRow, kind: .tableRow),
+                SmartSelectionCandidate(rectGlobal: tableRect, kind: .table),
+            ],
+            windowCandidate: nil
+        )
+        try expectEqual(edgeStack.candidates[edgeStack.defaultIndex].kind, .table,
+                        "距顶边 3pt 仍一键选整表")
+    }
+
+    // MARK: - 场景 L：AX 只有 .table + .tableRow 时精细化融合视觉单元格
+
+    static func test17AXRowOnlyFusesVisualCells() throws {
+        print("[TestSmartSelection] 场景L: AX 仅给 .table + .tableRow → 融合视觉单元格与列")
+
+        let tableRect = CGRect(x: 400, y: 300, width: 600, height: 300)
+        let axRow = CGRect(x: 400, y: 375, width: 600, height: 75)
+        let visualCell = CGRect(x: 600, y: 375, width: 200, height: 75)
+        let visualColumn = CGRect(x: 600, y: 300, width: 200, height: 300)
+
+        let visualTable = DetectedVisualTable(
+            tableRect: tableRect,
+            rowRects: [axRow],
+            columnRects: [visualColumn],
+            cellRects: [visualCell]
+        )
+
+        let stack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: CGPoint(x: 700, y: 410),
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            visualTables: [visualTable],
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: axRow, kind: .tableRow),
+                SmartSelectionCandidate(rectGlobal: tableRect, kind: .table),
+            ],
+            windowCandidate: nil
+        )
+        try expectTrue(stack.candidates.contains { $0.kind == .tableCell }, "融合出视觉单元格")
+        try expectTrue(stack.candidates.contains { $0.kind == .tableColumn }, "融合出视觉表格列")
+        try expectEqual(stack.candidates[stack.defaultIndex].kind, .tableCell, "表格内部默认直接命中单元格")
+        try expectEqual(stack.candidates[stack.defaultIndex].rectGlobal, visualCell, "默认矩形是视觉单元格")
+    }
+
+    // MARK: - 场景 M：存在精准 AX 控件/容器时不被粗糙 visualRect 抢走默认焦点
+
+    static func test18PreciseAXElementBeatsRoughVisualRect() throws {
+        print("[TestSmartSelection] 场景M: 精准 AX 大控件/容器不被粗糙 visualRect 抢焦")
+
+        // AX 精准大控件 300x200 (60000)；Vision 给出内部粗糙视觉框 200x120 (24000 >= 4800 且 < 60000*0.72)
+        let axElement = SmartSelectionCandidate(
+            rectGlobal: CGRect(x: 550, y: 350, width: 300, height: 200),
+            kind: .element
+        )
+        let roughVisual = CGRect(x: 600, y: 390, width: 200, height: 120)
+
+        let elementStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: point,
+            screenFrame: screen,
+            textLines: [CGRect(x: 640, y: 440, width: 120, height: 20)],
+            visualRects: [roughVisual],
+            axCandidates: [axElement],
+            windowCandidate: nil
+        )
+        try expectEqual(elementStack.candidates[elementStack.defaultIndex].kind, .element,
+                        "精确 AX 大控件优先于粗糙 visualRect")
+
+        // AX 精准容器 320x200 (64000)；Vision 给出稍小粗糙视觉框 220x195 (42900 < 64000*0.72, 且 64000 <= 42900*1.5)
+        let axContainer = SmartSelectionCandidate(
+            rectGlobal: CGRect(x: 540, y: 350, width: 320, height: 200),
+            kind: .container
+        )
+        let roughCardVisual = CGRect(x: 590, y: 352, width: 220, height: 195)
+
+        let containerStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: point,
+            screenFrame: screen,
+            textLines: [CGRect(x: 640, y: 440, width: 120, height: 20)],
+            visualRects: [roughCardVisual],
+            axCandidates: [axContainer],
+            windowCandidate: nil
+        )
+        try expectEqual(containerStack.candidates[containerStack.defaultIndex].kind, .container,
+                        "尺寸匹配的 AX 容器优先于粗糙 visualRect")
+    }
+
+    // MARK: - 场景 N：像素边界验真过滤纯白透明切字 DOM，保留浅灰可见卡片
+
+    static func test19GhostDOMFilteredAndVisibleCardKept() throws {
+        print("[TestSmartSelection] 场景N: 像素边界验真过滤纯白切字 <li>，保留浅灰可见卡片")
+
+        let w = 1440
+        let h = 900
+        var luma = [UInt8](repeating: 255, count: w * h)
+        var minLuma = [UInt8](repeating: 255, count: w * h)
+        var maxLuma = [UInt8](repeating: 255, count: w * h)
+
+        func fill(x0: Int, y0: Int, x1: Int, y1: Int, value: UInt8) {
+            for y in max(0, y0)..<min(h, y1) {
+                for x in max(0, x0)..<min(w, x1) {
+                    let idx = y * w + x
+                    luma[idx] = value
+                    minLuma[idx] = value
+                    maxLuma[idx] = value
+                }
+            }
+        }
+        func toGlobal(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> CGRect {
+            CGRect(x: CGFloat(x0), y: CGFloat(h - y1), width: CGFloat(x1 - x0), height: CGFloat(y1 - y0))
+        }
+
+        // 上半区：纯白透明 <li> (200..700, 100..144) + 穿过底边 y=144 的黑色字迹块
+        for bx in stride(from: 240, to: 320, by: 16) {
+            fill(x0: bx, y0: 138, x1: bx + 8, y1: 152, value: 20)
+        }
+        let ghostLiRect = toGlobal(200, 100, 700, 144)
+        let ghostTextLine = toGlobal(220, 110, 480, 128)
+
+        // 下半区：可见浅灰卡片 #F6F8FA (247) (200..700, 300..460)
+        fill(x0: 200, y0: 300, x1: 700, y1: 460, value: 247)
+        let visibleCardRect = toGlobal(200, 300, 700, 460)
+        let cardTextLine = toGlobal(220, 340, 480, 358)
+
+        let gray = OrthogonalGrayImage(width: w, height: h, luma: luma, minLuma: minLuma, maxLuma: maxLuma)
+
+        // 光标落在纯白透明 <li> 内：幽灵 <li> 被滤除，回落精确 textLine
+        let ghostPoint = CGPoint(x: 350, y: CGFloat(h - 119))
+        let ghostStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: ghostPoint,
+            screenFrame: screen,
+            textLines: [ghostTextLine],
+            visualRects: [],
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: ghostLiRect, kind: .listItem),
+            ],
+            windowCandidate: nil,
+            grayImage: gray
+        )
+        try expectTrue(!ghostStack.candidates.contains { $0.kind == .listItem }, "透明切字 <li> 被像素验真过滤")
+        try expectEqual(ghostStack.candidates[ghostStack.defaultIndex].kind, .textLine, "回落精确 textLine")
+
+        // 光标落在浅灰可见卡片内：保留 .container 并默认选中
+        let cardPoint = CGPoint(x: 350, y: CGFloat(h - 350))
+        let cardStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: cardPoint,
+            screenFrame: screen,
+            textLines: [cardTextLine],
+            visualRects: [],
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: visibleCardRect, kind: .container),
+            ],
+            windowCandidate: nil,
+            grayImage: gray
+        )
+        try expectEqual(cardStack.candidates[cardStack.defaultIndex].kind, .container, "浅灰可见卡片保留并默认选中")
+        try expectEqual(cardStack.candidates[cardStack.defaultIndex].rectGlobal, visibleCardRect, "选中矩形为浅灰卡片")
+    }
+
+    // MARK: - 场景 O：偏移且切字的 Chromium AXCell 让位给像素精确对齐的 visualTable 单元格
+
+    static func test20OffsetAXTableYieldsToPixelGrid() throws {
+        print("[TestSmartSelection] 场景O: 偏移 18pt 且切字的 Chromium AXCell 让位于像素表格网格")
+
+        let w = 1440
+        let h = 900
+        var luma = [UInt8](repeating: 255, count: w * h)
+        var minLuma = [UInt8](repeating: 255, count: w * h)
+        var maxLuma = [UInt8](repeating: 255, count: w * h)
+
+        func setPx(x: Int, y: Int, value: UInt8) {
+            guard x >= 0, x < w, y >= 0, y < h else { return }
+            let idx = y * w + x
+            luma[idx] = value
+            minLuma[idx] = value
+            maxLuma[idx] = value
+        }
+        func drawH(y: Int, x0: Int, x1: Int, value: UInt8) {
+            for x in x0..<x1 { setPx(x: x, y: y, value: value) }
+        }
+        func drawV(x: Int, y0: Int, y1: Int, value: UInt8) {
+            for y in y0..<y1 { setPx(x: x, y: y, value: value) }
+        }
+        func fill(x0: Int, y0: Int, x1: Int, y1: Int, value: UInt8) {
+            for y in y0..<y1 {
+                for x in x0..<x1 { setPx(x: x, y: y, value: value) }
+            }
+        }
+        func toGlobal(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> CGRect {
+            CGRect(x: CGFloat(x0), y: CGFloat(h - y1), width: CGFloat(x1 - x0), height: CGFloat(y1 - y0))
+        }
+
+        // 真实 3×3 像素表格：x=[400, 600, 800, 1000], y(down)=[200, 260, 320, 380]
+        let xs = [400, 600, 800, 1000]
+        let ys = [200, 260, 320, 380]
+        for y in ys { drawH(y: y, x0: 400, x1: 1000, value: 200) }
+        for x in xs { drawV(x: x, y0: 200, y1: 380, value: 200) }
+
+        // 中间单元格 (600..800, 260..320) 里的文字块，故意放在偏移 18pt 的底边 (y=302) 附近，让偏移 AXCell 切字
+        for bx in stride(from: 640, to: 740, by: 16) {
+            fill(x0: bx, y0: 294, x1: bx + 8, y1: 308, value: 20)
+        }
+
+        let gray = OrthogonalGrayImage(width: w, height: h, luma: luma, minLuma: minLuma, maxLuma: maxLuma)
+        let detectedTables = OrthogonalTableGridAnalyzer.detectTables(in: gray, screenFrame: screen)
+        try expectEqual(detectedTables.count, 1, "像素分析器检出 1 张真实表格")
+
+        let exactCell = toGlobal(600, 260, 800, 320)
+        // Chromium Zoom 偏移 18pt 的错位 AXCell（y 下移 18pt：y(down)=242..302，底边 y=302 刚好拦腰切过文字）
+        let offsetClippingAXCell = toGlobal(618, 242, 818, 302)
+        let offsetAXTable = toGlobal(418, 182, 1018, 362)
+
+        let tapPoint = CGPoint(x: 700, y: CGFloat(h - 285))
+        let stack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: tapPoint,
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            visualTables: detectedTables,
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: offsetClippingAXCell, kind: .tableCell),
+                SmartSelectionCandidate(rectGlobal: offsetAXTable, kind: .table),
+            ],
+            windowCandidate: nil,
+            grayImage: gray
+        )
+
+        try expectEqual(stack.candidates[stack.defaultIndex].kind, .tableCell, "默认选中单元格")
+        try expectEqual(stack.candidates[stack.defaultIndex].rectGlobal, exactCell, "切字偏移 AXCell 被剔除，精准命中像素单元格")
+        try expectTrue(!stack.candidates.contains { $0.rectGlobal == offsetClippingAXCell }, "偏移切字 AXCell 不留在候选栈中")
+
+        // 即使偏移 18pt 且未切字（只偏在空白内），无边框 AXCell 也应让位给像素精确格
+        let emptyPixelCell = toGlobal(800, 260, 1000, 320)
+        let offsetSilentAXCell = toGlobal(818, 242, 1018, 302)
+        let silentTap = CGPoint(x: 900, y: CGFloat(h - 285))
+        let silentStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: silentTap,
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            visualTables: detectedTables,
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: offsetSilentAXCell, kind: .tableCell),
+            ],
+            windowCandidate: nil,
+            grayImage: gray
+        )
+        try expectEqual(silentStack.candidates[silentStack.defaultIndex].kind, .tableCell, "无切字偏移场景仍默认命中单元格")
+        try expectEqual(silentStack.candidates[silentStack.defaultIndex].rectGlobal, emptyPixelCell, "无边框偏移 AXCell 让位给像素对齐单元格")
+        try expectTrue(!silentStack.candidates.contains { $0.rectGlobal == offsetSilentAXCell }, "偏移无边框 AXCell 已从候选栈剔除")
+    }
+
+    // MARK: - 场景 P：光学二维码在灰度图到达后存活、压制容器并合并重复 AX 包装
+
+    static func test21BarcodeSurvivesGrayImageAndBeatsContainer() throws {
+        print("[TestSmartSelection] 场景P: 光学二维码在 grayImage 下不消失、优先容器并保留上层候选")
+
+        let w = 1440
+        let h = 900
+        var luma = [UInt8](repeating: 255, count: w * h)
+        var minLuma = [UInt8](repeating: 255, count: w * h)
+        var maxLuma = [UInt8](repeating: 255, count: w * h)
+
+        func fill(x0: Int, y0: Int, x1: Int, y1: Int, value: UInt8) {
+            for y in max(0, y0)..<min(h, y1) {
+                for x in max(0, x0)..<min(w, x1) {
+                    let idx = y * w + x
+                    luma[idx] = value
+                    minLuma[idx] = value
+                    maxLuma[idx] = value
+                }
+            }
+        }
+        func toGlobal(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> CGRect {
+            CGRect(x: CGFloat(x0), y: CGFloat(h - y1), width: CGFloat(x1 - x0), height: CGFloat(y1 - y0))
+        }
+
+        // 外层可见浅灰卡片 (360x400)
+        fill(x0: 520, y0: 250, x1: 880, y1: 650, value: 240)
+        let cardRect = toGlobal(520, 250, 880, 650)
+
+        // 卡片内无边框黑白棋盘二维码 (220x220)
+        let qrX0 = 590
+        let qrY0 = 340
+        let qrSize = 220
+        let module = 20
+        for row in 0..<(qrSize / module) {
+            for col in 0..<(qrSize / module) {
+                let isDark = (row + col) % 2 == 0
+                let x0 = qrX0 + col * module
+                let y0 = qrY0 + row * module
+                fill(x0: x0, y0: y0, x1: x0 + module, y1: y0 + module, value: isDark ? 20 : 255)
+            }
+        }
+        let qrRect = toGlobal(qrX0, qrY0, qrX0 + qrSize, qrY0 + qrSize)
+        let noiseTextLine = toGlobal(640, 440, 760, 460)
+        let hoverPoint = CGPoint(x: 700, y: CGFloat(h - 450))
+
+        let gray = OrthogonalGrayImage(width: w, height: h, luma: luma, minLuma: minLuma, maxLuma: maxLuma)
+        let chromeWindow = SmartSelectionCandidate(
+            rectGlobal: screen,
+            kind: .window,
+            windowID: 101,
+            ownerName: "Google Chrome",
+            title: "QR"
+        )
+        let cardCandidate = SmartSelectionCandidate(rectGlobal: cardRect, kind: .container)
+
+        let stack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: hoverPoint,
+            screenFrame: screen,
+            textLines: [noiseTextLine],
+            visualRects: [],
+            barcodeRects: [qrRect],
+            axCandidates: [cardCandidate],
+            windowCandidate: chromeWindow,
+            grayImage: gray
+        )
+
+        try expectTrue(stack.candidates[stack.defaultIndex].isBarcode, "默认命中光学二维码")
+        try expectEqual(stack.candidates[stack.defaultIndex].rectGlobal, qrRect, "默认矩形精准落在二维码上")
+        try expectTrue(stack.candidates.contains { $0.kind == .container && $0.rectGlobal == cardRect }, "外层浅灰卡片保留在候选栈中")
+        try expectTrue(stack.candidates.contains { $0.kind == .window && $0.windowID == 101 }, "Chrome 窗口保留在候选栈中")
+
+        // 当 AX .element 与 qrRect 近重复时，mergeNearDuplicates 保留 isBarcode == true
+        let nearDuplicateAX = SmartSelectionCandidate(
+            rectGlobal: CGRect(x: qrRect.minX + 1, y: qrRect.minY + 1, width: qrRect.width - 2, height: qrRect.height - 2),
+            kind: .element,
+            isVisualMedia: true,
+            isBarcode: false
+        )
+        let mergedStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: hoverPoint,
+            screenFrame: screen,
+            textLines: [noiseTextLine],
+            visualRects: [],
+            barcodeRects: [qrRect],
+            axCandidates: [nearDuplicateAX, cardCandidate],
+            windowCandidate: chromeWindow,
+            grayImage: gray
+        )
+        let barcodeCandidates = mergedStack.candidates.filter { $0.isBarcode }
+        try expectEqual(barcodeCandidates.count, 1, "近重复合并后保留光学二维码")
+        try expectEqual(barcodeCandidates[0].rectGlobal, qrRect, "合并后保留光学二维码矩形")
+        try expectTrue(mergedStack.candidates[mergedStack.defaultIndex].isBarcode, "合并后默认仍选中二维码")
+    }
+
+    // MARK: - 场景 Q：AXImage / AXCanvas 真实视觉媒体免杀，而纯白幽灵 <div> 仍被过滤
+
+    static func test22AXVisualMediaSurvivesGrayImageWhileGhostDivFiltered() throws {
+        print("[TestSmartSelection] 场景Q: 纯白紧边二维码 AXImage 免杀并默认选中，同底纯白幽灵 <div> 仍被过滤")
+
+        let w = 1440
+        let h = 900
+        var luma = [UInt8](repeating: 255, count: w * h)
+        var minLuma = [UInt8](repeating: 255, count: w * h)
+        var maxLuma = [UInt8](repeating: 255, count: w * h)
+
+        func fill(x0: Int, y0: Int, x1: Int, y1: Int, value: UInt8) {
+            for y in max(0, y0)..<min(h, y1) {
+                for x in max(0, x0)..<min(w, x1) {
+                    let idx = y * w + x
+                    luma[idx] = value
+                    minLuma[idx] = value
+                    maxLuma[idx] = value
+                }
+            }
+        }
+        func toGlobal(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> CGRect {
+            CGRect(x: CGFloat(x0), y: CGFloat(h - y1), width: CGFloat(x1 - x0), height: CGFloat(y1 - y0))
+        }
+
+        // 纯白底上的紧凑二维码模块边界（无外框，模块穿过底边 y=560 导致 hasVisibleBounds=false & clipsText=true）
+        for bx in stride(from: 610, to: 770, by: 16) {
+            fill(x0: bx, y0: 554, x1: bx + 8, y1: 566, value: 20)
+        }
+        let qrImageRect = toGlobal(590, 340, 810, 560)
+        let ghostDivRect = toGlobal(560, 310, 840, 590)
+        let noiseTextLine = toGlobal(640, 440, 760, 460)
+        let hoverPoint = CGPoint(x: 700, y: CGFloat(h - 450))
+
+        let gray = OrthogonalGrayImage(width: w, height: h, luma: luma, minLuma: minLuma, maxLuma: maxLuma)
+        let verdict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: qrImageRect, in: gray, screenFrame: screen)
+        try expectTrue(!verdict.hasVisibleBounds && verdict.clipsText, "测试底图确实触发无可见边界且切边判定")
+
+        let axImage = SmartSelectionCandidate(
+            rectGlobal: qrImageRect,
+            kind: .element,
+            isVisualMedia: true
+        )
+        let ghostDiv = SmartSelectionCandidate(
+            rectGlobal: ghostDivRect,
+            kind: .container,
+            isVisualMedia: false
+        )
+
+        let stack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: hoverPoint,
+            screenFrame: screen,
+            textLines: [noiseTextLine],
+            visualRects: [],
+            axCandidates: [axImage, ghostDiv],
+            windowCandidate: nil,
+            grayImage: gray
+        )
+
+        try expectEqual(stack.candidates[stack.defaultIndex].kind, .element, "AXImage 真实媒体存活并默认选中")
+        try expectTrue(stack.candidates[stack.defaultIndex].isVisualMedia, "保留 isVisualMedia 标记")
+        try expectEqual(stack.candidates[stack.defaultIndex].rectGlobal, qrImageRect, "选中矩形为 AXImage")
+        try expectTrue(!stack.candidates.contains { $0.kind == .container && $0.rectGlobal == ghostDivRect }, "纯白幽灵 <div> 仍被灰图验真过滤")
     }
 
     // MARK: - 断言工具

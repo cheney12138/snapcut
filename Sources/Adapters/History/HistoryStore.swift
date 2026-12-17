@@ -44,6 +44,10 @@ private enum HistoryPaths {
     static func annotationsURL(for id: String) -> URL {
         directory.appendingPathComponent("\(id).annotations.json")
     }
+
+    static func eventsURL(for id: String) -> URL {
+        directory.appendingPathComponent("\(id).events.json")
+    }
 }
 
 // MARK: - 索引条目（index.json 的 Codable 形态，CGSize 拆成宽高）
@@ -54,8 +58,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
     let width: CGFloat
     let height: CGFloat
     var sourceApp: String?
+    var sourceBundleID: String?
     var windowTitle: String?
     var ocrText: String
+    var ocrCompleted: Bool
     var hasEditableAnnotations: Bool
     var isStarred: Bool
     var mediaKind: HistoryMediaKind
@@ -69,8 +75,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
         width: CGFloat,
         height: CGFloat,
         sourceApp: String? = nil,
+        sourceBundleID: String? = nil,
         windowTitle: String? = nil,
         ocrText: String = "",
+        ocrCompleted: Bool = false,
         hasEditableAnnotations: Bool = false,
         isStarred: Bool = false,
         mediaKind: HistoryMediaKind = .image,
@@ -83,8 +91,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
         self.width = width
         self.height = height
         self.sourceApp = sourceApp
+        self.sourceBundleID = sourceBundleID
         self.windowTitle = windowTitle
         self.ocrText = ocrText
+        self.ocrCompleted = ocrCompleted
         self.hasEditableAnnotations = hasEditableAnnotations
         self.isStarred = isStarred
         self.mediaKind = mediaKind
@@ -99,8 +109,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
         case width
         case height
         case sourceApp
+        case sourceBundleID
         case windowTitle
         case ocrText
+        case ocrCompleted
         case hasEditableAnnotations
         case isStarred
         case mediaKind
@@ -116,13 +128,17 @@ private struct HistoryIndexEntry: Codable, Sendable {
         width = try container.decode(CGFloat.self, forKey: .width)
         height = try container.decode(CGFloat.self, forKey: .height)
         sourceApp = try container.decodeIfPresent(String.self, forKey: .sourceApp)
+        sourceBundleID = try container.decodeIfPresent(String.self, forKey: .sourceBundleID)
         windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
-        ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
+        let decodedOCR = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
+        ocrText = decodedOCR
         hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
         // 旧版 index.json 无此字段：缺省即未星标
         isStarred = try container.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
         // 旧版 index.json 无媒体字段：缺省即普通截图
         mediaKind = try container.decodeIfPresent(HistoryMediaKind.self, forKey: .mediaKind) ?? .image
+        ocrCompleted = try container.decodeIfPresent(Bool.self, forKey: .ocrCompleted)
+            ?? (mediaKind != .image || !decodedOCR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
         mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
         mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
@@ -154,8 +170,10 @@ final class HistoryStore {
         var pixelSize: CGSize
         var url: URL
         var sourceApp: String? = nil
+        var sourceBundleID: String? = nil
         var windowTitle: String? = nil
         var ocrText: String = ""
+        var ocrCompleted: Bool = false
         var hasEditableAnnotations: Bool = false
         /// 星标置顶：星标条目免于普通 LRU 淘汰（index.json 兼容旧版缺字段）
         var isStarred: Bool = false
@@ -171,6 +189,7 @@ final class HistoryStore {
                 width: Int(pixelSize.width.rounded()),
                 height: Int(pixelSize.height.rounded()),
                 sourceApp: sourceApp,
+                sourceBundleID: sourceBundleID,
                 windowTitle: windowTitle,
                 ocrText: ocrText,
                 hasEditableAnnotations: hasEditableAnnotations,
@@ -227,8 +246,20 @@ final class HistoryStore {
     /// 首屏缩略图后台静默预热任务（冷启动延迟触发，可被新一轮预热取消）
     private var prewarmTask: Task<Void, Never>?
 
+    /// 录屏遥测暂存字典（解决 `recordMedia` 异步缩略图编码与 `saveRecordingTelemetry` 调用之间的竞态）
+    /// 键为 `url.standardizedFileURL.path`
+    private var pendingTelemetryByPath: [String: RecordingTelemetryFile] = [:]
+
+    /// 遥测 Sidecar 写盘在途内存缓存（保证异步落盘完成前调用 `loadRecordingTelemetry` 0ms 命中）
+    private var inflightTelemetryByID: [String: (generation: UInt64, file: RecordingTelemetryFile)] = [:]
+    private var nextTelemetryWriteGeneration: UInt64 = 0
+
+    /// 遥测 Sidecar 写盘串行链（避免同一 id 并发写盘乱序覆盖）
+    private var telemetryWriteTask: Task<Void, Never>?
+
     private init() {
         thumbnailCache.countLimit = max(1, maxItems * 2)
+        thumbnailCache.totalCostLimit = 24 * 1024 * 1024
         if let entries = Self.readIndexEntries() {
             // 索引可用：同步读保证 items() 首次调用即有数据；
             // 普通截图 png 已被用户手动删掉的条目直接丢弃并回写索引；
@@ -287,6 +318,7 @@ final class HistoryStore {
         let width = image.width
         let height = image.height
         let sourceApp = Self.normalizedOptionalText(metadata?.sourceApp)
+        let sourceBundleID = Self.normalizedOptionalText(metadata?.sourceBundleID)
         let windowTitle = Self.normalizedOptionalText(metadata?.windowTitle)
         let baseImage = metadata?.baseImage
         let canvasSize = metadata?.canvasSize
@@ -333,6 +365,7 @@ final class HistoryStore {
                 height: height,
                 bytes: data.count,
                 sourceApp: sourceApp,
+                sourceBundleID: sourceBundleID,
                 windowTitle: windowTitle,
                 hasEditableAnnotations: hasEditableAnnotations,
                 imageForOCR: image
@@ -342,6 +375,11 @@ final class HistoryStore {
 
     /// 记录一张录屏 / GIF 产物（仅写轻量首帧 JPEG 缩略图与磁盘原文件路径，绝不拷贝原视频）
     func recordMedia(_ result: RecordingResult, sourceApp: String?) {
+        recordMedia(result, sourceApp: sourceApp, sourceBundleID: nil)
+    }
+
+    /// 记录一张录屏 / GIF 产物（含可选来源 Bundle ID，仅写轻量首帧 JPEG 缩略图与磁盘原文件路径，绝不拷贝原视频）
+    func recordMedia(_ result: RecordingResult, sourceApp: String?, sourceBundleID: String?) {
         let standardizedPath = result.fileURL.standardizedFileURL.path
         let existingID = itemsCache.first(where: { item in
             guard let path = item.mediaFilePath else { return false }
@@ -351,6 +389,7 @@ final class HistoryStore {
         let id = existingID ?? Self.makeID(date: date)
         let mediaKind: HistoryMediaKind = result.format == .gif ? .gif : .video
         let cleanSourceApp = Self.normalizedOptionalText(sourceApp)
+        let cleanSourceBundleID = Self.normalizedOptionalText(sourceBundleID)
         let windowTitle = Self.normalizedOptionalText(result.fileURL.lastPathComponent)
         let width = max(0, result.pixelWidth)
         let height = max(0, result.pixelHeight)
@@ -386,6 +425,7 @@ final class HistoryStore {
                 mediaFileSizeBytes: fileSizeBytes,
                 thumbBytes: thumbBytes,
                 sourceApp: cleanSourceApp,
+                sourceBundleID: cleanSourceBundleID,
                 windowTitle: windowTitle
             )
         }
@@ -394,6 +434,7 @@ final class HistoryStore {
     /// 按媒体文件路径移除历史索引（用户在通知/预览窗点击「丢弃」时同步清理，绝不删外部原文件）
     func removeMediaRecord(forFileURL url: URL) {
         let targetPath = url.standardizedFileURL.path
+        pendingTelemetryByPath.removeValue(forKey: targetPath)
         let matchingIDs = itemsCache
             .filter { item in
                 guard let path = item.mediaFilePath else { return false }
@@ -405,6 +446,52 @@ final class HistoryStore {
             _ = delete(id: id)
         }
         Log.event(.history, "history.media.removed_by_url", ["count": "\(matchingIDs.count)"])
+    }
+
+    /// 录屏遥测 Sidecar 文件路径（`<id>.events.json`）
+    func eventsFileURL(for id: String) -> URL {
+        HistoryPaths.eventsURL(for: id)
+    }
+
+    /// 保存录屏遥测 Sidecar 文件（与媒体同目录伴随存储；零竞态衔接 `recordMedia` 异步入库）
+    func saveRecordingTelemetry(_ telemetry: RecordingTelemetryFile, forFileURL url: URL) {
+        let standardizedPath = url.standardizedFileURL.path
+        if let id = mediaRecordID(forStandardizedPath: standardizedPath) {
+            enqueueTelemetryWrite(telemetry, forID: id)
+        } else {
+            pendingTelemetryByPath[standardizedPath] = telemetry
+        }
+    }
+
+    /// 读取录屏遥测 Sidecar 文件（按原媒体文件 URL 查找，不存在或损坏返回 nil）
+    func loadRecordingTelemetry(forFileURL url: URL) -> RecordingTelemetryFile? {
+        let standardizedPath = url.standardizedFileURL.path
+        if let pending = pendingTelemetryByPath[standardizedPath] {
+            return pending
+        }
+        guard let id = mediaRecordID(forStandardizedPath: standardizedPath) else {
+            return nil
+        }
+        return loadRecordingTelemetry(forRecordID: id)
+    }
+
+    /// 读取录屏遥测 Sidecar 文件（按历史记录 ID 查找，不存在或损坏返回 nil）
+    func loadRecordingTelemetry(forRecordID id: String) -> RecordingTelemetryFile? {
+        if let inflight = inflightTelemetryByID[id] {
+            return inflight.file
+        }
+        let url = HistoryPaths.eventsURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        guard let telemetry = try? decoder.decode(RecordingTelemetryFile.self, from: data) else {
+            Log.error(.history, "history.telemetry.decode_fail", ["id": id])
+            return nil
+        }
+        return telemetry
     }
 
     /// 当前历史（新 → 旧）
@@ -571,7 +658,10 @@ final class HistoryStore {
                 return 0
             }
             itemsCache = []
+            pendingTelemetryByPath.removeAll()
+            inflightTelemetryByID.removeAll()
             thumbnailCache.removeAllObjects()
+            cachedThumbnailKeysByID.removeAll()
             prewarmTask?.cancel()
             prewarmTask = nil
             backfillTask?.cancel()
@@ -581,8 +671,10 @@ final class HistoryStore {
             Log.event(.history, "history.clear", ["removed": "\(removed)", "scope": "all"])
             onItemsChanged?()
             let previous = indexWriteTask
+            let previousTelemetry = telemetryWriteTask
             indexWriteTask = Task.detached(priority: .utility) {
                 await previous?.value
+                await previousTelemetry?.value
                 let fm = FileManager.default
                 if let children = try? fm.contentsOfDirectory(
                     at: HistoryPaths.directory,
@@ -601,18 +693,22 @@ final class HistoryStore {
         }
         let removedIDs = Set(removedItems.map(\.id))
         itemsCache.removeAll { removedIDs.contains($0.id) }
-        // 缩略图缓存键为 `id#size`，无法按 id 前缀精准摘除；残留项只占受 countLimit
-        // 约束的内存，且对应 id 不会再被请求，随新图自然滚出。
         prewarmTask?.cancel()
         prewarmTask = nil
         var urls: [URL] = []
-        urls.reserveCapacity(removedItems.count * 5)
+        urls.reserveCapacity(removedItems.count * 6)
         for item in removedItems {
+            invalidateCachedThumbnails(forID: item.id)
+            inflightTelemetryByID.removeValue(forKey: item.id)
+            if let path = item.mediaFilePath {
+                pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+            }
             urls.append(item.url)
             urls.append(HistoryPaths.imageURL(for: item.id))
             urls.append(HistoryPaths.mediaThumbnailURL(for: item.id))
             urls.append(HistoryPaths.baseImageURL(for: item.id))
             urls.append(HistoryPaths.annotationsURL(for: item.id))
+            urls.append(HistoryPaths.eventsURL(for: item.id))
         }
         Log.event(.history, "history.clear", [
             "removed": "\(removedItems.count)",
@@ -636,8 +732,11 @@ final class HistoryStore {
             return false
         }
         let item = itemsCache.remove(at: index)
-        // 缩略图缓存键为 `id#size`，无法按 id 前缀精准摘除；残留项只占受 countLimit
-        // 约束的内存，且对应 id 不会再被请求，随新图自然滚出。
+        invalidateCachedThumbnails(forID: id)
+        inflightTelemetryByID.removeValue(forKey: id)
+        if let path = item.mediaFilePath {
+            pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+        }
         Log.event(.history, "history.delete", [
             "id": id,
             "starred": "\(item.isStarred)",
@@ -651,6 +750,7 @@ final class HistoryStore {
             HistoryPaths.mediaThumbnailURL(for: id),
             HistoryPaths.baseImageURL(for: id),
             HistoryPaths.annotationsURL(for: id),
+            HistoryPaths.eventsURL(for: id),
         ])
         return true
     }
@@ -675,13 +775,19 @@ final class HistoryStore {
         itemsCache.removeAll { expiredIDs.contains($0.id) }
 
         var urls: [URL] = []
-        urls.reserveCapacity(removedItems.count * 5)
+        urls.reserveCapacity(removedItems.count * 6)
         for item in removedItems {
+            invalidateCachedThumbnails(forID: item.id)
+            inflightTelemetryByID.removeValue(forKey: item.id)
+            if let path = item.mediaFilePath {
+                pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+            }
             urls.append(item.url)
             urls.append(HistoryPaths.imageURL(for: item.id))
             urls.append(HistoryPaths.mediaThumbnailURL(for: item.id))
             urls.append(HistoryPaths.baseImageURL(for: item.id))
             urls.append(HistoryPaths.annotationsURL(for: item.id))
+            urls.append(HistoryPaths.eventsURL(for: item.id))
         }
         Log.event(.history, "history.auto_clean", [
             "removed": "\(removedItems.count)",
@@ -725,7 +831,12 @@ final class HistoryStore {
             return nil
         }
         let image = NSImage(cgImage: decoded.cgImage, size: decoded.targetSize)
-        storeCachedThumbnail(image, forID: id, key: key)
+        storeCachedThumbnail(
+            image,
+            forID: id,
+            key: key,
+            cost: Self.thumbnailByteCost(decoded.cgImage)
+        )
         return image
     }
 
@@ -754,7 +865,12 @@ final class HistoryStore {
         if let existing = cachedThumbnail(forRecordID: id, maxSize: maxSize) { return existing }
 
         let image = NSImage(cgImage: decoded.cgImage, size: decoded.targetSize)
-        storeCachedThumbnail(image, forID: id, key: Self.thumbnailCacheKey(id: id, maxSize: maxSize))
+        storeCachedThumbnail(
+            image,
+            forID: id,
+            key: Self.thumbnailCacheKey(id: id, maxSize: maxSize),
+            cost: Self.thumbnailByteCost(decoded.cgImage)
+        )
         return image
     }
 
@@ -797,7 +913,8 @@ final class HistoryStore {
             storeCachedThumbnail(
                 image,
                 forID: candidate.id,
-                key: Self.thumbnailCacheKey(id: candidate.id, maxSize: maxSize)
+                key: Self.thumbnailCacheKey(id: candidate.id, maxSize: maxSize),
+                cost: Self.thumbnailByteCost(decoded.cgImage)
             )
             await Task.yield()
         }
@@ -811,7 +928,11 @@ final class HistoryStore {
         guard backfillTask == nil else { return }
 
         let candidateIDs = itemsCache
-            .filter { $0.mediaKind == .image && $0.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .filter {
+                $0.mediaKind == .image
+                    && !$0.ocrCompleted
+                    && $0.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
             .map(\.id)
         guard !candidateIDs.isEmpty else { return }
 
@@ -843,7 +964,8 @@ final class HistoryStore {
                 let stillNeedsOCR = await MainActor.run {
                     guard self.autoIndexOCREnabled,
                           let item = self.itemsCache.first(where: { $0.id == id }),
-                          item.mediaKind == .image else {
+                          item.mediaKind == .image,
+                          !item.ocrCompleted else {
                         return false
                     }
                     return item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -883,10 +1005,12 @@ final class HistoryStore {
         mediaFileSizeBytes: Int64,
         thumbBytes: Int,
         sourceApp: String?,
+        sourceBundleID: String?,
         windowTitle: String?
     ) {
         let thumbURL = HistoryPaths.mediaThumbnailURL(for: id)
         let pixelSize = CGSize(width: CGFloat(width), height: CGFloat(height))
+        let resolvedID: String
 
         if let idx = itemsCache.firstIndex(where: { item in
             if item.id == id { return true }
@@ -894,6 +1018,7 @@ final class HistoryStore {
             return URL(fileURLWithPath: existingPath).standardizedFileURL.path == mediaFilePath
         }) {
             let existingID = itemsCache[idx].id
+            resolvedID = existingID
             invalidateCachedThumbnails(forID: existingID)
             itemsCache[idx].date = date
             itemsCache[idx].pixelSize = pixelSize
@@ -902,22 +1027,29 @@ final class HistoryStore {
             itemsCache[idx].mediaFilePath = mediaFilePath
             itemsCache[idx].mediaDuration = mediaDuration
             itemsCache[idx].mediaFileSizeBytes = mediaFileSizeBytes
+            itemsCache[idx].ocrCompleted = true
             if let sourceApp {
                 itemsCache[idx].sourceApp = sourceApp
+            }
+            if let sourceBundleID {
+                itemsCache[idx].sourceBundleID = sourceBundleID
             }
             if let windowTitle {
                 itemsCache[idx].windowTitle = windowTitle
             }
             itemsCache.sort { $0.date > $1.date }
         } else {
+            resolvedID = id
             let item = Item(
                 id: id,
                 date: date,
                 pixelSize: pixelSize,
                 url: thumbURL,
                 sourceApp: sourceApp,
+                sourceBundleID: sourceBundleID,
                 windowTitle: windowTitle,
                 ocrText: "",
+                ocrCompleted: true,
                 hasEditableAnnotations: false,
                 isStarred: false,
                 mediaKind: mediaKind,
@@ -927,6 +1059,10 @@ final class HistoryStore {
             )
             itemsCache.insert(item, at: 0)
             itemsCache.sort { $0.date > $1.date }
+        }
+
+        if let pendingTelemetry = pendingTelemetryByPath.removeValue(forKey: mediaFilePath) {
+            enqueueTelemetryWrite(pendingTelemetry, forID: resolvedID)
         }
 
         let evicted = pruneIfNeeded()
@@ -950,8 +1086,16 @@ final class HistoryStore {
         pruneExpiredIfNeeded()
     }
 
-    private func storeCachedThumbnail(_ image: NSImage, forID id: String, key: NSString) {
-        thumbnailCache.setObject(image, forKey: key)
+    private func storeCachedThumbnail(_ image: NSImage, forID id: String, key: NSString, cost: Int = 0) {
+        let resolvedCost: Int
+        if cost > 0 {
+            resolvedCost = cost
+        } else if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            resolvedCost = Self.thumbnailByteCost(cgImage)
+        } else {
+            resolvedCost = max(1, Int(image.size.width * image.size.height * 4))
+        }
+        thumbnailCache.setObject(image, forKey: key, cost: resolvedCost)
         var keys = cachedThumbnailKeysByID[id] ?? []
         keys.insert(key)
         cachedThumbnailKeysByID[id] = keys
@@ -972,6 +1116,7 @@ final class HistoryStore {
         height: Int,
         bytes: Int,
         sourceApp: String?,
+        sourceBundleID: String?,
         windowTitle: String?,
         hasEditableAnnotations: Bool,
         imageForOCR: CGImage
@@ -982,12 +1127,15 @@ final class HistoryStore {
             pixelSize: CGSize(width: CGFloat(width), height: CGFloat(height)),
             url: HistoryPaths.imageURL(for: id),
             sourceApp: sourceApp,
+            sourceBundleID: sourceBundleID,
             windowTitle: windowTitle,
             ocrText: "",
+            ocrCompleted: false,
             hasEditableAnnotations: hasEditableAnnotations
         )
         itemsCache.insert(item, at: 0)
         itemsCache.sort { $0.date > $1.date }
+        AISavingsAuditStore.shared.noteHistoryPNGEncoded(width: width, height: height, bytes: bytes)
         let evicted = pruneIfNeeded()
         let evictedSidecars = pruneEditableSidecarsIfNeeded()
         Log.event(.history, "history.record", [
@@ -1036,23 +1184,23 @@ final class HistoryStore {
     private func applyOCRResult(id: String, text: String) {
         guard let idx = itemsCache.firstIndex(where: { $0.id == id }) else { return }
         itemsCache[idx].ocrText = text
+        itemsCache[idx].ocrCompleted = true
         Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "\(text.count)"])
         persistIndex()
         onItemsChanged?()
     }
 
-    /// 存量补齐 OCR 结果回填（仅当非空或首次记录时落盘并通知 UI）
+    /// 存量补齐 OCR 结果回填（无论是否有文字都标记 ocrCompleted 并落盘，仅在非空时通知 UI 避免无效重绘）
     private func applyBackfillOCRResult(id: String, text: String) {
         guard autoIndexOCREnabled else { return }
         guard let idx = itemsCache.firstIndex(where: { $0.id == id }) else { return }
-        if text.isEmpty {
-            Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "0"])
-            return
-        }
         itemsCache[idx].ocrText = text
+        itemsCache[idx].ocrCompleted = true
         Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "\(text.count)"])
         persistIndex()
-        onItemsChanged?()
+        if !text.isEmpty {
+            onItemsChanged?()
+        }
     }
 
     /// 超出保留上限删最旧（只摘内存条目，成品 PNG + sidecar 文件删除交给 deleteFiles）
@@ -1066,14 +1214,50 @@ final class HistoryStore {
         let evictedIDs = Set(evictedRecords.map(\.id))
         itemsCache.removeAll { evictedIDs.contains($0.id) }
         var evicted: [URL] = []
-        evicted.reserveCapacity(evictedRecords.count * 4)
+        evicted.reserveCapacity(evictedRecords.count * 5)
         for record in evictedRecords {
+            invalidateCachedThumbnails(forID: record.id)
+            inflightTelemetryByID.removeValue(forKey: record.id)
+            if let path = record.mediaFilePath {
+                pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+            }
             evicted.append(HistoryPaths.imageURL(for: record.id))
             evicted.append(HistoryPaths.mediaThumbnailURL(for: record.id))
             evicted.append(HistoryPaths.baseImageURL(for: record.id))
             evicted.append(HistoryPaths.annotationsURL(for: record.id))
+            evicted.append(HistoryPaths.eventsURL(for: record.id))
         }
         return evicted
+    }
+
+    private func mediaRecordID(forStandardizedPath standardizedPath: String) -> String? {
+        itemsCache.first(where: { item in
+            guard let path = item.mediaFilePath else { return false }
+            return URL(fileURLWithPath: path).standardizedFileURL.path == standardizedPath
+        })?.id
+    }
+
+    private func enqueueTelemetryWrite(_ telemetry: RecordingTelemetryFile, forID id: String) {
+        nextTelemetryWriteGeneration &+= 1
+        let generation = nextTelemetryWriteGeneration
+        inflightTelemetryByID[id] = (generation: generation, file: telemetry)
+
+        let previous = telemetryWriteTask
+        telemetryWriteTask = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let shouldWrite = await MainActor.run {
+                self.itemsCache.contains(where: { $0.id == id })
+                    && self.inflightTelemetryByID[id]?.generation == generation
+            }
+            guard shouldWrite else { return }
+            Self.writeTelemetrySync(telemetry, id: id)
+            await MainActor.run {
+                if self.inflightTelemetryByID[id]?.generation == generation {
+                    self.inflightTelemetryByID.removeValue(forKey: id)
+                }
+            }
+        }
     }
 
     /// 可重编 sidecar 最多保留最近 `maxEditableItems` 条；超出条目清理 sidecar 并保留成品 PNG 与 OCR
@@ -1099,7 +1283,9 @@ final class HistoryStore {
     /// 后台删除被逐出条目的文件
     private func deleteFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        let previousTelemetry = telemetryWriteTask
         Task.detached(priority: .utility) {
+            await previousTelemetry?.value
             for url in urls { try? FileManager.default.removeItem(at: url) }
         }
     }
@@ -1113,8 +1299,10 @@ final class HistoryStore {
                 width: $0.pixelSize.width,
                 height: $0.pixelSize.height,
                 sourceApp: $0.sourceApp,
+                sourceBundleID: $0.sourceBundleID,
                 windowTitle: $0.windowTitle,
                 ocrText: $0.ocrText,
+                ocrCompleted: $0.ocrCompleted,
                 hasEditableAnnotations: $0.hasEditableAnnotations,
                 isStarred: $0.isStarred,
                 mediaKind: $0.mediaKind,
@@ -1154,8 +1342,10 @@ final class HistoryStore {
             pixelSize: entry.pixelSize,
             url: entry.fileURL,
             sourceApp: entry.sourceApp,
+            sourceBundleID: entry.sourceBundleID,
             windowTitle: entry.windowTitle,
             ocrText: entry.ocrText,
+            ocrCompleted: entry.mediaKind != .image || entry.ocrCompleted,
             hasEditableAnnotations: entry.hasEditableAnnotations,
             isStarred: entry.isStarred,
             mediaKind: entry.mediaKind,
@@ -1219,6 +1409,26 @@ final class HistoryStore {
         }
     }
 
+    private nonisolated static func writeTelemetrySync(_ telemetry: RecordingTelemetryFile, id: String) {
+        let url = HistoryPaths.eventsURL(for: id)
+        do {
+            try FileManager.default.createDirectory(
+                at: HistoryPaths.directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(telemetry)
+            try data.write(to: url, options: .atomic)
+            Log.event(.history, "history.telemetry.saved", [
+                "id": id,
+                "events": "\(telemetry.events.count)",
+            ])
+        } catch {
+            Log.error(.history, "history.telemetry.write_fail", [
+                "id": id, "err": error.localizedDescription,
+            ])
+        }
+    }
+
     private nonisolated static func decodeCGImage(at url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
@@ -1226,6 +1436,10 @@ final class HistoryStore {
 
     private nonisolated static func thumbnailCacheKey(id: String, maxSize: CGFloat) -> NSString {
         "\(id)#\(Int(maxSize))" as NSString
+    }
+
+    private nonisolated static func thumbnailByteCost(_ cgImage: CGImage) -> Int {
+        max(1, cgImage.bytesPerRow * cgImage.height)
     }
 
     /// 在后台线程解码缩略图（线程安全：不碰 NSImage，只返回 Sendable 的 CGImage + 目标尺寸）

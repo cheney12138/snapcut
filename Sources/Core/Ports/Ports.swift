@@ -35,12 +35,22 @@ public protocol ClipboardWriting {
     /// 写入图片，返回是否至少写入一种格式
     @discardableResult
     func writeImage(_ image: CGImage) -> Bool
+    /// 写入图片并按导出分辨率策略处理缩放与 DPI 元信息，返回是否至少写入一种格式
+    @discardableResult
+    func writeImage(_ image: CGImage, scale: CGFloat?, exportScale: ImageExportScale) -> Bool
     /// 写入纯文本（OCR 取字 / 复制文件路径用）
     @discardableResult
     func writeText(_ text: String) -> Bool
     /// 写入文件引用（以及 GIF 动图数据），支持直接粘贴到访达或聊天工具
     @discardableResult
     func writeFileURL(_ url: URL) -> Bool
+}
+
+public extension ClipboardWriting {
+    @discardableResult
+    func writeImage(_ image: CGImage, scale: CGFloat?, exportScale: ImageExportScale) -> Bool {
+        writeImage(image)
+    }
 }
 
 // MARK: - 历史
@@ -56,6 +66,10 @@ public protocol HistoryRecording {
     func recordMedia(_ result: RecordingResult, sourceApp: String?)
     /// 按媒体文件路径移除历史索引（用户在通知/预览窗点击「丢弃」时同步清理，避免留死链）
     func removeMediaRecord(forFileURL url: URL)
+    /// 保存录屏遥测 Sidecar 文件（与媒体同目录伴随存储）
+    func saveRecordingTelemetry(_ telemetry: RecordingTelemetryFile, forFileURL url: URL)
+    /// 读取录屏遥测 Sidecar 文件（不存在或损坏返回 nil）
+    func loadRecordingTelemetry(forFileURL url: URL) -> RecordingTelemetryFile?
 }
 
 public extension HistoryRecording {
@@ -66,6 +80,10 @@ public extension HistoryRecording {
     func recordMedia(_ result: RecordingResult, sourceApp: String?) {}
 
     func removeMediaRecord(forFileURL url: URL) {}
+
+    func saveRecordingTelemetry(_ telemetry: RecordingTelemetryFile, forFileURL url: URL) {}
+
+    func loadRecordingTelemetry(forFileURL url: URL) -> RecordingTelemetryFile? { nil }
 }
 
 // MARK: - OCR
@@ -78,6 +96,8 @@ public protocol TextRecognizing: Sendable {
     func recognizeStructured(_ image: CGImage) async throws -> StructuredOCRResult
     /// 检测图中全部敏感信息（邮箱/手机/API Key/JWT/密钥参数/IP/身份证）的精确归一化坐标框（Y-down）
     func detectSensitiveRegions(_ image: CGImage) async throws -> [DetectedSensitiveRegion]
+    /// 按用户配置的脱敏规则检测图中敏感信息归一化坐标框（Y-down）
+    func detectSensitiveRegions(_ image: CGImage, config: RedactionRuleConfig) async throws -> [DetectedSensitiveRegion]
 }
 
 public extension TextRecognizing {
@@ -90,6 +110,10 @@ public extension TextRecognizing {
             tableRowCount: 0,
             tableColumnCount: 0
         )
+    }
+
+    func detectSensitiveRegions(_ image: CGImage, config: RedactionRuleConfig) async throws -> [DetectedSensitiveRegion] {
+        try await detectSensitiveRegions(image)
     }
 }
 
@@ -243,6 +267,38 @@ public protocol VideoPostProcessing: Sendable {
         destinationURL: URL,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> RecordingResult
+
+    /// 提取指定时间点的视频帧（用于视频预览截帧复制/保存/标注）
+    func extractFrame(from sourceURL: URL, at time: TimeInterval) async throws -> CGImage
+
+    /// 对指定裁剪区间进行低成本帧间差分扫描，产出变化率采样序列
+    func analyzeVideoMotion(sourceURL: URL, range: VideoTrimRange) async throws -> [VideoFrameDeltaSample]
+
+    /// 生成录屏 AI 分镜拼图与事件时间轴摘要
+    func generateStoryboard(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        maxFrames: Int,
+        events: [RecordingTelemetryEvent],
+        precomputedDeltas: [VideoFrameDeltaSample]?,
+        showClickMarkers: Bool,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput
+
+    /// 将 GIF 动图关键帧抽取并拼合为标准 AI 分镜图（单帧 GIF 直出原帧）
+    func generateGIFStoryboard(
+        sourceURL: URL,
+        maxFrames: Int,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput
+}
+
+/// 分镜接口默认未实现占位错误（便于渐进式接入适配器）
+public struct StoryboardNotImplementedError: LocalizedError, Sendable {
+    public init() {}
+    public var errorDescription: String? { "分镜能力尚未实现" }
 }
 
 public extension VideoPostProcessing {
@@ -276,6 +332,32 @@ public extension VideoPostProcessing {
             destinationURL: destinationURL,
             onProgress: nil
         )
+    }
+
+    func analyzeVideoMotion(sourceURL: URL, range: VideoTrimRange) async throws -> [VideoFrameDeltaSample] {
+        throw StoryboardNotImplementedError()
+    }
+
+    func generateStoryboard(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        maxFrames: Int,
+        events: [RecordingTelemetryEvent],
+        precomputedDeltas: [VideoFrameDeltaSample]?,
+        showClickMarkers: Bool,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput {
+        throw StoryboardNotImplementedError()
+    }
+
+    func generateGIFStoryboard(
+        sourceURL: URL,
+        maxFrames: Int,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput {
+        throw StoryboardNotImplementedError()
     }
 }
 
@@ -352,21 +434,170 @@ public protocol SmartElementProbing: Sendable {
 ///
 /// 返回的矩形一律是 AppKit 全局坐标（Y 向上），像素 → 全局的换算在适配器内完成。
 public protocol SmartVisionDetecting: Sendable {
+    /// 一次生成单屏 1x 对比度保留灰度图（供表格直扫、文本列精修与 AX 可见边界验真共用）
+    func makeOrthogonalGrayImage(in image: CGImage, screenFrame: CGRect) async -> OrthogonalGrayImage?
     /// 识别文本行（用于「先选一行字」的默认层级）
     func detectTextLines(in image: CGImage, screenFrame: CGRect) async -> [CGRect]
-    /// 识别版面视觉矩形（卡片/图片/分区块，用于 AX 不可用时的兜底）
+    /// 识别版面视觉矩形（严格轴对齐直角卡片/图片/分区块，用于 AX 不可用时的兜底）
     func detectVisualRects(in image: CGImage, screenFrame: CGRect) async -> [CGRect]
-    /// 识别表格结构（整表 / 行 / 列 / 单元格）。
-    /// - Parameters:
-    ///   - image: 整屏截图
-    ///   - screenFrame: 该屏全局 frame（像素 → 全局坐标换算用）
-    ///   - candidateRects: 候选区域（视觉矩形），限定在这些区域内找横竖线，避免全图开销与误检
-    /// - Returns: 全局 Y-up 坐标的表格结构；未识别到返回空数组
+    /// 识别表格结构（整表 / 行 / 列 / 单元格），优先复用已生成的 `precomputedGray` 避免重复降采样。
     func detectVisualTables(
         in image: CGImage,
         screenFrame: CGRect,
-        candidateRects: [CGRect]
+        textLines: [CGRect],
+        candidateRects: [CGRect],
+        precomputedGray: OrthogonalGrayImage?
     ) async -> [DetectedVisualTable]
+    /// 识别二维码 / 二维条码（光学验真，无边框白底二维码亦能精准命中）
+    func detectBarcodes(in image: CGImage, screenFrame: CGRect) async -> [CGRect]
+}
+
+public extension SmartVisionDetecting {
+    func detectBarcodes(in image: CGImage, screenFrame: CGRect) async -> [CGRect] {
+        []
+    }
+}
+
+// MARK: - AI 工作流（瘦身与宿主投递）
+
+/// AI 图片瘦身与短路径缓存输出产物
+public struct AIOptimizedImageArtifact: Sendable {
+    public let image: CGImage
+    public let encodedData: Data
+    public let fileURL: URL
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let byteCount: Int
+    public let estimatedTokens: Int
+    public let isPNG: Bool
+
+    public init(
+        image: CGImage,
+        encodedData: Data,
+        fileURL: URL,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        byteCount: Int,
+        estimatedTokens: Int,
+        isPNG: Bool
+    ) {
+        self.image = image
+        self.encodedData = encodedData
+        self.fileURL = fileURL
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.byteCount = byteCount
+        self.estimatedTokens = estimatedTokens
+        self.isPNG = isPNG
+    }
+}
+
+/// AI 图片瘦身与局部裁切端口。适配器：`AIImageOptimizer`
+public protocol AIImageOptimizing: Sendable {
+    func optimize(_ image: CGImage, tier: AIImageQualityTier, prefix: String) throws -> AIOptimizedImageArtifact
+    func cropAndOptimize(_ image: CGImage, normalizedRect: CGRect, tier: AIImageQualityTier, prefix: String) throws -> AIOptimizedImageArtifact
+    func optimizeForDelivery(
+        _ image: CGImage,
+        tier: AIImageQualityTier,
+        prefix: String,
+        allowTallSlicing: Bool
+    ) throws -> [AIOptimizedImageArtifact]
+}
+
+public extension AIImageOptimizing {
+    func optimizeForDelivery(
+        _ image: CGImage,
+        tier: AIImageQualityTier,
+        prefix: String,
+        allowTallSlicing: Bool
+    ) throws -> [AIOptimizedImageArtifact] {
+        [try optimize(image, tier: tier, prefix: prefix)]
+    }
+}
+
+/// Agent 投递执行结果
+public struct AgentDeliveryOutcome: Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        /// 已写剪贴板、切回目标宿主并自动投递 ⌘V
+        case pastedToHost
+        /// 无辅助功能权限或关闭了自动粘贴：已写剪贴板并切窗，待用户按 ⌘V
+        case copiedAndActivated
+        /// 未检测到在线 Agent 宿主：已按 AI 标准压图写剪贴板并落盘短路径
+        case fallbackCopiedOnly
+    }
+    public let status: Status
+    public let targetHostName: String?
+    public let targetBundleID: String?
+    public let targetMode: AgentDeliveryMode?
+    public let byteCount: Int
+    public let estimatedTokens: Int
+    public let shortPath: String
+
+    public init(
+        status: Status,
+        targetHostName: String?,
+        targetBundleID: String? = nil,
+        targetMode: AgentDeliveryMode?,
+        byteCount: Int,
+        estimatedTokens: Int,
+        shortPath: String
+    ) {
+        self.status = status
+        self.targetHostName = targetHostName
+        self.targetBundleID = targetBundleID
+        self.targetMode = targetMode
+        self.byteCount = byteCount
+        self.estimatedTokens = estimatedTokens
+        self.shortPath = shortPath
+    }
+}
+
+/// Agent 宿主追踪与 GUI/TUI 双协议投递端口。适配器：`AgentDeliveryAdapter`
+@MainActor
+public protocol AgentDelivering: AnyObject {
+    func activeHosts(settings: AIWorkflowSettings) -> [ActiveAgentHost]
+    func preferredHost(pinnedBundleID: String?, settings: AIWorkflowSettings) -> ActiveAgentHost?
+    func deliver(
+        artifacts: [AIOptimizedImageArtifact],
+        supplementaryText: String?,
+        pinnedBundleID: String?,
+        settings: AIWorkflowSettings
+    ) async -> AgentDeliveryOutcome
+}
+
+// MARK: - 原生离线翻译（F5）
+
+/// 原生离线翻译结果（零联网，使用 macOS 系统 Translation 框架）
+public struct OfflineTranslationResult: Equatable, Sendable {
+    public let sourceText: String
+    public let translatedText: String
+    public let sourceLanguageCode: String
+    public let targetLanguageCode: String
+
+    public init(
+        sourceText: String,
+        translatedText: String,
+        sourceLanguageCode: String,
+        targetLanguageCode: String
+    ) {
+        self.sourceText = sourceText
+        self.translatedText = translatedText
+        self.sourceLanguageCode = sourceLanguageCode
+        self.targetLanguageCode = targetLanguageCode
+    }
+}
+
+/// 离线翻译状态/错误语义（区分语言包未下载、不支持语向与运行时错误）
+public enum OfflineTranslationError: Error, Equatable, Sendable {
+    case emptyInput
+    case unsupportedLanguagePair(source: String, target: String)
+    case languagePackDownloadRequired(source: String, target: String)
+    case translationFailed(String)
+}
+
+/// 本地离线翻译端口。适配器：`AppleOfflineTranslator`
+public protocol OfflineTranslating: Sendable {
+    func translate(_ text: String, preferredTargetLanguage: String) async throws -> OfflineTranslationResult
 }
 
 // MARK: - 依赖容器（合成根用）
@@ -387,6 +618,8 @@ public struct Dependencies {
     public let smartElementProber: SmartElementProbing
     public let smartVisionDetector: SmartVisionDetecting
     public let videoPostProcessor: any VideoPostProcessing
+    public let aiOptimizer: any AIImageOptimizing
+    public let agentDeliverer: any AgentDelivering
 
     public init(
         screen: ScreenCapturing,
@@ -400,7 +633,9 @@ public struct Dependencies {
         recording: ScreenRecording,
         smartElementProber: SmartElementProbing,
         smartVisionDetector: SmartVisionDetecting,
-        videoPostProcessor: any VideoPostProcessing
+        videoPostProcessor: any VideoPostProcessing,
+        aiOptimizer: any AIImageOptimizing,
+        agentDeliverer: any AgentDelivering
     ) {
         self.screen = screen
         self.clipboard = clipboard
@@ -414,5 +649,7 @@ public struct Dependencies {
         self.smartElementProber = smartElementProber
         self.smartVisionDetector = smartVisionDetector
         self.videoPostProcessor = videoPostProcessor
+        self.aiOptimizer = aiOptimizer
+        self.agentDeliverer = agentDeliverer
     }
 }

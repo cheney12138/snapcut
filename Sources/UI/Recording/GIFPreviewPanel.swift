@@ -16,6 +16,9 @@ final class GIFPreviewPanel: NSPanel {
         var onCopyFile: (URL) -> Void
         var onRevealInFinder: (URL) -> Void
         var onDiscard: (URL) -> Void
+        var onSendToAI: ((URL) -> Void)? = nil
+        var onSendToAIContextMenu: ((_ anchorView: NSView, _ fileURL: URL) -> Void)? = nil
+        var aiTargetTooltipProvider: (() -> String)? = nil
     }
 
     private static let shadowMargin: CGFloat = 24
@@ -36,6 +39,7 @@ final class GIFPreviewPanel: NSPanel {
     private let metaLabel = NSTextField(labelWithString: "")
     private let gifImageView = ClickableGIFImageView()
     private var playPauseBtn: PreviewPillButton!
+    private var sendToAIBtn: PreviewPillButton!
 
     private init() {
         super.init(
@@ -80,7 +84,7 @@ final class GIFPreviewPanel: NSPanel {
         let imageInset: CGFloat = 6
         let maxStageW = visible.width * 0.68
         let maxStageH = visible.height * 0.64
-        let minCardW: CGFloat = 420
+        let minCardW: CGFloat = 520
         let minStageH: CGFloat = 180
 
         let fitScale = min(1.0, min(maxStageW / logicalW, maxStageH / logicalH))
@@ -100,6 +104,8 @@ final class GIFPreviewPanel: NSPanel {
         gifImageView.image = gifImage
         gifImageView.animates = true
         syncPlayPauseButton()
+        sendToAIBtn.isHidden = (callbacks.onSendToAI == nil)
+        sendToAIBtn.toolTip = callbacks.aiTargetTooltipProvider?() ?? "发给 AI · ⌘↩（右键切目标）"
 
         let origin = DisplayRegistry.centerOrigin(for: totalSize, on: screen)
         setFrame(CGRect(origin: origin, size: totalSize), display: true)
@@ -123,6 +129,8 @@ final class GIFPreviewPanel: NSPanel {
         removeKeyMonitor()
         gifImageView.animates = false
         gifImageView.image = nil
+        currentResult = nil
+        callbacks = nil
         orderOut(nil)
     }
 
@@ -197,6 +205,17 @@ final class GIFPreviewPanel: NSPanel {
         playPauseBtn = PreviewPillButton(symbol: "pause.fill", title: "暂停", style: .normal) { [weak self] in
             self?.togglePlayPause()
         }
+        sendToAIBtn = PreviewPillButton(
+            image: TBIcon.image(.sendToAI, pointSize: 11.5),
+            title: "发给 AI",
+            style: .normal
+        ) { [weak self] in
+            self?.performSendToAI()
+        }
+        sendToAIBtn.toolTip = "发给 AI · ⌘↩（右键切目标）"
+        sendToAIBtn.onRightClick = { [weak self] view in
+            self?.presentSendToAIContextMenu(anchoredTo: view)
+        }
         let copyBtn = PreviewPillButton(symbol: "doc.on.doc", title: "复制文件", style: .primary) { [weak self] in
             self?.performCopyFile()
         }
@@ -215,8 +234,9 @@ final class GIFPreviewPanel: NSPanel {
         let spacer = NSView()
         spacer.translatesAutoresizingMaskIntoConstraints = false
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let footerStack = NSStackView(views: [playPauseBtn, spacer, copyBtn, finderBtn, discardBtn])
+        let footerStack = NSStackView(views: [playPauseBtn, spacer, sendToAIBtn, copyBtn, finderBtn, discardBtn])
         footerStack.orientation = .horizontal
         footerStack.alignment = .centerY
         footerStack.spacing = 8
@@ -303,6 +323,19 @@ final class GIFPreviewPanel: NSPanel {
         dismiss()
     }
 
+    private func performSendToAI() {
+        guard let url = currentResult?.fileURL,
+              let handler = callbacks?.onSendToAI
+        else { return }
+        dismiss()
+        handler(url)
+    }
+
+    private func presentSendToAIContextMenu(anchoredTo anchor: NSView) {
+        guard let url = currentResult?.fileURL else { return }
+        callbacks?.onSendToAIContextMenu?(anchor, url)
+    }
+
     private func installKeyMonitor() {
         removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -317,6 +350,16 @@ final class GIFPreviewPanel: NSPanel {
                 }
                 if mods == .command, Int(event.keyCode) == kVK_ANSI_C {
                     self.performCopyFile()
+                    return true
+                }
+                if mods == [.command, .option],
+                   Int(event.keyCode) == kVK_Return || Int(event.keyCode) == kVK_ANSI_KeypadEnter {
+                    self.presentSendToAIContextMenu(anchoredTo: self.sendToAIBtn)
+                    return true
+                }
+                if mods == .command,
+                   Int(event.keyCode) == kVK_Return || Int(event.keyCode) == kVK_ANSI_KeypadEnter {
+                    self.performSendToAI()
                     return true
                 }
                 if mods.isEmpty,
@@ -462,13 +505,24 @@ private final class PreviewPillButton: NSView {
         }
     }
 
+    var onRightClick: ((NSView) -> Void)?
+
     private let style: Style
     private let icon = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private let onTap: () -> Void
     private var tracking: NSTrackingArea?
 
-    init(symbol: String, title: String, style: Style, onTap: @escaping () -> Void) {
+    convenience init(symbol: String, title: String, style: Style, onTap: @escaping () -> Void) {
+        self.init(
+            image: Self.symbolImage(named: symbol),
+            title: title,
+            style: style,
+            onTap: onTap
+        )
+    }
+
+    init(image: NSImage?, title: String, style: Style, onTap: @escaping () -> Void) {
         self.style = style
         self.onTap = onTap
         super.init(frame: .zero)
@@ -478,13 +532,14 @@ private final class PreviewPillButton: NSView {
         layer?.backgroundColor = style.idleBg.cgColor
 
         icon.contentTintColor = style.foreground
+        icon.imageScaling = .scaleProportionallyDown
         icon.translatesAutoresizingMaskIntoConstraints = false
 
         label.font = .systemFont(ofSize: 11.5, weight: .medium)
         label.textColor = style.foreground
         label.translatesAutoresizingMaskIntoConstraints = false
 
-        update(symbol: symbol, title: title)
+        update(image: image, title: title)
 
         let stack = NSStackView(views: [icon, label])
         stack.orientation = .horizontal
@@ -504,10 +559,18 @@ private final class PreviewPillButton: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(symbol: String, title: String) {
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+    private static func symbolImage(named symbol: String) -> NSImage? {
+        NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11.5, weight: .medium))
+    }
+
+    func update(image: NSImage?, title: String) {
+        icon.image = image
         label.stringValue = title
+    }
+
+    func update(symbol: String, title: String) {
+        update(image: Self.symbolImage(named: symbol), title: title)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -543,5 +606,13 @@ private final class PreviewPillButton: NSView {
         if bounds.contains(pt) {
             onTap()
         }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard let onRightClick else {
+            super.rightMouseDown(with: event)
+            return
+        }
+        onRightClick(self)
     }
 }

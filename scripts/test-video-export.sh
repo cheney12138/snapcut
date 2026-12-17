@@ -13,14 +13,20 @@ mkdir -p "$OUT_DIR" "$MOD_CACHE"
 SRC_FILES=(
     Sources/Core/Domain/AnnotationModel.swift
     Sources/Core/Domain/HistoryRecord.swift
+    Sources/Core/Domain/ImageExportPolicy.swift
+    Sources/Core/Domain/OrthogonalTableGridAnalyzer.swift
     Sources/Core/Domain/RGBAColor.swift
     Sources/Core/Domain/RecordingModel.swift
     Sources/Core/Domain/SensitiveTextDetector.swift
     Sources/Core/Domain/SmartSelectionModel.swift
     Sources/Core/Domain/StructuredOCR.swift
+    Sources/Core/Domain/AIExportPolicy.swift
+    Sources/Core/Domain/AgentHostModel.swift
+    Sources/Core/Domain/RecordingTimelineModel.swift
     Sources/Core/Ports/Ports.swift
     Sources/Core/Shared/Log.swift
     Sources/Adapters/Recording/OptimizedGIFEncoder.swift
+    Sources/Adapters/Recording/VideoStoryboardGenerator.swift
     Sources/Adapters/Recording/VideoPostProcessor.swift
     scripts/TestVideoExportMain.swift
 )

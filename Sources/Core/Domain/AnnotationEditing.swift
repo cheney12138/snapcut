@@ -13,9 +13,9 @@ import Foundation
 public enum AnnotationHandle: Equatable, Hashable, Sendable {
     /// 标注本体（整条平移）
     case body
-    /// 起点手柄（`.arrow` / `.highlight`）
+    /// 起点手柄（`.arrow` / `.highlight` / `.ruler`）
     case start
-    /// 终点手柄（`.arrow` / `.highlight`）
+    /// 终点手柄（`.arrow` / `.highlight` / `.ruler`）
     case end
     /// 左上角（`.rect` / `.mosaic` / `.spotlight` / `.ellipse`）
     case topLeft
@@ -154,6 +154,8 @@ public enum AnnotationEditorGeometry {
             return rect(from: from, to: to)
         case .highlight(let from, let to):
             return rect(from: from, to: to)
+        case .ruler(let from, let to):
+            return rect(from: from, to: to)
         case .rect(let r):
             return normalized(r)
         case .mosaic(let r):
@@ -223,6 +225,11 @@ public enum AnnotationEditorGeometry {
                 AnnotationHandlePoint(handle: .start, point: from),
                 AnnotationHandlePoint(handle: .end, point: to)
             ]
+        case .ruler(let from, let to):
+            return [
+                AnnotationHandlePoint(handle: .start, point: from),
+                AnnotationHandlePoint(handle: .end, point: to)
+            ]
         case .rect(let r), .mosaic(let r), .spotlight(let r):
             return corners(of: normalized(r))
         case .ellipse:
@@ -269,12 +276,14 @@ public enum AnnotationEditorGeometry {
     ///
     /// - `textMetricsProvider`：UI 用 CoreText 量出的精确排版度量（优先，1:1 贴合视觉字形）
     /// - `textSizeProvider`：只有宽高的旧口径（向后兼容，同样按基线对齐）
+    /// - `solidShapesBorderOnly`：画图工具激活时设为 `true`，使聚光灯/马赛克仅命中描边环、内部穿透以便在亮区内叠画（极小块塌陷时仍整块可点）
     public static func hitTestBody(
         at point: CGPoint,
         in annotations: [AnnotationModel],
         textMetricsProvider: (AnnotationModel) -> AnnotationTextMetrics? = { _ in nil },
         textSizeProvider: (AnnotationModel) -> CGSize? = { _ in nil },
-        tolerance: CGFloat = 8
+        tolerance: CGFloat = 8,
+        solidShapesBorderOnly: Bool = false
     ) -> Int? {
         for index in annotations.indices.reversed() {
             if hitTestBody(
@@ -282,7 +291,8 @@ public enum AnnotationEditorGeometry {
                 for: annotations[index],
                 textMetrics: textMetricsProvider(annotations[index]),
                 textSize: textSizeProvider(annotations[index]),
-                tolerance: tolerance
+                tolerance: tolerance,
+                solidShapesBorderOnly: solidShapesBorderOnly
             ) {
                 return index
             }
@@ -296,7 +306,8 @@ public enum AnnotationEditorGeometry {
         for annotation: AnnotationModel,
         textMetrics: AnnotationTextMetrics? = nil,
         textSize: CGSize? = nil,
-        tolerance: CGFloat = 8
+        tolerance: CGFloat = 8,
+        solidShapesBorderOnly: Bool = false
     ) -> Bool {
         switch annotation.shape {
         case .arrow(let from, let to), .highlight(let from, let to):
@@ -304,6 +315,10 @@ public enum AnnotationEditorGeometry {
             if case .highlight = annotation.shape {
                 limit = max(limit, annotation.strokeWidth * 1.5)
             }
+            return distanceToSegment(point, from, to) <= limit
+
+        case .ruler(let from, let to):
+            let limit = max(10, strokeTolerance(tolerance: tolerance, strokeWidth: annotation.strokeWidth))
             return distanceToSegment(point, from, to) <= limit
 
         case .rect(let r):
@@ -334,12 +349,18 @@ public enum AnnotationEditorGeometry {
             let band = limit / ((rx + ry) / 2)
             return normalizedRadius >= max(0, 1 - band) && normalizedRadius <= 1 + band
 
-        case .mosaic(let r):
-            return normalized(r).insetBy(dx: -4, dy: -4).contains(point)
-
-        case .spotlight(let r):
-            // 与马赛克同款实体命中：洞口区域整块可点（重叠时倒序遍历保证上层标注优先）
-            return normalized(r).insetBy(dx: -4, dy: -4).contains(point)
+        case .mosaic(let r), .spotlight(let r):
+            let norm = normalized(r)
+            if !solidShapesBorderOnly {
+                return norm.insetBy(dx: -4, dy: -4).contains(point)
+            }
+            let limit = max(tolerance, 8)
+            let outer = norm.insetBy(dx: -limit, dy: -limit)
+            guard outer.contains(point) else { return false }
+            let inner = norm.insetBy(dx: limit, dy: limit)
+            // 极小块（如单行文字的自动脱敏马赛克块）内缩塌陷时整块仍可点中，避免删不掉
+            if inner.width <= 0 || inner.height <= 0 { return true }
+            return !inner.contains(point)
 
         case .sequence(let anchor):
             return distance(point, anchor) <= sequenceRadius(strokeWidth: annotation.strokeWidth) + 4
@@ -389,6 +410,16 @@ public enum AnnotationEditorGeometry {
                 return replacing(annotation, with: .highlight(from: moved(from, by: delta), to: to))
             case .end:
                 return replacing(annotation, with: .highlight(from: from, to: moved(to, by: delta)))
+            default:
+                return annotation
+            }
+
+        case .ruler(let from, let to):
+            switch handle {
+            case .start:
+                return replacing(annotation, with: .ruler(from: moved(from, by: delta), to: to))
+            case .end:
+                return replacing(annotation, with: .ruler(from: from, to: moved(to, by: delta)))
             default:
                 return annotation
             }

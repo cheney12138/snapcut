@@ -51,6 +51,18 @@
 - 一次提交 = 一个可验证的成果；多轮返工压进同一个提交，提交信息用病例体
   （现象 / 证据 / 为什么 / 否掉了什么）。
 
+## 发版与版本号纪律（完整手册见 `docs/08-release-and-autoupdate.md`）
+
+- **严格三段式 SemVer（`MAJOR.MINOR.PATCH`）**：自 `0.7.0.1` 后永久停用四段号；
+  `CFBundleVersion` 由 `mcak release` 自动写 12 位时间戳 `YYYYMMDDHHMM` 供 Sparkle 单调比大小。
+- **四档定位与准入**：
+  - **本地开发构建**：日常 `mcak dev` 自用迭代，**绝不推线上 `appcast`**；
+  - **Patch（`0.X.Y`）**：只放修复与体感急救，不夹带新大模块（紧急 P0 当天发；常规小修攒 3~5 个、每周最多 1 次）；
+  - **Minor（`0.X.0`）**：成体系的完整 Milestone 能力，**须先本机跑满 2~3 天真实狗粮**（每 2~4 周 1 次，下一版起跳 `0.8.0`）；
+  - **Major（`1.0.0`）**：五大核心支柱定型、多屏与双权限经外部用户长期验证、配置与本地存储结构稳定。
+- **准出闸门**：工作区干净 → 顺序跑通 `./scripts/check-architecture.sh` 与受影响单测（Release/Debug 双口径零警告）→ `mcak doctor` → 统一用 `mcak release <版本号>` 出包 → DMG 与 `appcast.xml` 同挂最新 GitHub Release 并打 `vX.Y.Z` tag → `mcak update status` / `curl` 验证 `200` 且含 `edSignature`。
+- **发版与宣传解耦**：Patch 静默推更新；Minor 跑完狗粮确认稳定后再统一发版并更新 `README` / 宣传视频。
+
 ## 诊断方法
 
 - 日志：`log stream --predicate 'subsystem == "app.snapcut"'`（或 `make tail`）。

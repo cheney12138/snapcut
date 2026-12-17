@@ -18,6 +18,8 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         case ellipse(center: CGPoint, radiusX: CGFloat, radiusY: CGFloat)
         /// 聚光灯：矩形洞口区域保持原始亮度，其余画面统一压暗（多洞口共享同一层暗罩，绝不叠黑）
         case spotlight(CGRect)
+        /// 像素测距矢量标尺
+        case ruler(from: CGPoint, to: CGPoint)
     }
 
     /// 打码风格（仅 `.mosaic` 使用；旧存档无此字段 ⇒ 默认像素化，行为零变化）
@@ -51,6 +53,8 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
     public var spotlightCornerStyle: SpotlightCornerStyle = .rounded
     /// 聚光灯压暗浓度（仅 `.spotlight` 使用，渲染时钳制 0.25...0.85）
     public var spotlightDimOpacity: CGFloat = 0.55
+    /// 标尺读数单位（仅 `.ruler` 使用；false 表示逻辑 `pt`，true 表示物理 `px`）
+    public var rulerShowPixels: Bool = false
 
     public init(
         shape: Shape,
@@ -62,7 +66,8 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         isAutoRedacted: Bool = false,
         redactStyle: RedactStyle = .pixelate,
         spotlightCornerStyle: SpotlightCornerStyle = .rounded,
-        spotlightDimOpacity: CGFloat = 0.55
+        spotlightDimOpacity: CGFloat = 0.55,
+        rulerShowPixels: Bool = false
     ) {
         self.shape = shape
         self.colorIndex = colorIndex
@@ -74,6 +79,7 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         self.redactStyle = redactStyle
         self.spotlightCornerStyle = spotlightCornerStyle
         self.spotlightDimOpacity = spotlightDimOpacity
+        self.rulerShowPixels = rulerShowPixels
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -87,6 +93,7 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         case redactStyle
         case spotlightCornerStyle
         case spotlightDimOpacity
+        case rulerShowPixels
     }
 
     public init(from decoder: Decoder) throws {
@@ -105,6 +112,7 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
             forKey: .spotlightCornerStyle
         )) ?? .rounded
         spotlightDimOpacity = try container.decodeIfPresent(CGFloat.self, forKey: .spotlightDimOpacity) ?? 0.55
+        rulerShowPixels = (try? container.decodeIfPresent(Bool.self, forKey: .rulerShowPixels)) ?? false
     }
 
     /// 调色板（领域值类型，UI 负责转 NSColor/CGColor）
@@ -141,6 +149,11 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
             )
         case .spotlight(let rect):
             copy.shape = .spotlight(rect.offsetBy(dx: dx, dy: dy))
+        case .ruler(let from, let to):
+            copy.shape = .ruler(
+                from: CGPoint(x: from.x + dx, y: from.y + dy),
+                to: CGPoint(x: to.x + dx, y: to.y + dy)
+            )
         }
         return copy
     }
@@ -187,8 +200,152 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
                 x: rect.minX * factor, y: rect.minY * factor,
                 width: rect.width * factor, height: rect.height * factor
             ))
+        case .ruler(let from, let to):
+            copy.shape = .ruler(
+                from: CGPoint(x: from.x * factor, y: from.y * factor),
+                to: CGPoint(x: to.x * factor, y: to.y * factor)
+            )
         }
         return copy
+    }
+
+    /// 标注的近似轴对齐包围盒（纯领域几何，不依赖 AnnotationEditing.swift，供边界钳制等使用）
+    internal func approximateBoundingRect() -> CGRect {
+        switch shape {
+        case .arrow(let from, let to), .highlight(let from, let to), .ruler(let from, let to):
+            return CGRect(
+                x: min(from.x, to.x),
+                y: min(from.y, to.y),
+                width: abs(to.x - from.x),
+                height: abs(to.y - from.y)
+            )
+        case .rect(let r), .mosaic(let r), .spotlight(let r):
+            return CGRect(
+                x: min(r.minX, r.maxX),
+                y: min(r.minY, r.maxY),
+                width: abs(r.width),
+                height: abs(r.height)
+            )
+        case .ellipse(let center, let radiusX, let radiusY):
+            let rx = abs(radiusX)
+            let ry = abs(radiusY)
+            return CGRect(x: center.x - rx, y: center.y - ry, width: rx * 2, height: ry * 2)
+        case .sequence(let anchor):
+            let diameter = max(24, min(34, 20 + strokeWidth * 2))
+            let radius = diameter / 2 + 2
+            return CGRect(x: anchor.x - radius, y: anchor.y - radius, width: radius * 2, height: radius * 2)
+        case .text(let anchor):
+            let resolvedFontSize = max(1, fontSize)
+            let width = max(48, CGFloat((text ?? "").count) * resolvedFontSize * 0.65)
+            let ascent = resolvedFontSize * 0.95
+            let descent = resolvedFontSize * 0.28
+            return CGRect(x: anchor.x, y: anchor.y - ascent, width: width, height: ascent + descent)
+        }
+    }
+
+    /// 纯领域标尺读数格式化（供 CGRenderer 与 AnnotationManifestFormatter 统一口径）
+    public static func formattedRulerLabel(
+        from: CGPoint,
+        to: CGPoint,
+        scale: CGFloat = 1.0,
+        showPixels: Bool = false
+    ) -> String {
+        let ptLen = hypot(to.x - from.x, to.y - from.y)
+        guard ptLen.isFinite else {
+            return showPixels ? "1px" : "1pt"
+        }
+        if showPixels {
+            let safeScale = scale.isFinite ? max(1, scale) : 1
+            let px = max(1, Int((ptLen * safeScale).rounded()))
+            return "\(px)px"
+        } else {
+            let pt = max(1, Int(ptLen.rounded()))
+            return "\(pt)pt"
+        }
+    }
+}
+
+/// 标注工具跨会话属性偏好（纯领域值类型，支持 Codable 向后兼容解码）
+public struct AnnotationPreferences: Equatable, Sendable, Codable {
+    public static let preferenceDefaultsKey = "snapcut.annotationPreferences.v1"
+    public static let `default` = AnnotationPreferences()
+    public static let validTextFontSizes: [CGFloat] = [12, 14, 17, 21]
+
+    public var colorIndex: Int
+    public var strokeWidth: CGFloat
+    public var textFontSize: CGFloat
+    public var redactStyle: AnnotationModel.RedactStyle
+    public var spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle
+    public var spotlightDimOpacity: CGFloat
+
+    public init(
+        colorIndex: Int = 0,
+        strokeWidth: CGFloat = 2,
+        textFontSize: CGFloat = 14,
+        redactStyle: AnnotationModel.RedactStyle = .pixelate,
+        spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded,
+        spotlightDimOpacity: CGFloat = 0.55
+    ) {
+        self.colorIndex = colorIndex
+        self.strokeWidth = strokeWidth
+        self.textFontSize = textFontSize
+        self.redactStyle = redactStyle
+        self.spotlightCornerStyle = spotlightCornerStyle
+        self.spotlightDimOpacity = spotlightDimOpacity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case colorIndex
+        case strokeWidth
+        case textFontSize
+        case redactStyle
+        case spotlightCornerStyle
+        case spotlightDimOpacity
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        colorIndex = try container.decodeIfPresent(Int.self, forKey: .colorIndex) ?? 0
+        strokeWidth = try container.decodeIfPresent(CGFloat.self, forKey: .strokeWidth) ?? 2
+        textFontSize = try container.decodeIfPresent(CGFloat.self, forKey: .textFontSize) ?? 14
+        redactStyle = (try? container.decodeIfPresent(
+            AnnotationModel.RedactStyle.self,
+            forKey: .redactStyle
+        )) ?? .pixelate
+        spotlightCornerStyle = (try? container.decodeIfPresent(
+            AnnotationModel.SpotlightCornerStyle.self,
+            forKey: .spotlightCornerStyle
+        )) ?? .rounded
+        spotlightDimOpacity = try container.decodeIfPresent(
+            CGFloat.self,
+            forKey: .spotlightDimOpacity
+        ) ?? 0.55
+    }
+
+    /// 钳制各属性到合法取值范围（NaN/Inf 回落默认值，字号贴近有效字阶）
+    public func clamped(paletteCount: Int = AnnotationModel.palette.count) -> AnnotationPreferences {
+        let maxColorIndex = max(1, paletteCount) - 1
+        let clampedColor = min(max(0, colorIndex), maxColorIndex)
+        let finiteStroke = strokeWidth.isFinite ? strokeWidth : 2
+        let clampedStroke = min(max(1, finiteStroke), 12)
+        let clampedFontSize: CGFloat
+        if textFontSize.isFinite {
+            clampedFontSize = Self.validTextFontSizes.min(by: {
+                abs($0 - textFontSize) < abs($1 - textFontSize)
+            }) ?? 14
+        } else {
+            clampedFontSize = 14
+        }
+        let finiteOpacity = spotlightDimOpacity.isFinite ? spotlightDimOpacity : 0.55
+        let clampedOpacity = min(max(0.25, finiteOpacity), 0.85)
+        return AnnotationPreferences(
+            colorIndex: clampedColor,
+            strokeWidth: clampedStroke,
+            textFontSize: clampedFontSize,
+            redactStyle: redactStyle,
+            spotlightCornerStyle: spotlightCornerStyle,
+            spotlightDimOpacity: clampedOpacity
+        )
     }
 }
 
@@ -286,6 +443,80 @@ final class AnnotationStore {
         pushUndo()
         annotations.remove(at: index)
         return true
+    }
+
+    /// 快速复刻指定下标的标注（⌘D）：偏移并回夹在画布内；`.sequence` 自动取 `nextSequenceNumber()`；
+    /// 自动压入单步撤销栈并清空重做栈。返回新副本下标，越界返回 nil。
+    @discardableResult
+    func duplicate(
+        at index: Int,
+        offset: CGPoint = CGPoint(x: 16, y: 16),
+        canvasSize: CGSize
+    ) -> Int? {
+        guard annotations.indices.contains(index) else { return nil }
+        let source = annotations[index]
+        let dx: CGFloat
+        let dy: CGFloat
+        if canvasSize.width > 0, canvasSize.height > 0 {
+            let bounds = source.approximateBoundingRect()
+            dx = Self.safeAxisDelta(
+                minCoord: bounds.minX,
+                maxCoord: bounds.maxX,
+                canvasExtent: canvasSize.width,
+                preferredDelta: offset.x
+            )
+            dy = Self.safeAxisDelta(
+                minCoord: bounds.minY,
+                maxCoord: bounds.maxY,
+                canvasExtent: canvasSize.height,
+                preferredDelta: offset.y
+            )
+        } else {
+            dx = offset.x
+            dy = offset.y
+        }
+        var copy = source.offsetBy(dx: dx, dy: dy)
+        if case .sequence = copy.shape {
+            copy.index = nextSequenceNumber()
+        }
+        add(copy)
+        return annotations.count - 1
+    }
+
+    private static func safeAxisDelta(
+        minCoord: CGFloat,
+        maxCoord: CGFloat,
+        canvasExtent: CGFloat,
+        preferredDelta: CGFloat
+    ) -> CGFloat {
+        guard canvasExtent > 0, minCoord.isFinite, maxCoord.isFinite, preferredDelta.isFinite else {
+            return preferredDelta
+        }
+        let span = max(0, maxCoord - minCoord)
+        guard span <= canvasExtent else { return 0 }
+
+        let maxAllowedOrigin = canvasExtent - span
+        let forwardOrigin = minCoord + preferredDelta
+        if forwardOrigin >= 0 && forwardOrigin <= maxAllowedOrigin {
+            return preferredDelta
+        }
+
+        let backwardOrigin = minCoord - preferredDelta
+        if backwardOrigin >= 0 && backwardOrigin <= maxAllowedOrigin {
+            return -preferredDelta
+        }
+
+        let clampedForward = min(max(forwardOrigin, 0), maxAllowedOrigin)
+        let clampedBackward = min(max(backwardOrigin, 0), maxAllowedOrigin)
+        let forwardDelta = clampedForward - minCoord
+        let backwardDelta = clampedBackward - minCoord
+        if abs(forwardDelta) > 0.001 {
+            return forwardDelta
+        }
+        if abs(backwardDelta) > 0.001 {
+            return backwardDelta
+        }
+        return 0
     }
 
     /// 修改选中标注的样式（颜色 / 线宽 / 字号）；只有实际变化才压栈并返回 true

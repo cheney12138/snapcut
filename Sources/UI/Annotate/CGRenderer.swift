@@ -28,11 +28,19 @@ enum CGRenderer {
     /// cgContext 即 Y-down；导出 composite 的上下文是 Y-up + 已翻转标注层坐标系）。
     /// 文字绘制需要局部翻转，两种上下文的翻转次数不同（病例：编辑器画布上
     /// 文字倒置——Y-down 上下文里又翻了一次）
-    static func render(annotations: [AnnotationModel], in size: CGSize, context: CGContext, contextIsYDown: Bool = false) {
+    static func render(
+        annotations: [AnnotationModel],
+        in size: CGSize,
+        context: CGContext,
+        contextIsYDown: Bool = false,
+        scale: CGFloat? = nil
+    ) {
         // 先铺聚光灯暗罩（第 2 层），再画其余矢量标注（第 3 层）——顺序即层级
         drawSpotlights(annotations, in: size, context: context)
+        let rawScale = scale ?? hypot(context.ctm.a, context.ctm.b)
+        let resolvedScale = rawScale.isFinite ? max(1, rawScale) : 1
         for annotation in annotations {
-            draw(annotation, in: size, context: context, yDown: contextIsYDown)
+            draw(annotation, in: size, context: context, yDown: contextIsYDown, scale: resolvedScale)
         }
     }
 
@@ -56,7 +64,7 @@ enum CGRenderer {
         ctx.scaleBy(x: 1, y: -1)
         ctx.scaleBy(x: scale, y: scale)
         let pointSize = CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
-        render(annotations: annotations, in: pointSize, context: ctx)
+        render(annotations: annotations, in: pointSize, context: ctx, scale: scale)
         ctx.restoreGState()
         guard let output = ctx.makeImage() else { return base }
         return output
@@ -127,7 +135,7 @@ enum CGRenderer {
 
     // MARK: - 单个标注绘制
 
-    private static func draw(_ a: AnnotationModel, in size: CGSize, context: CGContext, yDown: Bool) {
+    private static func draw(_ a: AnnotationModel, in size: CGSize, context: CGContext, yDown: Bool, scale: CGFloat) {
         let color = NSColor(cgColor: a.color.cgColor) ?? .red
         let width = max(1.5, a.strokeWidth)  // 连续粗细：2-6pt 直接作为线宽（下限 1.5 兜底）
         context.saveGState()
@@ -184,6 +192,18 @@ enum CGRenderer {
                 x: center.x - abs(radiusX), y: center.y - abs(radiusY),
                 width: abs(radiusX) * 2, height: abs(radiusY) * 2)
             context.strokeEllipse(in: normalized(r))
+
+        case .ruler(let from, let to):
+            drawRuler(
+                from: from,
+                to: to,
+                annotation: a,
+                color: color,
+                canvasSize: size,
+                scale: scale,
+                yDown: yDown,
+                in: context
+            )
         }
         // ⚠️ 翻转上下文（Y-down 宿主）里椭圆中心坐标与其他 shape 一致——
         // 都在标注本地坐标系，无需单独处理
@@ -387,6 +407,168 @@ enum CGRenderer {
                 : NSColor.black.withAlphaComponent(0.28)).cgColor
         )
         context.translateBy(x: anchor.x, y: anchor.y)
+        context.scaleBy(x: 1, y: -1)
+        context.textMatrix = .identity
+        CTLineDraw(line, context)
+        context.restoreGState()
+    }
+
+    /// 像素测距矢量标尺：主测距线 + 两端垂直 T 形端线 + 洁净外置等宽读数胶囊（编辑预览与高清导出共用）
+    private static func drawRuler(
+        from: CGPoint,
+        to: CGPoint,
+        annotation: AnnotationModel,
+        color: NSColor,
+        canvasSize: CGSize,
+        scale: CGFloat,
+        yDown: Bool,
+        in context: CGContext
+    ) {
+        let dx = to.x - from.x
+        let dy = to.y - from.y
+        let length = hypot(dx, dy)
+        let lineWidth = max(1.25, min(1.5, annotation.strokeWidth * 0.75))
+
+        // 单位切线与垂直 T 形端线法线（render/composite 内部几何均已处于 Y-down 坐标系）
+        let ux: CGFloat
+        let uy: CGFloat
+        if length > 0.001 {
+            ux = dx / length
+            uy = dy / length
+        } else {
+            ux = 1
+            uy = 0
+        }
+        let isHorizontal = abs(dx) >= abs(dy)
+        var capNx = -uy
+        var capNy = ux
+        if capNy > 0.001 || (abs(capNy) <= 0.001 && capNx < 0) {
+            capNx = -capNx
+            capNy = -capNy
+        }
+
+        // 1. 主测距线 + 两端垂直于主线的 T 形端线（4.5pt 半长，圆角末端）
+        let capHalfLength: CGFloat = 4.5
+        context.saveGState()
+        context.setStrokeColor(color.cgColor)
+        context.setLineWidth(lineWidth)
+        context.setLineCap(.round)
+        context.setLineJoin(.round)
+
+        if length > 0.001 {
+            context.move(to: from)
+            context.addLine(to: to)
+        }
+        context.move(to: CGPoint(x: from.x - capNx * capHalfLength, y: from.y - capNy * capHalfLength))
+        context.addLine(to: CGPoint(x: from.x + capNx * capHalfLength, y: from.y + capNy * capHalfLength))
+        context.move(to: CGPoint(x: to.x - capNx * capHalfLength, y: to.y - capNy * capHalfLength))
+        context.addLine(to: CGPoint(x: to.x + capNx * capHalfLength, y: to.y + capNy * capHalfLength))
+        context.strokePath()
+        context.restoreGState()
+
+        // 2. 等宽读数胶囊：始终干净外置偏移（水平向视觉上方，垂直向视觉右方；靠画布边缘时自动反向防裁切）
+        let label = AnnotationModel.formattedRulerLabel(
+            from: from,
+            to: to,
+            scale: scale,
+            showPixels: annotation.rulerShowPixels
+        )
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        let luminance = 0.299 * srgb.redComponent + 0.587 * srgb.greenComponent + 0.114 * srgb.blueComponent
+        let isLightFill = luminance > 0.64
+        let textColor = isLightFill
+            ? NSColor(srgbRed: 28 / 255, green: 28 / 255, blue: 30 / 255, alpha: 1)
+            : NSColor.white
+
+        let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+        let attributed = NSAttributedString(string: label, attributes: [
+            .font: font,
+            .foregroundColor: textColor,
+        ])
+        let line = CTLineCreateWithAttributedString(attributed)
+        let glyphBounds = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+
+        let pillWidth = max(24, ceil(glyphBounds.width) + 12)
+        let pillHeight = max(18, ceil(glyphBounds.height) + 7)
+        let mid = CGPoint(x: (from.x + to.x) * 0.5, y: (from.y + to.y) * 0.5)
+
+        let offsetDist: CGFloat
+        var labelNx: CGFloat
+        var labelNy: CGFloat
+        if isHorizontal {
+            labelNx = 0
+            labelNy = -1
+            offsetDist = pillHeight * 0.5 + 5
+            if canvasSize.height >= pillHeight + 8,
+               mid.y - offsetDist - pillHeight * 0.5 < 4,
+               mid.y + offsetDist + pillHeight * 0.5 <= canvasSize.height - 4 {
+                labelNy = 1
+            }
+        } else {
+            labelNx = 1
+            labelNy = 0
+            offsetDist = pillWidth * 0.5 + 6
+            if canvasSize.width >= pillWidth + 8,
+               mid.x + offsetDist + pillWidth * 0.5 > canvasSize.width - 4,
+               mid.x - offsetDist - pillWidth * 0.5 >= 4 {
+                labelNx = -1
+            }
+        }
+
+        var pillCenter = CGPoint(x: mid.x + labelNx * offsetDist, y: mid.y + labelNy * offsetDist)
+        if canvasSize.width >= pillWidth + 8 {
+            pillCenter.x = min(max(pillCenter.x, pillWidth * 0.5 + 4), canvasSize.width - pillWidth * 0.5 - 4)
+        }
+        if canvasSize.height >= pillHeight + 8 {
+            pillCenter.y = min(max(pillCenter.y, pillHeight * 0.5 + 4), canvasSize.height - pillHeight * 0.5 - 4)
+        }
+
+        let pillRect = CGRect(
+            x: pillCenter.x - pillWidth * 0.5,
+            y: pillCenter.y - pillHeight * 0.5,
+            width: pillWidth,
+            height: pillHeight
+        )
+        let pillCornerRadius = pillHeight * 0.5
+        let pillPath = CGPath(
+            roundedRect: pillRect,
+            cornerWidth: pillCornerRadius,
+            cornerHeight: pillCornerRadius,
+            transform: nil
+        )
+
+        let ySign: CGFloat = yDown ? 1 : -1
+        context.saveGState()
+        context.setShadow(
+            offset: CGSize(width: 0, height: ySign * 1.0),
+            blur: 3.0,
+            color: NSColor.black.withAlphaComponent(0.22).cgColor
+        )
+        context.addPath(pillPath)
+        context.setFillColor(color.cgColor)
+        context.fillPath()
+        context.restoreGState()
+
+        let strokeRect = pillRect.insetBy(dx: -0.5, dy: -0.5)
+        let strokeRadius = strokeRect.height * 0.5
+        let strokePath = CGPath(
+            roundedRect: strokeRect,
+            cornerWidth: strokeRadius,
+            cornerHeight: strokeRadius,
+            transform: nil
+        )
+        context.saveGState()
+        context.addPath(strokePath)
+        context.setStrokeColor(
+            (isLightFill ? NSColor.black.withAlphaComponent(0.20) : NSColor.white.withAlphaComponent(0.92)).cgColor
+        )
+        context.setLineWidth(1.0)
+        context.strokePath()
+        context.restoreGState()
+
+        // 3. Y-down 上下文局部翻为 Y-up，按字形墨迹框精确光学居中（与 drawSequenceBadge 同口径）
+        context.saveGState()
+        context.translateBy(x: pillCenter.x - glyphBounds.midX, y: pillCenter.y + glyphBounds.midY)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
         CTLineDraw(line, context)

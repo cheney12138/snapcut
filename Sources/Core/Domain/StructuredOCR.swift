@@ -353,6 +353,53 @@ public struct OCRDocument: Equatable, Sendable {
 
         return parts.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
+
+    // MARK: - TSV
+
+    /// 制表符分隔导出（⌘T 直达 Excel / Numbers / 飞书表格）：
+    /// 含表格块时仅提取全部 `.table`（多表之间空行分隔）；无表格块时回落 `renderCleanPlainText()`。
+    public func renderTSV() -> String {
+        var tableStrings: [String] = []
+        for block in blocks {
+            guard case let .table(headers, rows) = block else { continue }
+            let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
+            guard columnCount > 0 else { continue }
+
+            var lines: [String] = []
+            if !headers.isEmpty {
+                let sanitizedHeaders = (0..<columnCount).map { index in
+                    index < headers.count ? Self.sanitizeTSVCell(headers[index]) : ""
+                }
+                lines.append(sanitizedHeaders.joined(separator: "\t"))
+            }
+            for row in rows {
+                let sanitizedCells = (0..<columnCount).map { index in
+                    index < row.count ? Self.sanitizeTSVCell(row[index]) : ""
+                }
+                lines.append(sanitizedCells.joined(separator: "\t"))
+            }
+            if !lines.isEmpty {
+                tableStrings.append(lines.joined(separator: "\n"))
+            }
+        }
+
+        if !tableStrings.isEmpty {
+            return tableStrings.joined(separator: "\n\n")
+        }
+        if hasTable {
+            return ""
+        }
+        return renderCleanPlainText()
+    }
+
+    private static func sanitizeTSVCell(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+    }
 }
 
 /// 结构化 OCR 结果：纯文本、二维码列表、Markdown 表格及维度元数据。
@@ -367,6 +414,94 @@ public struct StructuredOCRResult: Equatable, Sendable {
 
     public var hasAnyContent: Bool { !plainText.isEmpty || !qrCodes.isEmpty }
     public var hasRichStructure: Bool { document?.hasRichStructure ?? (markdownTable != nil) }
+    public var hasTable: Bool {
+        (document?.hasTable ?? false) || (markdownTable != nil && tableRowCount > 0)
+    }
+
+    /// 含表格时导出制表符分隔文本（优先由 `document.renderTSV()` 生成，兼容旧版仅传 `markdownTable` 的构造）。
+    public var tsvText: String? {
+        if let document, document.hasTable {
+            let tsv = document.renderTSV()
+            return tsv.isEmpty ? nil : tsv
+        }
+        if let markdownTable, tableRowCount > 0 {
+            return Self.parseMarkdownTableToTSV(markdownTable)
+        }
+        return nil
+    }
+
+    private static func parseMarkdownTableToTSV(_ markdown: String) -> String? {
+        let rawLines = markdown
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !rawLines.isEmpty else { return nil }
+
+        var tsvRows: [String] = []
+        for line in rawLines {
+            guard !isMarkdownSeparatorRow(line) else { continue }
+            let cells = splitMarkdownRow(line).map { cell in
+                cell
+                    .replacingOccurrences(of: "\\|", with: "|")
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\t", with: " ")
+                    .trimmingCharacters(in: .whitespaces)
+            }
+            guard !cells.isEmpty else { continue }
+            tsvRows.append(cells.joined(separator: "\t"))
+        }
+        guard !tsvRows.isEmpty else { return nil }
+        return tsvRows.joined(separator: "\n")
+    }
+
+    private static func isMarkdownSeparatorRow(_ line: String) -> Bool {
+        guard line.contains("|"), line.contains("-") else { return false }
+        let stripped = line.filter { character in
+            character != "|" && character != "-" && character != ":" && character != " " && character != "\t"
+        }
+        return stripped.isEmpty
+    }
+
+    private static func splitMarkdownRow(_ line: String) -> [String] {
+        var cells: [String] = []
+        var current = ""
+        var escaped = false
+        var endedWithUnescapedPipe = false
+
+        for character in line {
+            if escaped {
+                current.append(character)
+                escaped = false
+                endedWithUnescapedPipe = false
+                continue
+            }
+            if character == "\\" {
+                current.append(character)
+                escaped = true
+                endedWithUnescapedPipe = false
+                continue
+            }
+            if character == "|" {
+                cells.append(current)
+                current = ""
+                endedWithUnescapedPipe = true
+                continue
+            }
+            current.append(character)
+            endedWithUnescapedPipe = false
+        }
+        cells.append(current)
+
+        if line.hasPrefix("|"), cells.first?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            cells.removeFirst()
+        }
+        if endedWithUnescapedPipe, cells.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            cells.removeLast()
+        }
+        return cells
+    }
 
     public init(
         plainText: String,

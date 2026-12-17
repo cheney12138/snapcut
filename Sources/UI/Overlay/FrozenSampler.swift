@@ -155,6 +155,58 @@ enum ColorCopyFormat: String, CaseIterable, Sendable {
     }
 }
 
+/// 最近取色历史持久化存储（UserDefaults JSON + 变更广播通知，供放大镜与托盘菜单共用）
+@MainActor
+enum ColorHistoryStore {
+    static let defaultsKey = "snapcut.colorHistory.v1"
+    static let didChangeNotification = Notification.Name("app.snapcut.colorHistory.didChange")
+
+    static func load() -> ColorHistoryStack {
+        guard let data = UserDefaults.standard.data(forKey: defaultsKey),
+              let stack = try? JSONDecoder().decode(ColorHistoryStack.self, from: data) else {
+            return ColorHistoryStack()
+        }
+        return stack
+    }
+
+    static func entries() -> [ColorHistoryEntry] {
+        load().entries
+    }
+
+    @discardableResult
+    static func record(r: UInt8, g: UInt8, b: UInt8) -> ColorHistoryStack {
+        var stack = load()
+        stack.push(ColorHistoryEntry(r: r, g: g, b: b))
+        save(stack)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        return stack
+    }
+
+    static func clear() {
+        var stack = load()
+        stack.clear()
+        save(stack)
+        NotificationCenter.default.post(name: didChangeNotification, object: nil)
+    }
+
+    static func formatted(
+        _ entry: ColorHistoryEntry,
+        format: ColorCopyFormat = ColorCopyFormat.persisted
+    ) -> String {
+        switch format {
+        case .hex: return entry.hexString
+        case .rgb: return entry.rgbString
+        case .hsl: return entry.hslString
+        }
+    }
+
+    private static func save(_ stack: ColorHistoryStack) {
+        if let data = try? JSONEncoder().encode(stack) {
+            UserDefaults.standard.set(data, forKey: defaultsKey)
+        }
+    }
+}
+
 /// 放大镜绘制（选区阶段的精确对位 / 取色）
 ///
 /// 规格参照 Snow Shot 取色器：11×11 源像素 @12× = 132pt 放大区，
@@ -169,17 +221,20 @@ enum MagnifierPainter {
     static let zoom: CGFloat = 12
     private static let gridSize = CGFloat(sampleCount) * zoom           // 132
     private static let gap: CGFloat = 16
-    /// 底线：132（仅 HEX 且坐标短）；上限 228（超宽屏 5 位坐标 + 长快捷键提示）
+    /// 底线：132（仅 HEX 且坐标短）；上限 252（超宽屏坐标 + 连取快捷键提示）
     private static let minCardWidth = gridSize
-    private static let maxCardWidth: CGFloat = 228
+    private static let maxCardWidth: CGFloat = 252
     /// 加宽步进 = 每侧 1 列源像素（左右对称，方格保持正方形）
     private static let widenStep: CGFloat = 2 * zoom                    // 24
     private static let footerHeight: CGFloat = 46
+    private static let recentStripHeight: CGFloat = 14
+    private static let recentDotSide: CGFloat = 8
+    private static let recentDotGap: CGFloat = 5
     private static let hPad: CGFloat = 8
     private static let swatchSide: CGFloat = 9
     private static let swatchGap: CGFloat = 6
-    private static let fullHint = "C 复制 · ⇧C 切"
-    private static let compactHint = "C · ⇧C"
+    private static let fullHint = "C 复制 · ⌥C 连取 · ⇧C 切"
+    private static let compactHint = "C · ⌥C · ⇧C"
 
     /// - Parameters:
     ///   - sampler: 冻结帧采样器
@@ -196,7 +251,8 @@ enum MagnifierPainter {
         screenPoints: CGSize,
         globalOrigin: CGPoint,
         ctx: CGContext,
-        format: ColorCopyFormat = .hex
+        format: ColorCopyFormat = .hex,
+        recentColors: [ColorHistoryEntry] = []
     ) {
         guard imageSize.width > 0, imageSize.height > 0 else { return }
         // 本地点 → 图像像素
@@ -205,8 +261,10 @@ enum MagnifierPainter {
         guard px >= 0, px < sampler.width, py >= 0, py < sampler.height else { return }
 
         let metrics = layoutMetrics(format: format, screenPoints: screenPoints)
+        let displayedRecent = Array(recentColors.prefix(5))
+        let recentRowHeight: CGFloat = displayedRecent.isEmpty ? 0 : recentStripHeight
         let cardWidth = metrics.cardWidth
-        let cardHeight = gridSize + footerHeight
+        let cardHeight = gridSize + footerHeight + recentRowHeight
         let cornerR: CGFloat = 10
 
         // 面板位置：光标右下 18pt，右侧/下方放不下则翻到另一侧
@@ -370,6 +428,28 @@ enum MagnifierPainter {
             at: CGPoint(x: origin.x + hPad, y: origin.y + gridSize + 26),
             withAttributes: coordAttrs
         )
+
+        if !displayedRecent.isEmpty {
+            let dotsY = origin.y + gridSize + 45
+            for (idx, entry) in displayedRecent.enumerated() {
+                let dotRect = CGRect(
+                    x: origin.x + hPad + CGFloat(idx) * (recentDotSide + recentDotGap),
+                    y: dotsY,
+                    width: recentDotSide,
+                    height: recentDotSide
+                )
+                ctx.setFillColor(NSColor(
+                    srgbRed: CGFloat(entry.r) / 255,
+                    green: CGFloat(entry.g) / 255,
+                    blue: CGFloat(entry.b) / 255,
+                    alpha: 1
+                ).cgColor)
+                ctx.fillEllipse(in: dotRect)
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.32).cgColor)
+                ctx.setLineWidth(0.5)
+                ctx.strokeEllipse(in: dotRect)
+            }
+        }
     }
 
     // MARK: - 底栏排版（宽度按真实字宽算，宁可加宽卡片也绝不压字/裁切）

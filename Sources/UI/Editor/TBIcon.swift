@@ -17,6 +17,7 @@ enum TBIcon {
         case undo, redo, ocr, pin, backdrop, eye, more
         case save, cancel, copy, scroll
         case record, recordGIF
+        case sendToAI
     }
 
     private struct Spec {
@@ -71,10 +72,15 @@ enum TBIcon {
             return Spec(symbol: "video", pointSizeDelta: -0.5, weight: .medium, hierarchical: true)
         case .recordGIF:
             return Spec(symbol: "play.square.stack", pointSizeDelta: -0.5, weight: .medium, hierarchical: true)
+        case .sendToAI:
+            return Spec(symbol: "sparkles", pointSizeDelta: -0.5, weight: .medium, hierarchical: true)
         }
     }
 
     static func image(_ kind: Kind, pointSize: CGFloat = 15.5) -> NSImage {
+        if kind == .sendToAI {
+            return makeSendToAIIcon(pointSize: pointSize)
+        }
         let s = spec(for: kind)
         return symbolImage(
             named: s.symbol,
@@ -82,6 +88,77 @@ enum TBIcon {
             weight: s.weight,
             hierarchical: s.hierarchical
         )
+    }
+
+    private static func makeSendToAIIcon(pointSize: CGFloat) -> NSImage {
+        // 严格按 SF Symbols 实际墨迹占比校准（15.5pt 下画布 21×21pt、墨迹 ~17×18.5pt，与 doc.on.doc 15×18pt 等高同重）
+        let canvasSize = max(14.0, (pointSize * 1.34).rounded(.up))
+        let planePointSize = max(10.0, pointSize * 0.94)
+
+        let image = NSImage(size: NSSize(width: canvasSize, height: canvasSize), flipped: false) { rect in
+            let config = NSImage.SymbolConfiguration(
+                pointSize: planePointSize,
+                weight: .medium,
+                scale: .medium
+            ).applying(.preferringMonochrome())
+
+            if let base = NSImage(systemSymbolName: "paperplane", accessibilityDescription: nil),
+               let symbol = base.withSymbolConfiguration(config) {
+                let drawSize = symbol.size
+                let planeRect = NSRect(
+                    x: (rect.width - drawSize.width) * 0.5 + rect.width * 0.045,
+                    y: (rect.height - drawSize.height) * 0.5 - rect.height * 0.045,
+                    width: drawSize.width,
+                    height: drawSize.height
+                )
+
+                if let ctx = NSGraphicsContext.current?.cgContext {
+                    ctx.saveGState()
+                    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+                    symbol.draw(in: planeRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                    NSColor.black.setFill()
+                    planeRect.fill(using: .sourceIn)
+                    ctx.endTransparencyLayer()
+                    ctx.restoreGState()
+                } else {
+                    symbol.draw(in: planeRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                }
+            }
+
+            if let ctx = NSGraphicsContext.current?.cgContext {
+                let starCenter = CGPoint(x: rect.width * 0.21, y: rect.height * 0.785)
+                let starRadius = rect.width * 0.165
+                let ctrlOffset = starRadius * 0.14
+
+                ctx.saveGState()
+                ctx.setFillColor(NSColor.black.cgColor)
+                ctx.beginPath()
+                ctx.move(to: CGPoint(x: starCenter.x, y: starCenter.y + starRadius))
+                ctx.addQuadCurve(
+                    to: CGPoint(x: starCenter.x + starRadius, y: starCenter.y),
+                    control: CGPoint(x: starCenter.x + ctrlOffset, y: starCenter.y + ctrlOffset)
+                )
+                ctx.addQuadCurve(
+                    to: CGPoint(x: starCenter.x, y: starCenter.y - starRadius),
+                    control: CGPoint(x: starCenter.x + ctrlOffset, y: starCenter.y - ctrlOffset)
+                )
+                ctx.addQuadCurve(
+                    to: CGPoint(x: starCenter.x - starRadius, y: starCenter.y),
+                    control: CGPoint(x: starCenter.x - ctrlOffset, y: starCenter.y - ctrlOffset)
+                )
+                ctx.addQuadCurve(
+                    to: CGPoint(x: starCenter.x, y: starCenter.y + starRadius),
+                    control: CGPoint(x: starCenter.x - ctrlOffset, y: starCenter.y + ctrlOffset)
+                )
+                ctx.closePath()
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
+
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     static func symbolImage(

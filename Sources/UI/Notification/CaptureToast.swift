@@ -170,7 +170,10 @@ enum CaptureToast {
             backing: .buffered,
             defer: false
         )
-        panel.level = .floating
+        // 高于 OverlayWindow (.screenSaver)、ToolbarPanel / OCRResultPanel (screenSaver + 3)，
+        // 确保 ⌥C 连续取色、OCR ⌘T 复制 TSV、编辑态自动脱敏提示等浮层态反馈始终清晰可见。
+        // 保持 .nonactivatingPanel 绝不抢焦点，且 SCKCapture 按进程级排除本 App 窗口不会入镜。
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 4)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false

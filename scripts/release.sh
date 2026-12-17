@@ -43,9 +43,9 @@ echo "== 1/4 写版本号 + 构建号"
 # 版本号真源 = project.yml（xcodegen 由它生成 Resources/Info.plist 与 pbxproj 设置）。
 # 只改一处、改完断言 —— 别信"应该写进去了"。
 BUILD=$(date +%Y%m%d%H%M)
-sed -i '' "s/MARKETING_VERSION: \"[0-9.]*\"/MARKETING_VERSION: \"$VERSION\"/g" project.yml
+sed -i '' "s/MARKETING_VERSION: \"[^\"]*\"/MARKETING_VERSION: \"$VERSION\"/g" project.yml
 sed -i '' "s/CURRENT_PROJECT_VERSION: \"[0-9]*\"/CURRENT_PROJECT_VERSION: \"$BUILD\"/g" project.yml
-sed -i '' "s/CFBundleShortVersionString: \"[0-9.]*\"/CFBundleShortVersionString: \"$VERSION\"/g" project.yml
+sed -i '' "s/CFBundleShortVersionString: \"[^\"]*\"/CFBundleShortVersionString: \"$VERSION\"/g" project.yml
 grep -q "MARKETING_VERSION: \"$VERSION\"" project.yml || { echo "✗ 版本号没写进 project.yml，中止"; exit 1; }
 grep -q "CFBundleShortVersionString: \"$VERSION\"" project.yml || { echo "✗ Info 版本号没写进 project.yml，中止"; exit 1; }
 xcodegen generate >/dev/null

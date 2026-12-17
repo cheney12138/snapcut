@@ -13,6 +13,7 @@ enum EditorKeyRouter {
         var redo: () -> Void = {}
         var toggleVisibility: () -> Void = {}
         var ocr: () -> Void = {}
+        var translate: () -> Void = {}
         var pin: () -> Void = {}
         var save: () -> Void = {}
         var done: () -> Void = {}
@@ -20,6 +21,7 @@ enum EditorKeyRouter {
         var scroll: () -> Void = {}
         var record: () -> Void = {}
         var recordGIF: () -> Void = {}
+        var sendToAI: () -> Void = {}
         var selectTool: (EditorSession.Tool) -> Void = { _ in }
 
         init(
@@ -27,6 +29,7 @@ enum EditorKeyRouter {
             redo: @escaping () -> Void = {},
             toggleVisibility: @escaping () -> Void = {},
             ocr: @escaping () -> Void = {},
+            translate: @escaping () -> Void = {},
             pin: @escaping () -> Void = {},
             save: @escaping () -> Void = {},
             done: @escaping () -> Void = {},
@@ -34,12 +37,14 @@ enum EditorKeyRouter {
             scroll: @escaping () -> Void = {},
             record: @escaping () -> Void = {},
             recordGIF: @escaping () -> Void = {},
+            sendToAI: @escaping () -> Void = {},
             selectTool: @escaping (EditorSession.Tool) -> Void = { _ in }
         ) {
             self.undo = undo
             self.redo = redo
             self.toggleVisibility = toggleVisibility
             self.ocr = ocr
+            self.translate = translate
             self.pin = pin
             self.save = save
             self.done = done
@@ -47,6 +52,7 @@ enum EditorKeyRouter {
             self.scroll = scroll
             self.record = record
             self.recordGIF = recordGIF
+            self.sendToAI = sendToAI
             self.selectTool = selectTool
         }
     }
@@ -76,7 +82,30 @@ enum EditorKeyRouter {
             if HotkeySpec.parse(effective, allowBare: true)?.keyCode == HotkeySpec.parse(combo, allowBare: true)?.keyCode,
                effective == combo { return actionKey }
         }
+        // 内置截图翻译快捷键 ⌘L（未被用户自定义热键占用时直达）
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isL = Int(event.keyCode) == kVK_ANSI_L
+            || event.charactersIgnoringModifiers?.lowercased() == "l"
+        if mods == .command, isL {
+            return "translate"
+        }
         return nil
+    }
+
+    /// 内置组合键兜底（Command + L 一键翻译，严格避让文字输入态）
+    @discardableResult
+    static func handleBuiltInShortcut(
+        _ event: NSEvent,
+        isTextEditing: Bool = false,
+        actions: Actions
+    ) -> Bool {
+        guard !isTextEditing else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let isL = Int(event.keyCode) == kVK_ANSI_L
+            || event.charactersIgnoringModifiers?.lowercased() == "l"
+        guard mods == .command, isL else { return false }
+        actions.translate()
+        return true
     }
 
     /// 分发 action key
@@ -87,6 +116,7 @@ enum EditorKeyRouter {
         case "redo": actions.redo()
         case "toggleVisibility": actions.toggleVisibility()
         case "ocr": actions.ocr()
+        case "translate": actions.translate()
         case "pin": actions.pin()
         case "save": actions.save()
         case "done": actions.done()
@@ -94,6 +124,7 @@ enum EditorKeyRouter {
         case "scroll": actions.scroll()
         case "record": actions.record()
         case "recordGIF": actions.recordGIF()
+        case "sendToAI": actions.sendToAI()
         default: break
         }
     }

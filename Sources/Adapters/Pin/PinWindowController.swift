@@ -556,6 +556,15 @@ final class PinWindowController {
             close()
             return true
         }
+        let isL = keyCode == kVK_ANSI_L || event.charactersIgnoringModifiers?.lowercased() == "l"
+        if isL {
+            if contentView.hasSelectedLiveText {
+                contentView.translateSelectedLiveText()
+            } else {
+                openStructuredOCRPanel(autoTranslate: true)
+            }
+            return true
+        }
         switch keyCode {
         case kVK_ANSI_C:
             if isLiveTextActive, contentView.copySelectedLiveText() {
@@ -576,9 +585,9 @@ final class PinWindowController {
         }
     }
 
-    /// 右键「结构化取字…」：复用合成根注入的识别端口（没有则回退适配器），
-    /// 识别后弹 OCRResultPanel（Markdown / 表格可复制可编辑）
-    func openStructuredOCRPanel() {
+    /// 右键「结构化取字…」/「离线翻译…」：复用合成根注入的识别端口（没有则回退适配器），
+    /// 识别后弹 OCRResultPanel（Markdown / 表格可复制可编辑；`autoTranslate` 为真时直译原文）
+    func openStructuredOCRPanel(autoTranslate: Bool = false) {
         structuredOCRTask?.cancel()
         structuredOCRTask = nil
         if isLiveTextActive { setLiveTextActive(false) }
@@ -603,7 +612,13 @@ final class PinWindowController {
             let currentRect = self.window.frame
             guard let targetScreen = DisplayRegistry.screen(forGlobalRect: currentRect, preferring: self.window.screen) else { return }
             NSApp.activate()
-            OCRResultPanel.present(result: result, nearGlobalRect: currentRect, on: targetScreen, avoidRect: nil)
+            OCRResultPanel.present(
+                result: result,
+                nearGlobalRect: currentRect,
+                on: targetScreen,
+                avoidRect: nil,
+                autoTranslate: autoTranslate
+            )
             Log.event(.ocr, "ocr.present", [
                 "chars": "\(result.plainText.count)",
                 "qrs": "\(result.qrCodes.count)",
@@ -1044,6 +1059,11 @@ final class PinWindowController {
     func copyImageToPasteboard() {
         let ok = ClipboardWriter.writeImage(image)
         Log.event(Self.logCategory, "pin.copy", ["ok": "\(ok)"])
+    }
+
+    func sendToAI() {
+        AppCoordinatorShared.coordinator?.deliverImagesToAI([image])
+        Log.event(Self.logCategory, "pin.sendToAI", ["pxW": "\(image.width)", "pxH": "\(image.height)"])
     }
 
     func ungroupCurrentGroup() {

@@ -12,6 +12,54 @@ import Carbon.HIToolbox
 final class HistorySpotlightPanel: NSObject {
     static let shared = HistorySpotlightPanel()
 
+    enum TabMode: String, Equatable, Sendable {
+        case visual
+        case text
+    }
+
+    struct TextCallbacks {
+        var loadRecords: @MainActor () -> [TextClipboardRecord]
+        var onSearch: (@MainActor (TextClipboardFilterCriteria) -> [TextClipboardSearchMatch])? = nil
+        var appFacetsProvider: (@MainActor () -> [TextClipboardAppFacet])? = nil
+        var onCopyText: @MainActor (TextClipboardRecord, _ directPaste: Bool) -> Void
+        var onToggleStar: @MainActor (TextClipboardRecord) -> Bool = { _ in false }
+        var onDeleteRecord: @MainActor (TextClipboardRecord) -> Bool = { _ in false }
+        var onClearHistory: @MainActor (_ includeStarred: Bool) -> Int = { _ in 0 }
+        var onOpenURL: (@MainActor (URL) -> Void)? = nil
+        var isTextHistoryEnabled: @MainActor () -> Bool = { true }
+        var prefersDirectPaste: @MainActor () -> Bool = { false }
+        var canDirectPaste: @MainActor () -> Bool = { false }
+        var onCopyFormattedText: (@MainActor (_ text: String, _ toastMessage: String) -> Void)? = nil
+
+        init(
+            loadRecords: @escaping @MainActor () -> [TextClipboardRecord],
+            onSearch: (@MainActor (TextClipboardFilterCriteria) -> [TextClipboardSearchMatch])? = nil,
+            appFacetsProvider: (@MainActor () -> [TextClipboardAppFacet])? = nil,
+            onCopyText: @escaping @MainActor (TextClipboardRecord, _ directPaste: Bool) -> Void,
+            onToggleStar: @escaping @MainActor (TextClipboardRecord) -> Bool = { _ in false },
+            onDeleteRecord: @escaping @MainActor (TextClipboardRecord) -> Bool = { _ in false },
+            onClearHistory: @escaping @MainActor (_ includeStarred: Bool) -> Int = { _ in 0 },
+            onOpenURL: (@MainActor (URL) -> Void)? = nil,
+            isTextHistoryEnabled: @escaping @MainActor () -> Bool = { true },
+            prefersDirectPaste: @escaping @MainActor () -> Bool = { false },
+            canDirectPaste: @escaping @MainActor () -> Bool = { false },
+            onCopyFormattedText: (@MainActor (_ text: String, _ toastMessage: String) -> Void)? = nil
+        ) {
+            self.loadRecords = loadRecords
+            self.onSearch = onSearch
+            self.appFacetsProvider = appFacetsProvider
+            self.onCopyText = onCopyText
+            self.onToggleStar = onToggleStar
+            self.onDeleteRecord = onDeleteRecord
+            self.onClearHistory = onClearHistory
+            self.onOpenURL = onOpenURL
+            self.isTextHistoryEnabled = isTextHistoryEnabled
+            self.prefersDirectPaste = prefersDirectPaste
+            self.canDirectPaste = canDirectPaste
+            self.onCopyFormattedText = onCopyFormattedText
+        }
+    }
+
     struct Callbacks {
         var loadRecords: @MainActor () -> [HistoryRecord]
         /// 纯内存查询（0 磁盘 I/O）：同步布局阶段只允许调它，命中不了就先用占位
@@ -42,6 +90,10 @@ final class HistorySpotlightPanel: NSObject {
         var onCopyMediaFile: (@MainActor (HistoryRecord) -> Void)? = nil
         /// 在访达中选中历史录屏 / GIF 原文件
         var onRevealMediaInFinder: (@MainActor (HistoryRecord) -> Void)? = nil
+        /// 单张或多选截图按 AI 上下文预算直推给活跃 Agent 宿主（⌘↵ / 右键「发给 AI」）
+        var onSendToAI: (@MainActor ([HistoryRecord]) -> Void)? = nil
+        /// 文本剪贴板历史回调（Wave 2C 接线前缺省为 nil）
+        var textCallbacks: TextCallbacks? = nil
 
         init(
             loadRecords: @escaping @MainActor () -> [HistoryRecord],
@@ -60,7 +112,9 @@ final class HistorySpotlightPanel: NSObject {
             onClearHistory: @escaping @MainActor (_ includeStarred: Bool) -> Int = { _ in 0 },
             onOpenMedia: (@MainActor (HistoryRecord) -> Void)? = nil,
             onCopyMediaFile: (@MainActor (HistoryRecord) -> Void)? = nil,
-            onRevealMediaInFinder: (@MainActor (HistoryRecord) -> Void)? = nil
+            onRevealMediaInFinder: (@MainActor (HistoryRecord) -> Void)? = nil,
+            onSendToAI: (@MainActor ([HistoryRecord]) -> Void)? = nil,
+            textCallbacks: TextCallbacks? = nil
         ) {
             self.loadRecords = loadRecords
             self.cachedThumbnail = cachedThumbnail
@@ -79,6 +133,8 @@ final class HistorySpotlightPanel: NSObject {
             self.onOpenMedia = onOpenMedia
             self.onCopyMediaFile = onCopyMediaFile
             self.onRevealMediaInFinder = onRevealMediaInFinder
+            self.onSendToAI = onSendToAI
+            self.textCallbacks = textCallbacks
         }
     }
 
@@ -116,13 +172,19 @@ final class HistorySpotlightPanel: NSObject {
     private var panelRoot: NSView?
     private var contentHost: NSView?
 
+    private var modeSegment: SpotlightModeSegmentedControl!
+    private var searchIconLeadingToSegment: NSLayoutConstraint?
+    private var searchIconLeadingToBar: NSLayoutConstraint?
     private var searchField: NSTextField!
     private var countBadgeView: SpotlightBadgeView!
     private var countLabel: NSTextField!
     private var clearButton: SpotlightIconButton!
+    private var batchModeButton: SpotlightBatchModeButton!
+    private var closeButton: SpotlightIconButton!
     private var filterBar: SpotlightFilterBarView!
     private var scrollView: NSScrollView!
     private var gridDocumentView: SpotlightFlippedView!
+    private var textSplitView: TextClipboardSplitView!
     private var emptyStateView: SpotlightEmptyStateView!
 
     private var footerReopenButton: SpotlightActionButton!
@@ -134,7 +196,15 @@ final class HistorySpotlightPanel: NSObject {
     private var hintsStack: NSStackView?
     private var currentHintMode: FooterHintMode?
     private var actionsStack: NSStackView!
+    private var batchFooterView: NSView!
+    private var batchStatusLabel: NSTextField!
+    private var batchSelectAllButton: SpotlightActionButton!
+    private var batchClearButton: SpotlightActionButton!
+    private var batchDragButton: SpotlightBatchDragButton!
+    private var batchDeleteButton: SpotlightActionButton!
+    private var batchDoneButton: SpotlightActionButton!
 
+    private var activeTab: TabMode = .visual
     private var allRecords: [HistoryRecord] = []
     private var matches: [HistorySearchMatch] = []
     /// 胶囊栏选中的精确来源 App（与搜索框 `@App` 叠加，等效条件取交集）
@@ -144,6 +214,21 @@ final class HistorySpotlightPanel: NSObject {
     /// 胶囊栏「录屏」开关（与 `@rec` 叠加）
     private var recordingsChipActive = false
     private var selectedIndex: Int?
+
+    /// 文本历史数据与独立胶囊过滤态
+    private var allTextRecords: [TextClipboardRecord] = []
+    private var textMatches: [TextClipboardSearchMatch] = []
+    private var selectedTextIndex: Int?
+    private var textActiveSourceApp: String?
+    private var textStarredChipActive = false
+    private var textActiveKind: TextClipboardKind?
+    private var lastCrossTabVisualHitCount = 0
+    /// 批量勾选记录 ID（按勾选先后保序，跨搜索词/筛选胶囊保留）
+    private var checkedRecordOrder: [String] = []
+    /// 显式多选模式开关（开启后卡片点击任意位置即可切换勾选）
+    private var isBatchSelectMode = false
+    /// 上一次勾选的锚点记录 ID（供 ⇧+Click 连续范围勾选）
+    private var lastCheckedAnchorID: String?
     private var cardPool: [HistoryCardView] = []
     private var thumbnailCache: [String: NSImage] = [:]
 
@@ -154,6 +239,8 @@ final class HistorySpotlightPanel: NSObject {
     private var isContextMenuOpen = false
     /// 卡片拖出会话进行中：挂起「失焦/外部点击自动关闭」，否则一拖出面板就没了
     private var isDragSuspended = false
+    /// 拖放结束后的失焦保护宽限期，防止目标 App 抢焦点触发自动关闭
+    private var dragResignGraceUntil: Date = .distantPast
     private var presentationEpoch = 0
     private var previousApp: NSRunningApplication?
     private var previousAppPID: Int?
@@ -177,6 +264,8 @@ final class HistorySpotlightPanel: NSObject {
         isPresented && (panel?.isVisible ?? false)
     }
 
+    var currentTab: TabMode { activeTab }
+
     func toggle(callbacks: Callbacks) {
         if isVisible {
             dismiss()
@@ -189,9 +278,11 @@ final class HistorySpotlightPanel: NSObject {
         case empty
         case image
         case recording
+        case text(directPaste: Bool)
+        case textEmpty
     }
 
-    func show(callbacks: Callbacks, initialRecordingsOnly: Bool = false) {
+    func show(callbacks: Callbacks, initialTab: TabMode = .visual, initialRecordingsOnly: Bool = false) {
         self.callbacks = callbacks
         ensurePanelBuilt()
         guard let panel else { return }
@@ -203,6 +294,13 @@ final class HistorySpotlightPanel: NSObject {
         presentationEpoch += 1
         isPresented = true
         isContextMenuOpen = false
+
+        let textClipboardEnabled = AppCoordinatorShared.coordinator?.settings.textClipboardEnabled ?? false
+        let resolvedTab: TabMode = (initialRecordingsOnly || !textClipboardEnabled) ? .visual : initialTab
+        activeTab = resolvedTab
+        modeSegment.isHidden = !textClipboardEnabled
+        searchIconLeadingToSegment?.isActive = textClipboardEnabled
+        searchIconLeadingToBar?.isActive = !textClipboardEnabled
 
         // 定位到鼠标所在屏幕可见区域居中偏上（先确定面板宽度，再刷新网格布局）
         let targetFrame = computePanelFrame()
@@ -222,16 +320,30 @@ final class HistorySpotlightPanel: NSObject {
         }
         panel.alphaValue = 0
 
-        // 清空上次搜索词与胶囊过滤态，刷新最新快捷键提示，重新加载全量记录并默认高亮第一项
+        // 清空上次搜索词与双侧胶囊过滤态，重置多选与拖拽宽限状态，重新加载双侧全量记录
         currentHintMode = nil
         searchField.stringValue = ""
         activeSourceApp = nil
         starredChipActive = false
         recordingsChipActive = initialRecordingsOnly
+        textActiveSourceApp = nil
+        textStarredChipActive = false
+        textActiveKind = nil
+        lastCrossTabVisualHitCount = 0
+        checkedRecordOrder = []
+        isBatchSelectMode = false
+        lastCheckedAnchorID = nil
+        dragResignGraceUntil = .distantPast
         allRecords = callbacks.loadRecords()
+        allTextRecords = callbacks.textCallbacks?.loadRecords() ?? []
         // 只剔除已不存在记录的失效缩略图，其余保留（上一轮的图直接复用，免二次解码）
         let validIDs = Set(allRecords.map(\.id))
         thumbnailCache = thumbnailCache.filter { validIDs.contains($0.key) }
+
+        modeSegment.setMode(activeTab, animated: false)
+        modeSegment.setCrossTabHitCounts(visual: nil, text: nil)
+        textSplitView?.resetTransientJSONViewState()
+        updateSearchPlaceholder()
         applySearch(query: "", preferredRecordID: nil, preserveScroll: false)
 
         installEventMonitors()
@@ -256,14 +368,44 @@ final class HistorySpotlightPanel: NSObject {
         }
 
         Log.event(.history, "spotlight.show", [
+            "tab": activeTab.rawValue,
             "records": "\(allRecords.count)",
+            "textRecords": "\(allTextRecords.count)",
             "recordingsOnly": "\(initialRecordingsOnly)",
         ])
+    }
+
+    func switchTab(to tab: TabMode) {
+        guard isVisible else { return }
+        if activeTab != tab {
+            activeTab = tab
+            currentHintMode = nil
+            modeSegment.setMode(tab, animated: true)
+            updateSearchPlaceholder()
+            let preferredID = (tab == .visual)
+                ? selectedMatch?.record.id
+                : selectedTextMatch?.record.id
+            applySearch(
+                query: searchField.stringValue,
+                preferredRecordID: preferredID,
+                preserveScroll: true
+            )
+            Log.event(.history, "spotlight.tab.switch", ["tab": tab.rawValue])
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        panel?.makeKeyAndOrderFront(nil)
+        focusSearchFieldKeepingCursor()
     }
 
     /// 面板已打开时直接切换「录屏 / GIF」过滤状态并刷新列表
     func setRecordingsFilter(_ active: Bool) {
         guard isVisible else { return }
+        if active && activeTab == .text {
+            activeTab = .visual
+            currentHintMode = nil
+            modeSegment.setMode(.visual, animated: true)
+            updateSearchPlaceholder()
+        }
         let previousSelectedID = selectedMatch?.record.id
         let hadExtraFilters = starredChipActive || activeSourceApp != nil
         if active {
@@ -276,6 +418,12 @@ final class HistorySpotlightPanel: NSObject {
                 query: searchField.stringValue,
                 preferredRecordID: previousSelectedID,
                 preserveScroll: false
+            )
+        } else if activeTab == .visual {
+            applySearch(
+                query: searchField.stringValue,
+                preferredRecordID: previousSelectedID,
+                preserveScroll: true
             )
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -295,21 +443,35 @@ final class HistorySpotlightPanel: NSObject {
         dismissInternal(restoreFocus: false, notifyDismiss: true)
     }
 
-    /// 外部历史/OCR 索引更新时，如果面板正打开则无闪烁刷新列表并尽量保留当前选中项
+    /// 外部历史/OCR/文本索引更新时，如果面板正打开则无闪烁刷新双侧列表并尽量保留各自当前选中项
     func reloadIfVisible() {
         guard isVisible, let callbacks else { return }
-        let previousSelectedID = selectedMatch?.record.id
+        let previousVisualID = selectedMatch?.record.id
+        let previousTextID = selectedTextMatch?.record.id
         allRecords = callbacks.loadRecords()
+        allTextRecords = callbacks.textCallbacks?.loadRecords() ?? []
 
         // 仅清理已不存在记录的缩略图缓存，保留现有图片避免重绘闪烁
         let validIDs = Set(allRecords.map(\.id))
         thumbnailCache = thumbnailCache.filter { validIDs.contains($0.key) }
+        pruneCheckedRecords()
 
-        applySearch(
-            query: searchField.stringValue,
-            preferredRecordID: previousSelectedID,
-            preserveScroll: true
-        )
+        let currentQuery = searchField.stringValue
+        if activeTab == .visual {
+            refreshInactiveTextSelection(query: currentQuery, preferredTextID: previousTextID)
+            applySearch(
+                query: currentQuery,
+                preferredRecordID: previousVisualID,
+                preserveScroll: true
+            )
+        } else {
+            refreshInactiveVisualSelection(query: currentQuery, preferredVisualID: previousVisualID)
+            applySearch(
+                query: currentQuery,
+                preferredRecordID: previousTextID,
+                preserveScroll: true
+            )
+        }
     }
 
     // MARK: - 面板构建
@@ -366,11 +528,9 @@ final class HistorySpotlightPanel: NSObject {
             root.bottomAnchor.constraint(equalTo: outer.bottomAnchor, constant: -m),
         ])
 
-        let glassSurface = DesignTokens.Mat.liquidGlass(
+        let glassSurface = DesignTokens.Mat.frostedContentGlass(
             cornerRadius: Spec.cornerRadius,
-            style: .clear,
-            tintColor: DesignTokens.Mat.crystalGlassTint,
-            fallbackMaterial: .hudWindow
+            tintAlpha: 0.36
         )
 
         let glassHost = glassSurface.hostView
@@ -416,6 +576,16 @@ final class HistorySpotlightPanel: NSObject {
         searchBar.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(searchBar)
 
+        let segment = SpotlightModeSegmentedControl()
+        segment.onSelectMode = { [weak self] tab in
+            self?.switchTab(to: tab)
+        }
+        segment.setContentHuggingPriority(.required, for: .horizontal)
+        segment.setContentCompressionResistancePriority(.required, for: .horizontal)
+        segment.translatesAutoresizingMaskIntoConstraints = false
+        searchBar.addSubview(segment)
+        modeSegment = segment
+
         let searchIcon = NSImageView()
         searchIcon.image = TBIcon.symbolImage(named: "magnifyingglass", pointSize: 16, weight: .medium, hierarchical: false)
         searchIcon.contentTintColor = DesignTokens.hudForeground(0.64)
@@ -439,24 +609,11 @@ final class HistorySpotlightPanel: NSObject {
         field.cell?.isScrollable = true
         field.setContentHuggingPriority(.defaultLow, for: .horizontal)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // 通透 .clear 液态玻璃直接覆盖高密度文字页面时，label3(0.36) 会与底层折射字融在一起；
-        // 提亮至 0.60 中深灰并加一层极柔白色光学背晕（无实体底框），保持玻璃通透同时字迹清晰锐利。
-        let placeholderHalo = NSShadow()
-        placeholderHalo.shadowColor = NSColor.white.withAlphaComponent(0.88)
-        placeholderHalo.shadowBlurRadius = 4.0
-        placeholderHalo.shadowOffset = .zero
-        field.placeholderAttributedString = NSAttributedString(
-            string: "搜索历史截图文字、应用名或时间…",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 16, weight: .regular),
-                .foregroundColor: DesignTokens.hudForeground(0.60),
-                .shadow: placeholderHalo,
-            ]
-        )
         field.delegate = self
         field.translatesAutoresizingMaskIntoConstraints = false
         searchBar.addSubview(field)
         searchField = field
+        updateSearchPlaceholder()
 
         let badge = SpotlightBadgeView()
         badge.translatesAutoresizingMaskIntoConstraints = false
@@ -484,10 +641,28 @@ final class HistorySpotlightPanel: NSObject {
         clear.translatesAutoresizingMaskIntoConstraints = false
         clearButton = clear
 
-        let trailingStack = NSStackView(views: [badge, clear])
+        let batchModeBtn = SpotlightBatchModeButton { [weak self] in
+            self?.toggleBatchSelectMode()
+        }
+        batchModeBtn.translatesAutoresizingMaskIntoConstraints = false
+        batchModeBtn.setContentHuggingPriority(.required, for: .horizontal)
+        batchModeBtn.setContentCompressionResistancePriority(.required, for: .horizontal)
+        batchModeButton = batchModeBtn
+
+        let closeBtn = SpotlightIconButton(
+            symbol: "xmark",
+            pointSize: 12,
+            tooltip: "关闭 (Esc)"
+        ) { [weak self] in
+            self?.dismiss()
+        }
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        closeButton = closeBtn
+
+        let trailingStack = NSStackView(views: [clear, badge, batchModeBtn, closeBtn])
         trailingStack.orientation = .horizontal
         trailingStack.alignment = .centerY
-        trailingStack.spacing = 8
+        trailingStack.spacing = 6
         trailingStack.translatesAutoresizingMaskIntoConstraints = false
         trailingStack.setContentHuggingPriority(.required, for: .horizontal)
         trailingStack.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -521,6 +696,38 @@ final class HistorySpotlightPanel: NSObject {
         let doc = SpotlightFlippedView(frame: NSRect(x: 0, y: 0, width: Spec.panelWidth, height: 300))
         scroll.documentView = doc
         gridDocumentView = doc
+
+        let textSplit = TextClipboardSplitView()
+        textSplit.isHidden = true
+        textSplit.onSelectIndex = { [weak self] idx in
+            self?.selectTextRow(at: idx, ensureVisible: false)
+            self?.focusSearchFieldKeepingCursor()
+        }
+        textSplit.onActivateIndex = { [weak self] idx in
+            self?.selectTextRow(at: idx, ensureVisible: false)
+            self?.executeCopyTextSelection()
+        }
+        textSplit.onCopyWithMode = { [weak self] idx, directPaste in
+            self?.executeCopyText(at: idx, forceDirectPaste: directPaste)
+        }
+        textSplit.onToggleStar = { [weak self] idx in
+            self?.toggleStarText(at: idx)
+        }
+        textSplit.onDelete = { [weak self] idx in
+            self?.deleteText(at: idx)
+        }
+        textSplit.onOpenURL = { [weak self] url in
+            self?.executeOpenTextURL(url)
+        }
+        textSplit.onCopyCustomText = { [weak self] text, toast in
+            self?.callbacks?.textCallbacks?.onCopyFormattedText?(text, toast)
+        }
+        textSplit.onContextMenuStateChanged = { [weak self] isOpen in
+            self?.isContextMenuOpen = isOpen
+        }
+        textSplit.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(textSplit)
+        textSplitView = textSplit
 
         let empty = SpotlightEmptyStateView()
         empty.isHidden = true
@@ -574,7 +781,74 @@ final class HistorySpotlightPanel: NSObject {
         footer.addSubview(actionsStack)
         self.actionsStack = actionsStack
 
+        let batchFooter = NSView()
+        batchFooter.isHidden = true
+        batchFooter.translatesAutoresizingMaskIntoConstraints = false
+        footer.addSubview(batchFooter)
+        batchFooterView = batchFooter
+
+        let statusLabel = NSTextField(labelWithString: "")
+        statusLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        statusLabel.textColor = DesignTokens.label2
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        batchStatusLabel = statusLabel
+
+        let selectAllBtn = SpotlightActionButton(title: "全选", symbol: "checkmark.circle") { [weak self] in
+            self?.toggleSelectAllVisible()
+        }
+        batchSelectAllButton = selectAllBtn
+
+        let clearCheckedBtn = SpotlightActionButton(title: "清空", symbol: "xmark.circle") { [weak self] in
+            self?.clearCheckedRecords()
+        }
+        batchClearButton = clearCheckedBtn
+
+        let batchLeftStack = NSStackView(views: [statusLabel, selectAllBtn, clearCheckedBtn])
+        batchLeftStack.orientation = .horizontal
+        batchLeftStack.alignment = .centerY
+        batchLeftStack.spacing = 6
+        batchLeftStack.translatesAutoresizingMaskIntoConstraints = false
+        batchFooter.addSubview(batchLeftStack)
+
+        let dragBtn = SpotlightBatchDragButton()
+        dragBtn.onBeginDrag = { [weak self] event, sourceView in
+            self?.beginBatchDragOut(from: sourceView, event: event)
+        }
+        dragBtn.onClickWithoutDrag = { count in
+            CaptureToast.show(message: "按住并拖向目标窗口，即可一次发送 \(count) 项")
+        }
+        dragBtn.translatesAutoresizingMaskIntoConstraints = false
+        batchDragButton = dragBtn
+
+        let deleteCheckedBtn = SpotlightActionButton(title: "删除", symbol: "trash", isDestructive: true) { [weak self] in
+            self?.executeDeleteCheckedRecords()
+        }
+        batchDeleteButton = deleteCheckedBtn
+
+        let doneBtn = SpotlightActionButton(title: "完成", symbol: "checkmark") { [weak self] in
+            self?.exitBatchSelectMode()
+            self?.focusSearchFieldKeepingCursor()
+        }
+        batchDoneButton = doneBtn
+
+        let batchRightStack = NSStackView(views: [dragBtn, deleteCheckedBtn, doneBtn])
+        batchRightStack.orientation = .horizontal
+        batchRightStack.alignment = .centerY
+        batchRightStack.spacing = 6
+        batchRightStack.setContentHuggingPriority(.required, for: .horizontal)
+        batchRightStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        batchRightStack.translatesAutoresizingMaskIntoConstraints = false
+        batchFooter.addSubview(batchRightStack)
+
         rebuildHintsIfNeeded(mode: .empty, force: true)
+
+        let toSegment = searchIcon.leadingAnchor.constraint(equalTo: segment.trailingAnchor, constant: 12)
+        let toBar = searchIcon.leadingAnchor.constraint(equalTo: searchBar.leadingAnchor, constant: 16)
+        searchIconLeadingToSegment = toSegment
+        searchIconLeadingToBar = toBar
+        toSegment.isActive = true
 
         NSLayoutConstraint.activate([
             searchBar.topAnchor.constraint(equalTo: container.topAnchor),
@@ -582,7 +856,10 @@ final class HistorySpotlightPanel: NSObject {
             searchBar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             searchBar.heightAnchor.constraint(equalToConstant: Spec.searchBarHeight),
 
-            searchIcon.leadingAnchor.constraint(equalTo: searchBar.leadingAnchor, constant: 18),
+            segment.leadingAnchor.constraint(equalTo: searchBar.leadingAnchor, constant: 14),
+            segment.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
+            segment.heightAnchor.constraint(equalToConstant: 28),
+
             searchIcon.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
             searchIcon.widthAnchor.constraint(equalToConstant: 18),
             searchIcon.heightAnchor.constraint(equalToConstant: 18),
@@ -600,7 +877,12 @@ final class HistorySpotlightPanel: NSObject {
             clear.widthAnchor.constraint(equalToConstant: 24),
             clear.heightAnchor.constraint(equalToConstant: 24),
 
-            trailingStack.trailingAnchor.constraint(equalTo: searchBar.trailingAnchor, constant: -16),
+            batchModeBtn.heightAnchor.constraint(equalToConstant: 24),
+
+            closeBtn.widthAnchor.constraint(equalToConstant: 24),
+            closeBtn.heightAnchor.constraint(equalToConstant: 24),
+
+            trailingStack.trailingAnchor.constraint(equalTo: searchBar.trailingAnchor, constant: -14),
             trailingStack.centerYAnchor.constraint(equalTo: searchBar.centerYAnchor),
 
             topDivider.topAnchor.constraint(equalTo: chips.bottomAnchor),
@@ -618,6 +900,11 @@ final class HistorySpotlightPanel: NSObject {
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
 
+            textSplit.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
+            textSplit.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            textSplit.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            textSplit.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
+
             empty.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
             empty.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
             empty.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor, constant: -48),
@@ -634,6 +921,18 @@ final class HistorySpotlightPanel: NSObject {
 
             actionsStack.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -14),
             actionsStack.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
+
+            batchFooter.leadingAnchor.constraint(equalTo: footer.leadingAnchor),
+            batchFooter.trailingAnchor.constraint(equalTo: footer.trailingAnchor),
+            batchFooter.topAnchor.constraint(equalTo: footer.topAnchor),
+            batchFooter.bottomAnchor.constraint(equalTo: footer.bottomAnchor),
+
+            batchLeftStack.leadingAnchor.constraint(equalTo: batchFooter.leadingAnchor, constant: 16),
+            batchLeftStack.centerYAnchor.constraint(equalTo: batchFooter.centerYAnchor),
+            batchLeftStack.trailingAnchor.constraint(lessThanOrEqualTo: batchRightStack.leadingAnchor, constant: -12),
+
+            batchRightStack.trailingAnchor.constraint(equalTo: batchFooter.trailingAnchor, constant: -14),
+            batchRightStack.centerYAnchor.constraint(equalTo: batchFooter.centerYAnchor),
         ])
     }
 
@@ -647,6 +946,7 @@ final class HistorySpotlightPanel: NSObject {
         guard let footerView, let actionsStack else { return }
         hintsStack?.removeFromSuperview()
         let stack = buildHintsStack(for: mode)
+        stack.isHidden = isBatchFooterVisible
         stack.translatesAutoresizingMaskIntoConstraints = false
         footerView.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -669,12 +969,29 @@ final class HistorySpotlightPanel: NSObject {
             items = [
                 (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyImage")), "打开预览"),
                 (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyOCR")), "复制文件"),
+                (HotkeySpec.compactDisplay(spotlightHotkeyCombo(for: "delete", settings: settings)), "删除"),
                 ("Esc", "关闭"),
             ]
         case .image:
             items = [
                 (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "copyImage")), "复制原图"),
+                (HotkeySpec.compactDisplay(settings.spotlightHotkey(for: "reopenEdit")), "重编"),
                 (HotkeySpec.compactDisplay(spotlightHotkeyCombo(for: "toggleStar", settings: settings)), "星标"),
+                (HotkeySpec.compactDisplay(spotlightHotkeyCombo(for: "delete", settings: settings)), "删除"),
+                ("Esc", "关闭"),
+            ]
+        case .text(let directPaste):
+            items = [
+                ("↵", directPaste ? "粘贴" : "复制"),
+                ("Tab", "切视觉"),
+                ("⌘1-9", "快选"),
+                ("⌘S", "星标"),
+                ("⌘⌫", "删除"),
+                ("Esc", "关闭"),
+            ]
+        case .textEmpty:
+            items = [
+                ("Tab", "切视觉"),
                 ("Esc", "关闭"),
             ]
         }
@@ -684,6 +1001,8 @@ final class HistorySpotlightPanel: NSObject {
             let text = NSTextField(labelWithString: item.1)
             text.font = DesignTokens.Font.note
             text.textColor = DesignTokens.label2
+            text.maximumNumberOfLines = 1
+            text.lineBreakMode = .byTruncatingTail
             let pair = NSStackView(views: [cap, text])
             pair.orientation = .horizontal
             pair.alignment = .centerY
@@ -743,9 +1062,81 @@ final class HistorySpotlightPanel: NSObject {
         return matches[idx]
     }
 
+    private var selectedTextMatch: TextClipboardSearchMatch? {
+        guard let idx = selectedTextIndex, textMatches.indices.contains(idx) else { return nil }
+        return textMatches[idx]
+    }
+
     /// 胶囊栏或搜索框 `@` 语法带来的额外筛选是否生效
-    private var hasActiveStructuredFilter: Bool {
+    private var hasActiveVisualFilter: Bool {
         starredChipActive || recordingsChipActive || activeSourceApp != nil
+    }
+
+    private var hasActiveTextFilter: Bool {
+        textStarredChipActive || textActiveKind != nil || textActiveSourceApp != nil
+    }
+
+    private var hasActiveStructuredFilter: Bool {
+        activeTab == .visual ? hasActiveVisualFilter : hasActiveTextFilter
+    }
+
+    private func updateSearchPlaceholder() {
+        guard let searchField else { return }
+        let placeholderText = activeTab == .visual
+            ? "搜索历史截图文字、应用名或时间…"
+            : "搜索剪贴文本、链接、代码、OCR 或应用…"
+        searchField.placeholderAttributedString = NSAttributedString(
+            string: placeholderText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 16, weight: .regular),
+                .foregroundColor: DesignTokens.hudForeground(0.50),
+            ]
+        )
+    }
+
+    private func computeVisualMatches(query: String) -> [HistorySearchMatch] {
+        let criteria = HistoryFilterCriteria(
+            query: query,
+            starredOnly: starredChipActive,
+            sourceApp: activeSourceApp,
+            recordingsOnly: recordingsChipActive
+        )
+        return callbacks?.onSearch?(criteria) ?? HistorySearch.filter(allRecords, criteria: criteria)
+    }
+
+    private func computeTextMatches(query: String) -> [TextClipboardSearchMatch] {
+        let criteria = TextClipboardFilterCriteria(
+            query: query,
+            starredOnly: textStarredChipActive,
+            kind: textActiveKind,
+            sourceApp: textActiveSourceApp
+        )
+        return callbacks?.textCallbacks?.onSearch?(criteria)
+            ?? TextClipboardSearch.filter(allTextRecords, criteria: criteria)
+    }
+
+    private func refreshInactiveTextSelection(query: String, preferredTextID: String?) {
+        textMatches = computeTextMatches(query: query)
+        if textMatches.isEmpty {
+            selectedTextIndex = nil
+        } else if let preferredTextID,
+                  let found = textMatches.firstIndex(where: { $0.record.id == preferredTextID }) {
+            selectedTextIndex = found
+        } else {
+            selectedTextIndex = 0
+        }
+    }
+
+    private func refreshInactiveVisualSelection(query: String, preferredVisualID: String?) {
+        matches = computeVisualMatches(query: query)
+        if matches.isEmpty {
+            selectedIndex = nil
+        } else if let preferredVisualID,
+                  let found = matches.firstIndex(where: { $0.record.id == preferredVisualID }) {
+            selectedIndex = found
+        } else {
+            selectedIndex = 0
+        }
     }
 
     /// 星标快捷键（设置里尚未注册 toggleStar 时回落到产品约定的 ⌘S）
@@ -758,37 +1149,100 @@ final class HistorySpotlightPanel: NSObject {
 
     private func applySearch(query: String, preferredRecordID: String?, preserveScroll: Bool) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let criteria = HistoryFilterCriteria(
-            query: query,
-            starredOnly: starredChipActive,
-            sourceApp: activeSourceApp,
-            recordingsOnly: recordingsChipActive
-        )
-        matches = callbacks?.onSearch?(criteria) ?? HistorySearch.filter(allRecords, criteria: criteria)
 
-        clearButton.isHidden = trimmed.isEmpty && !hasActiveStructuredFilter
+        switch activeTab {
+        case .visual:
+            matches = computeVisualMatches(query: query)
+            if !trimmed.isEmpty {
+                let crossTextHits = computeTextMatches(query: query).count
+                lastCrossTabVisualHitCount = 0
+                modeSegment.setCrossTabHitCounts(visual: nil, text: crossTextHits)
+            } else {
+                lastCrossTabVisualHitCount = 0
+                modeSegment.setCrossTabHitCounts(visual: nil, text: nil)
+            }
 
-        if trimmed.isEmpty && !hasActiveStructuredFilter {
-            countLabel.stringValue = "\(allRecords.count) 条"
-        } else {
-            countLabel.stringValue = "\(matches.count) / \(allRecords.count)"
+            clearButton.isHidden = trimmed.isEmpty && !hasActiveVisualFilter
+            batchModeButton.isHidden = false
+            textSplitView.isHidden = true
+            scrollView.isHidden = false
+
+            if trimmed.isEmpty && !hasActiveVisualFilter {
+                countLabel.stringValue = "\(allRecords.count) 条"
+            } else {
+                countLabel.stringValue = "\(matches.count) / \(allRecords.count)"
+            }
+
+            if matches.isEmpty {
+                selectedIndex = nil
+            } else if let preferredRecordID,
+                      let found = matches.firstIndex(where: { $0.record.id == preferredRecordID }) {
+                selectedIndex = found
+            } else {
+                selectedIndex = 0
+            }
+
+            layoutGrid(preserveScroll: preserveScroll)
+            updateBatchSelectionUI()
+            rebuildFilterChips()
+            startThumbnailLoad(for: matches.map(\.record), epoch: presentationEpoch)
+
+        case .text:
+            thumbnailLoadTask?.cancel()
+            thumbnailLoadTask = nil
+
+            textMatches = computeTextMatches(query: query)
+            if !trimmed.isEmpty {
+                let crossVisualHits = computeVisualMatches(query: query).count
+                lastCrossTabVisualHitCount = crossVisualHits
+                modeSegment.setCrossTabHitCounts(visual: crossVisualHits, text: nil)
+            } else {
+                lastCrossTabVisualHitCount = 0
+                modeSegment.setCrossTabHitCounts(visual: nil, text: nil)
+            }
+
+            clearButton.isHidden = trimmed.isEmpty && !hasActiveTextFilter
+            batchModeButton.isHidden = true
+            scrollView.isHidden = true
+
+            if trimmed.isEmpty && !hasActiveTextFilter {
+                countLabel.stringValue = "\(allTextRecords.count) 条"
+            } else {
+                countLabel.stringValue = "\(textMatches.count) / \(allTextRecords.count)"
+            }
+
+            if textMatches.isEmpty {
+                selectedTextIndex = nil
+                textSplitView.isHidden = true
+                textSplitView.apply(matches: [], selectedIndex: nil, preserveScroll: false)
+                emptyStateView.isHidden = false
+                emptyStateView.configureText(
+                    isEnabled: callbacks?.textCallbacks?.isTextHistoryEnabled() ?? true,
+                    hasAnyRecords: !allTextRecords.isEmpty,
+                    query: trimmed,
+                    hasActiveFilter: hasActiveTextFilter,
+                    crossTabVisualHits: lastCrossTabVisualHitCount
+                )
+            } else {
+                if let preferredRecordID,
+                   let found = textMatches.firstIndex(where: { $0.record.id == preferredRecordID }) {
+                    selectedTextIndex = found
+                } else {
+                    selectedTextIndex = 0
+                }
+                emptyStateView.isHidden = true
+                textSplitView.isHidden = false
+                textSplitView.canDirectPaste = callbacks?.textCallbacks?.canDirectPaste() ?? false
+                textSplitView.apply(
+                    matches: textMatches,
+                    selectedIndex: selectedTextIndex,
+                    preserveScroll: preserveScroll
+                )
+            }
+
+            updateFooterActionButtons()
+            rebuildFilterChips()
         }
-
-        if matches.isEmpty {
-            selectedIndex = nil
-        } else if let preferredRecordID,
-                  let found = matches.firstIndex(where: { $0.record.id == preferredRecordID }) {
-            selectedIndex = found
-        } else {
-            selectedIndex = 0
-        }
-
-        layoutGrid(preserveScroll: preserveScroll)
-        updateFooterActionButtons()
-        // 胶囊栏随搜索框 / 星标数 / 高频来源同步刷新（选择态与 `@` 高亮实时联动）
-        rebuildFilterChips()
-        // 同步布局完成后才异步补图：面板已瞬间弹出，图片逐张补位
-        startThumbnailLoad(for: matches.map(\.record), epoch: presentationEpoch)
     }
 
     private func layoutGrid(preserveScroll: Bool) {
@@ -828,8 +1282,20 @@ final class HistorySpotlightPanel: NSObject {
             card.onToggleStar = { [weak self] idx in
                 self?.toggleStarFromCard(at: idx)
             }
+            card.onToggleCheck = { [weak self] idx in
+                self?.toggleCheckFromCard(at: idx)
+            }
+            card.onCheckGesture = { [weak self] idx, flags in
+                self?.handleCardCheckGesture(at: idx, modifiers: flags)
+            }
             gridDocumentView.addSubview(card)
             cardPool.append(card)
+        }
+
+        var orderMap: [String: Int] = [:]
+        orderMap.reserveCapacity(checkedRecordOrder.count)
+        for (orderIndex, id) in checkedRecordOrder.enumerated() {
+            orderMap[id] = orderIndex + 1
         }
 
         for index in 0..<cardPool.count {
@@ -845,12 +1311,16 @@ final class HistorySpotlightPanel: NSObject {
                 let match = matches[index]
                 let thumb = cachedThumbnailImage(for: match.record)
                 let metaText = Self.formatMetaLine(for: match.record)
+                let showAllCheckboxes = isBatchSelectMode || !checkedRecordOrder.isEmpty
                 card.configure(
                     index: index,
                     match: match,
                     metaText: metaText,
                     thumbnail: thumb,
-                    isSelected: index == selectedIndex
+                    isSelected: index == selectedIndex,
+                    checkOrder: orderMap[match.record.id],
+                    isBatchModeActive: isBatchSelectMode,
+                    showCheckboxes: showAllCheckboxes
                 )
             } else {
                 card.isHidden = true
@@ -996,7 +1466,76 @@ final class HistorySpotlightPanel: NSObject {
         scrollView.reflectScrolledClipView(scrollView.contentView)
     }
 
+    private var isBatchFooterVisible: Bool {
+        activeTab == .visual && (isBatchSelectMode || !checkedRecordOrder.isEmpty)
+    }
+
     private func updateFooterActionButtons() {
+        let showBatch = isBatchFooterVisible
+        batchFooterView.isHidden = !showBatch
+        hintsStack?.isHidden = showBatch
+        actionsStack.isHidden = showBatch
+
+        if showBatch {
+            let checkedCount = checkedRecordOrder.count
+            let checkedSet = Set(checkedRecordOrder)
+            let allVisibleChecked = !matches.isEmpty && matches.allSatisfy { checkedSet.contains($0.record.id) }
+
+            batchStatusLabel.stringValue = checkedCount > 0
+                ? "已选 \(checkedCount) 项"
+                : "点击卡片勾选，按住右侧按钮即可批量拖出"
+
+            batchSelectAllButton.update(
+                title: allVisibleChecked ? "取消全选" : "全选",
+                symbol: allVisibleChecked ? "checkmark.circle.fill" : "checkmark.circle"
+            )
+            batchSelectAllButton.isEnabled = !matches.isEmpty
+            batchSelectAllButton.toolTip = allVisibleChecked ? "取消全选当前列表 (⌘A)" : "全选当前列表 (⌘A)"
+
+            batchClearButton.isHidden = checkedCount == 0
+            batchDeleteButton.isHidden = checkedCount == 0
+            batchDragButton.update(count: checkedCount)
+            batchDoneButton.toolTip = "退出多选并清空勾选 (Esc)"
+            return
+        }
+
+        if activeTab == .text {
+            footerReopenButton.isHidden = true
+            if let selectedText = selectedTextMatch?.record {
+                let isStarred = selectedText.isStarred
+                footerPinButton.update(
+                    title: isStarred ? "取消星标" : "星标",
+                    symbol: isStarred ? "star.fill" : "star"
+                )
+                footerPinButton.isHidden = false
+                footerPinButton.isEnabled = true
+                footerPinButton.toolTip = isStarred ? "取消星标 (⌘S)" : "星标置顶 (⌘S)"
+
+                let canDirect = callbacks?.textCallbacks?.canDirectPaste() ?? false
+                let prefersDirect = callbacks?.textCallbacks?.prefersDirectPaste() ?? false
+                let directPaste = canDirect && prefersDirect
+                footerCopyTextButton.update(
+                    title: directPaste ? "粘贴" : "复制",
+                    symbol: "doc.on.doc"
+                )
+                footerCopyTextButton.isHidden = false
+                footerCopyTextButton.isEnabled = true
+                footerCopyTextButton.toolTip = directPaste ? "直接粘贴到原窗口 (↵)" : "复制文本 (↵)"
+
+                footerActionDivider.isHidden = false
+                rebuildHintsIfNeeded(mode: .text(directPaste: directPaste))
+            } else {
+                footerPinButton.isHidden = true
+                footerCopyTextButton.isHidden = true
+                footerActionDivider.isHidden = true
+                rebuildHintsIfNeeded(mode: .textEmpty)
+            }
+
+            footerCleanButton?.isEnabled = !allTextRecords.isEmpty
+            footerCleanButton?.toolTip = "清理文本历史"
+            return
+        }
+
         let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
         let selectedRecord = selectedMatch?.record
 
@@ -1056,22 +1595,34 @@ final class HistorySpotlightPanel: NSObject {
 
     private func clearSearchTapped() {
         searchField.stringValue = ""
-        // 「清空搜索」同时复位胶囊过滤态（否则用户会以为清空无效）
-        activeSourceApp = nil
-        starredChipActive = false
-        recordingsChipActive = false
+        // 「清空搜索」同时复位当前模式的胶囊过滤态（否则用户会以为清空无效）
+        switch activeTab {
+        case .visual:
+            activeSourceApp = nil
+            starredChipActive = false
+            recordingsChipActive = false
+        case .text:
+            textActiveSourceApp = nil
+            textStarredChipActive = false
+            textActiveKind = nil
+        }
         applySearch(query: "", preferredRecordID: nil, preserveScroll: false)
         focusSearchField()
     }
 
-    // MARK: - 胶囊栏：全部 / ★ 星标 / 录屏 / 高频来源 App
+    // MARK: - 胶囊栏：全部 / ★ 星标 / 录屏或类型 / 高频来源 App
 
     private func rebuildFilterChips() {
         guard let filterBar else { return }
-        filterBar.apply(filterChipModels())
+        switch activeTab {
+        case .visual:
+            filterBar.apply(visualFilterChipModels())
+        case .text:
+            filterBar.apply(textFilterChipModels())
+        }
     }
 
-    private func filterChipModels() -> [SpotlightFilterChipModel] {
+    private func visualFilterChipModels() -> [SpotlightFilterChipModel] {
         let starredCount = allRecords.reduce(0) { $0 + ($1.isStarred ? 1 : 0) }
         let recordingsCount = allRecords.reduce(0) { $0 + ($1.isMediaRecording ? 1 : 0) }
         let facets: [HistoryAppFacet] = callbacks?.appFacetsProvider?()
@@ -1087,7 +1638,7 @@ final class HistorySpotlightPanel: NSObject {
                 kind: .all,
                 title: "全部",
                 count: nil,
-                isSelected: !hasActiveStructuredFilter,
+                isSelected: !hasActiveVisualFilter,
                 isHighlighted: false
             ),
             SpotlightFilterChipModel(
@@ -1126,33 +1677,125 @@ final class HistorySpotlightPanel: NSObject {
         return models
     }
 
-    private func handleFilterChipTap(_ kind: SpotlightFilterChipModel.Kind) {
-        switch kind {
-        case .all:
-            activeSourceApp = nil
-            starredChipActive = false
-            recordingsChipActive = false
-        case .starred:
-            starredChipActive.toggle()
-        case .recordings:
-            recordingsChipActive.toggle()
-        case .app(let name):
-            if let current = activeSourceApp, current.caseInsensitiveCompare(name) == .orderedSame {
-                activeSourceApp = nil
-            } else {
-                activeSourceApp = name
+    private func textFilterChipModels() -> [SpotlightFilterChipModel] {
+        let starredCount = allTextRecords.reduce(0) { $0 + ($1.isStarred ? 1 : 0) }
+        let facets: [TextClipboardAppFacet] = callbacks?.textCallbacks?.appFacetsProvider?()
+            ?? TextClipboardSearch.appFacets(from: allTextRecords, limit: 4)
+
+        let query = searchField.stringValue
+        let typedApps = Self.appTokens(in: query)
+        let wantsStar = Self.queryRequestsStar(query)
+        let typedKinds = Self.textKindTokens(in: query)
+
+        var models: [SpotlightFilterChipModel] = [
+            SpotlightFilterChipModel(
+                kind: .all,
+                title: "全部",
+                count: nil,
+                isSelected: !hasActiveTextFilter,
+                isHighlighted: false
+            ),
+            SpotlightFilterChipModel(
+                kind: .starred,
+                title: "★ 星标",
+                count: starredCount,
+                isSelected: textStarredChipActive,
+                isHighlighted: wantsStar
+            ),
+        ]
+
+        let displayKinds: [TextClipboardKind] = [.url, .code, .ocr, .color]
+        for kind in displayKinds {
+            let count = allTextRecords.reduce(0) { $0 + ($1.kind == kind ? 1 : 0) }
+            if count > 0 || textActiveKind == kind {
+                models.append(
+                    SpotlightFilterChipModel(
+                        kind: .textKind(kind),
+                        title: kind.label,
+                        count: count,
+                        isSelected: textActiveKind == kind,
+                        isHighlighted: typedKinds.contains(kind)
+                    )
+                )
             }
         }
-        let preferred = selectedMatch?.record.id
-        applySearch(query: searchField.stringValue, preferredRecordID: preferred, preserveScroll: false)
-        // 胶囊点击不抢搜索框焦点：继续打字即可与过滤叠加
-        focusSearchFieldKeepingCursor()
-        Log.event(.history, "spotlight.filter.chip", [
-            "starred": "\(starredChipActive)",
-            "recordings": "\(recordingsChipActive)",
-            "app": activeSourceApp ?? "-",
-            "hits": "\(matches.count)",
-        ])
+
+        for facet in facets.prefix(4) {
+            models.append(
+                SpotlightFilterChipModel(
+                    kind: .app(facet.appName),
+                    title: facet.appName,
+                    count: facet.count,
+                    isSelected: textActiveSourceApp?.caseInsensitiveCompare(facet.appName) == .orderedSame,
+                    isHighlighted: typedApps.contains {
+                        facet.appName.localizedCaseInsensitiveContains($0)
+                    }
+                )
+            )
+        }
+        return models
+    }
+
+    private func handleFilterChipTap(_ kind: SpotlightFilterChipModel.Kind) {
+        switch activeTab {
+        case .visual:
+            switch kind {
+            case .all:
+                activeSourceApp = nil
+                starredChipActive = false
+                recordingsChipActive = false
+            case .starred:
+                starredChipActive.toggle()
+            case .recordings:
+                recordingsChipActive.toggle()
+            case .textKind:
+                break
+            case .app(let name):
+                if let current = activeSourceApp, current.caseInsensitiveCompare(name) == .orderedSame {
+                    activeSourceApp = nil
+                } else {
+                    activeSourceApp = name
+                }
+            }
+            let preferred = selectedMatch?.record.id
+            applySearch(query: searchField.stringValue, preferredRecordID: preferred, preserveScroll: false)
+            focusSearchFieldKeepingCursor()
+            Log.event(.history, "spotlight.filter.chip", [
+                "starred": "\(starredChipActive)",
+                "recordings": "\(recordingsChipActive)",
+                "app": activeSourceApp ?? "-",
+                "hits": "\(matches.count)",
+            ])
+
+        case .text:
+            switch kind {
+            case .all:
+                textActiveSourceApp = nil
+                textStarredChipActive = false
+                textActiveKind = nil
+            case .starred:
+                textStarredChipActive.toggle()
+            case .textKind(let textKind):
+                textActiveKind = (textActiveKind == textKind) ? nil : textKind
+            case .recordings:
+                break
+            case .app(let name):
+                if let current = textActiveSourceApp, current.caseInsensitiveCompare(name) == .orderedSame {
+                    textActiveSourceApp = nil
+                } else {
+                    textActiveSourceApp = name
+                }
+            }
+            let preferred = selectedTextMatch?.record.id
+            applySearch(query: searchField.stringValue, preferredRecordID: preferred, preserveScroll: false)
+            focusSearchFieldKeepingCursor()
+            Log.event(.history, "spotlight.text.filter.chip", [
+                "starred": "\(textStarredChipActive)",
+                "kind": textActiveKind?.rawValue ?? "-",
+                "app": textActiveSourceApp ?? "-",
+                "hits": "\(textMatches.count)",
+            ])
+        }
     }
 
     /// 解析查询串里的 `@App` token（仅用于胶囊高亮，过滤真判定在 Core）
@@ -1164,9 +1807,33 @@ final class HistorySpotlightPanel: NSObject {
             let lower = name.lowercased()
             guard !name.isEmpty,
                   lower != "star", name != "星标",
-                  lower != "rec", name != "录屏", lower != "video", lower != "gif" else { return nil }
+                  lower != "rec", name != "录屏", lower != "video", lower != "gif",
+                  lower != "url", name != "链接",
+                  lower != "code", name != "代码",
+                  lower != "ocr",
+                  lower != "color", name != "色值" else { return nil }
             return name
         }
+    }
+
+    private static func textKindTokens(in query: String) -> Set<TextClipboardKind> {
+        var result: Set<TextClipboardKind> = []
+        for raw in query.split(whereSeparator: \.isWhitespace) {
+            let token = String(raw)
+            guard token.hasPrefix("@") else { continue }
+            let name = token.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = name.lowercased()
+            if lower == "url" || name == "链接" {
+                result.insert(.url)
+            } else if lower == "code" || name == "代码" {
+                result.insert(.code)
+            } else if lower == "ocr" {
+                result.insert(.ocr)
+            } else if lower == "color" || name == "色值" {
+                result.insert(.color)
+            }
+        }
+        return result
     }
 
     private static func queryRequestsStar(_ query: String) -> Bool {
@@ -1248,6 +1915,7 @@ final class HistorySpotlightPanel: NSObject {
             if callbacks.onDeleteRecord(record) {
                 allRecords.removeAll { $0.id == record.id }
                 thumbnailCache.removeValue(forKey: record.id)
+                pruneCheckedRecords()
                 applySearch(
                     query: searchField.stringValue,
                     preferredRecordID: nil,
@@ -1313,6 +1981,26 @@ final class HistorySpotlightPanel: NSObject {
         Log.event(.history, "spotlight.action.copyImage", ["id": record.id])
     }
 
+    private func executeSendToAI() {
+        guard activeTab == .visual, let callbacks, let onSendToAI = callbacks.onSendToAI else { return }
+        let targets: [HistoryRecord]
+        if !checkedRecordOrder.isEmpty {
+            let byID = Dictionary(uniqueKeysWithValues: allRecords.map { ($0.id, $0) })
+            targets = checkedRecordOrder.compactMap { byID[$0] }
+        } else if let selected = selectedMatch?.record {
+            targets = [selected]
+        } else {
+            targets = []
+        }
+        guard !targets.isEmpty else {
+            CaptureToast.show(message: "请先选中至少一条截图或录制记录", status: .warn)
+            return
+        }
+        dismissInternal(restoreFocus: false, notifyDismiss: true)
+        onSendToAI(targets)
+        Log.event(.history, "spotlight.action.sendToAI", ["count": "\(targets.count)"])
+    }
+
     private func executeReopenEdit() {
         guard let record = selectedMatch?.record, let callbacks else { return }
         if record.isMediaRecording {
@@ -1337,6 +2025,10 @@ final class HistorySpotlightPanel: NSObject {
     }
 
     private func executeSecondaryFooterAction() {
+        if activeTab == .text {
+            executeToggleStarOnTextSelection()
+            return
+        }
         if selectedMatch?.record.isMediaRecording == true {
             executeCopyMediaFile()
         } else {
@@ -1345,6 +2037,10 @@ final class HistorySpotlightPanel: NSObject {
     }
 
     private func executeTertiaryFooterAction() {
+        if activeTab == .text {
+            executeCopyTextSelection()
+            return
+        }
         if selectedMatch?.record.isMediaRecording == true {
             executeRevealMediaInFinder()
         } else {
@@ -1370,7 +2066,8 @@ final class HistorySpotlightPanel: NSObject {
     /// 判据两条同时成立才让位：① 焦点在 field editor 上；② 确实有选区（length > 0）。
     /// 只有光标没有选区时，⌘⌫ 仍然删卡片 —— 不会误伤用户已经打好的搜索词。
     private var searchFieldHasSelectedText: Bool {
-        guard let editor = panel?.firstResponder as? NSTextView else { return false }
+        guard let editor = searchField.currentEditor() as? NSTextView,
+              panel?.firstResponder === editor else { return false }
         let range = editor.selectedRange()
         guard range.length > 0, !editor.string.isEmpty else { return false }
         return NSMaxRange(range) <= (editor.string as NSString).length
@@ -1399,6 +2096,7 @@ final class HistorySpotlightPanel: NSObject {
 
         allRecords.removeAll { $0.id == record.id }
         thumbnailCache.removeValue(forKey: record.id)
+        pruneCheckedRecords()
         // 面板不关：立即刷新网格与胶囊计数，焦点留在搜索框继续操作
         applySearch(
             query: searchField.stringValue,
@@ -1420,6 +2118,7 @@ final class HistorySpotlightPanel: NSObject {
         allRecords = callbacks.loadRecords()
         let validIDs = Set(allRecords.map(\.id))
         thumbnailCache = thumbnailCache.filter { validIDs.contains($0.key) }
+        pruneCheckedRecords()
         applySearch(query: searchField.stringValue, preferredRecordID: nil, preserveScroll: false)
         focusSearchFieldKeepingCursor()
 
@@ -1443,48 +2142,495 @@ final class HistorySpotlightPanel: NSObject {
         ])
     }
 
+    // MARK: - 批量勾选与批量拖出
+
+    private func pruneCheckedRecords() {
+        let validIDs = Set(allRecords.map(\.id))
+        checkedRecordOrder.removeAll { !validIDs.contains($0) }
+        if let anchor = lastCheckedAnchorID, !validIDs.contains(anchor) {
+            lastCheckedAnchorID = nil
+        }
+    }
+
+    private func updateBatchSelectionUI() {
+        var orderMap: [String: Int] = [:]
+        orderMap.reserveCapacity(checkedRecordOrder.count)
+        for (orderIndex, id) in checkedRecordOrder.enumerated() {
+            orderMap[id] = orderIndex + 1
+        }
+
+        let showAllCheckboxes = isBatchSelectMode || !checkedRecordOrder.isEmpty
+        for index in 0..<matches.count where cardPool.indices.contains(index) && !cardPool[index].isHidden {
+            let recordID = matches[index].record.id
+            cardPool[index].setCheckState(
+                order: orderMap[recordID],
+                batchModeActive: isBatchSelectMode,
+                showCheckboxes: showAllCheckboxes
+            )
+        }
+
+        batchModeButton?.setState(isActive: showAllCheckboxes)
+        updateFooterActionButtons()
+    }
+
+    private func toggleBatchSelectMode() {
+        if isBatchSelectMode || !checkedRecordOrder.isEmpty {
+            exitBatchSelectMode()
+        } else {
+            isBatchSelectMode = true
+            updateBatchSelectionUI()
+            Log.event(.history, "spotlight.batch.mode", ["active": "true"])
+        }
+        focusSearchFieldKeepingCursor()
+    }
+
+    private func exitBatchSelectMode() {
+        isBatchSelectMode = false
+        checkedRecordOrder.removeAll()
+        lastCheckedAnchorID = nil
+        updateBatchSelectionUI()
+        Log.event(.history, "spotlight.batch.mode", ["active": "false"])
+    }
+
+    private func clearCheckedRecords() {
+        checkedRecordOrder.removeAll()
+        lastCheckedAnchorID = nil
+        updateBatchSelectionUI()
+        focusSearchFieldKeepingCursor()
+    }
+
+    private func toggleCheck(recordID: String) {
+        if let existing = checkedRecordOrder.firstIndex(of: recordID) {
+            checkedRecordOrder.remove(at: existing)
+            if lastCheckedAnchorID == recordID {
+                lastCheckedAnchorID = checkedRecordOrder.last
+            }
+        } else {
+            checkedRecordOrder.append(recordID)
+            lastCheckedAnchorID = recordID
+        }
+        updateBatchSelectionUI()
+        focusSearchFieldKeepingCursor()
+    }
+
+    private func toggleCheckFromCard(at index: Int) {
+        guard matches.indices.contains(index) else { return }
+        let recordID = matches[index].record.id
+        selectCard(at: index, ensureVisible: false)
+        toggleCheck(recordID: recordID)
+    }
+
+    private func executeToggleCheckOnSelection() {
+        guard let record = selectedMatch?.record else { return }
+        toggleCheck(recordID: record.id)
+    }
+
+    private func handleCardCheckGesture(at index: Int, modifiers: NSEvent.ModifierFlags) {
+        guard matches.indices.contains(index) else { return }
+        let recordID = matches[index].record.id
+
+        if modifiers.contains(.shift) {
+            let anchorIndex: Int? = {
+                if let anchorID = lastCheckedAnchorID,
+                   let found = matches.firstIndex(where: { $0.record.id == anchorID }) {
+                    return found
+                }
+                if let selectedIndex, matches.indices.contains(selectedIndex) {
+                    return selectedIndex
+                }
+                return nil
+            }()
+
+            if let anchorIndex {
+                let lower = min(anchorIndex, index)
+                let upper = max(anchorIndex, index)
+                let existing = Set(checkedRecordOrder)
+                var toAdd: [String] = []
+                let indices = anchorIndex <= index ? Array(lower...upper) : Array((lower...upper).reversed())
+                for i in indices {
+                    let id = matches[i].record.id
+                    if !existing.contains(id) {
+                        toAdd.append(id)
+                    }
+                }
+                checkedRecordOrder.append(contentsOf: toAdd)
+                if lastCheckedAnchorID == nil {
+                    lastCheckedAnchorID = matches[anchorIndex].record.id
+                }
+            } else if !checkedRecordOrder.contains(recordID) {
+                checkedRecordOrder.append(recordID)
+                lastCheckedAnchorID = recordID
+            }
+
+            selectCard(at: index, ensureVisible: false)
+            updateBatchSelectionUI()
+            focusSearchFieldKeepingCursor()
+            return
+        }
+
+        selectCard(at: index, ensureVisible: false)
+        toggleCheck(recordID: recordID)
+    }
+
+    private func toggleSelectAllVisible() {
+        guard !matches.isEmpty else { return }
+        let checkedSet = Set(checkedRecordOrder)
+        let allVisibleChecked = matches.allSatisfy { checkedSet.contains($0.record.id) }
+        if allVisibleChecked {
+            let visibleIDs = Set(matches.map(\.record.id))
+            checkedRecordOrder.removeAll { visibleIDs.contains($0) }
+            if let anchor = lastCheckedAnchorID, visibleIDs.contains(anchor) {
+                lastCheckedAnchorID = checkedRecordOrder.last
+            }
+        } else {
+            for match in matches where !checkedSet.contains(match.record.id) {
+                checkedRecordOrder.append(match.record.id)
+            }
+            lastCheckedAnchorID = matches.last?.record.id
+        }
+        updateBatchSelectionUI()
+        focusSearchFieldKeepingCursor()
+    }
+
+    private func executeDeleteCheckedRecords() {
+        guard let callbacks, !checkedRecordOrder.isEmpty else { return }
+        let recordByID = Dictionary(allRecords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var deletedIDs = Set<String>()
+        for id in checkedRecordOrder {
+            guard let record = recordByID[id] else { continue }
+            if callbacks.onDeleteRecord(record) {
+                deletedIDs.insert(id)
+            }
+        }
+
+        if !deletedIDs.isEmpty {
+            let currentSelectedID = selectedMatch?.record.id
+            let preferredID = currentSelectedID.flatMap { deletedIDs.contains($0) ? nil : $0 }
+            allRecords.removeAll { deletedIDs.contains($0.id) }
+            for id in deletedIDs {
+                thumbnailCache.removeValue(forKey: id)
+            }
+            pruneCheckedRecords()
+            applySearch(
+                query: searchField.stringValue,
+                preferredRecordID: preferredID,
+                preserveScroll: true
+            )
+            focusSearchFieldKeepingCursor()
+            CaptureToast.show(message: "已删除 \(deletedIDs.count) 条记录", status: .ok)
+            Log.event(.history, "spotlight.batch.delete", [
+                "deleted": "\(deletedIDs.count)",
+                "remaining": "\(allRecords.count)",
+            ])
+        } else {
+            allRecords = callbacks.loadRecords()
+            let validIDs = Set(allRecords.map(\.id))
+            thumbnailCache = thumbnailCache.filter { validIDs.contains($0.key) }
+            pruneCheckedRecords()
+            applySearch(query: searchField.stringValue, preferredRecordID: nil, preserveScroll: true)
+            focusSearchFieldKeepingCursor()
+            CaptureToast.show(message: "删除失败，选中记录可能已被清理", status: .warn)
+        }
+    }
+
+    private func handleEscapeAction() {
+        if activeTab == .text {
+            let hasQuery = !searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasQuery || hasActiveTextFilter {
+                clearSearchTapped()
+            } else {
+                dismiss()
+            }
+            return
+        }
+        if !checkedRecordOrder.isEmpty || isBatchSelectMode {
+            exitBatchSelectMode()
+            focusSearchFieldKeepingCursor()
+        } else {
+            dismiss()
+        }
+    }
+
+    // MARK: - 文本历史交互与动作
+
+    private func selectTextRow(at newIndex: Int, ensureVisible: Bool) {
+        guard textMatches.indices.contains(newIndex) else { return }
+        selectedTextIndex = newIndex
+        textSplitView.selectRow(at: newIndex, ensureVisible: ensureVisible)
+        updateFooterActionButtons()
+    }
+
+    private func moveTextSelection(delta: Int) {
+        guard !textMatches.isEmpty else { return }
+        guard let current = selectedTextIndex else {
+            selectTextRow(at: 0, ensureVisible: true)
+            return
+        }
+        let target = min(textMatches.count - 1, max(0, current + delta))
+        if target != current {
+            selectTextRow(at: target, ensureVisible: true)
+        }
+    }
+
+    private func executeCopyTextSelection(forceDirectPaste: Bool? = nil, invertedMode: Bool = false) {
+        guard let idx = selectedTextIndex else { return }
+        executeCopyText(at: idx, forceDirectPaste: forceDirectPaste, invertedMode: invertedMode)
+    }
+
+    private func executeCopyText(at index: Int, forceDirectPaste: Bool? = nil, invertedMode: Bool = false) {
+        guard textMatches.indices.contains(index),
+              let textCallbacks = callbacks?.textCallbacks else { return }
+        let record = textMatches[index].record
+        let canDirect = textCallbacks.canDirectPaste()
+        let shouldDirectPaste: Bool
+        if let forceDirectPaste {
+            shouldDirectPaste = forceDirectPaste && canDirect
+        } else {
+            let defaultDirect = textCallbacks.prefersDirectPaste() && canDirect
+            shouldDirectPaste = invertedMode ? (!defaultDirect && canDirect) : defaultDirect
+        }
+
+        // 必须先归还焦点给 previousApp，再触发复制/直接粘贴
+        dismissInternal(restoreFocus: true, notifyDismiss: true)
+        textCallbacks.onCopyText(record, shouldDirectPaste)
+        Log.event(.history, "spotlight.text.copy", [
+            "id": record.id,
+            "directPaste": "\(shouldDirectPaste)",
+        ])
+    }
+
+    private func toggleStarText(at index: Int) {
+        guard textMatches.indices.contains(index),
+              let textCallbacks = callbacks?.textCallbacks else { return }
+        let record = textMatches[index].record
+        let newState = textCallbacks.onToggleStar(record)
+        if let idx = allTextRecords.firstIndex(where: { $0.id == record.id }) {
+            allTextRecords[idx].isStarred = newState
+        }
+        Log.event(.history, "spotlight.text.toggleStar", [
+            "id": record.id,
+            "starred": "\(newState)",
+        ])
+        applySearch(
+            query: searchField.stringValue,
+            preferredRecordID: record.id,
+            preserveScroll: true
+        )
+        focusSearchFieldKeepingCursor()
+    }
+
+    private func executeToggleStarOnTextSelection() {
+        guard let idx = selectedTextIndex else { return }
+        toggleStarText(at: idx)
+    }
+
+    private func deleteText(at index: Int) {
+        guard textMatches.indices.contains(index),
+              let textCallbacks = callbacks?.textCallbacks else { return }
+        let record = textMatches[index].record
+        guard textCallbacks.onDeleteRecord(record) else {
+            CaptureToast.show(message: "删除失败，这条文本可能已被清理", status: .warn)
+            return
+        }
+
+        let nextPreferredID: String? = {
+            if textMatches.indices.contains(index + 1) { return textMatches[index + 1].record.id }
+            if index > 0, textMatches.indices.contains(index - 1) { return textMatches[index - 1].record.id }
+            return nil
+        }()
+
+        allTextRecords.removeAll { $0.id == record.id }
+        applySearch(
+            query: searchField.stringValue,
+            preferredRecordID: nextPreferredID,
+            preserveScroll: true
+        )
+        focusSearchFieldKeepingCursor()
+        Log.event(.history, "spotlight.text.delete", [
+            "id": record.id,
+            "remaining": "\(allTextRecords.count)",
+        ])
+    }
+
+    private func executeDeleteTextSelection() {
+        guard let idx = selectedTextIndex else { return }
+        deleteText(at: idx)
+    }
+
+    private func executeClearTextHistory(includeStarred: Bool) {
+        guard let textCallbacks = callbacks?.textCallbacks else { return }
+        let removed = textCallbacks.onClearHistory(includeStarred)
+        allTextRecords = textCallbacks.loadRecords()
+        applySearch(query: searchField.stringValue, preferredRecordID: nil, preserveScroll: false)
+        focusSearchFieldKeepingCursor()
+        if removed > 0 {
+            CaptureToast.show(
+                message: includeStarred
+                    ? "已清空全部 \(removed) 条文本"
+                    : "已清理 \(removed) 条未星标文本",
+                status: .ok
+            )
+        } else {
+            CaptureToast.show(
+                message: includeStarred ? "没有可清理的文本" : "没有未星标文本可清理",
+                status: .warn
+            )
+        }
+        Log.event(.history, "spotlight.text.clear", [
+            "includeStarred": "\(includeStarred)",
+            "removed": "\(removed)",
+            "remaining": "\(allTextRecords.count)",
+        ])
+    }
+
+    private func executeOpenTextURL(_ url: URL) {
+        let onOpenURL = callbacks?.textCallbacks?.onOpenURL
+        dismissInternal(restoreFocus: false, notifyDismiss: true)
+        if let onOpenURL {
+            onOpenURL(url)
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+        Log.event(.history, "spotlight.text.openURL", ["scheme": url.scheme ?? "-"])
+    }
+
+    private static func commandDigitIndex(for keyCode: UInt16) -> Int? {
+        switch Int(keyCode) {
+        case kVK_ANSI_1: return 0
+        case kVK_ANSI_2: return 1
+        case kVK_ANSI_3: return 2
+        case kVK_ANSI_4: return 3
+        case kVK_ANSI_5: return 4
+        case kVK_ANSI_6: return 5
+        case kVK_ANSI_7: return 6
+        case kVK_ANSI_8: return 7
+        case kVK_ANSI_9: return 8
+        default: return nil
+        }
+    }
+
     // MARK: - 卡片拖出（功能 #2「随手拖拽出图」）
 
-    /// 卡片拖出：把该记录的**原图文件**拖给 Finder / 飞书 / Slack / 微信 等。
-    ///
-    /// 会话进行中挂起「失焦/外部点击自动关闭」（`isDragSuspended` + 底座 isDragging 双闸），
-    /// 否则拖到一半面板自己消失；拖放成功才优雅关闭面板，取消则原样留着。
+    /// 卡片拖出：若当前卡片在批量勾选列表内且勾选数量 > 1，自动打包全部已勾选项按勾选顺序拖出；
+    /// 否则仅拖出当前单张卡片。拖放结束后面板原地保持打开，支持连续拖出。
     private func beginCardDragOut(at index: Int, event: NSEvent, from view: NSView) {
         guard matches.indices.contains(index) else { return }
         let record = matches[index].record
-        guard let fileURL = callbacks?.fileURLForRecord?(record) else {
+        if checkedRecordOrder.contains(record.id) && checkedRecordOrder.count > 1 {
+            beginBatchDragOut(from: view, event: event)
+            return
+        }
+
+        guard let fileURL = callbacks?.fileURLForRecord?(record),
+              FileManager.default.fileExists(atPath: fileURL.path) else {
             // 没注入 / 文件已被清理：静默不动（拖出一事不能把面板或记录弄脏）
             Log.event(.history, "spotlight.drag.skip", ["id": record.id])
             return
         }
 
-        isDragSuspended = true
-        let started = ImageDragCoordinator.shared.beginFileDrag(
+        let entry = ImageDragCoordinator.DragFileEntry(
             fileURL: fileURL,
-            previewImage: thumbnailCache[record.id] ?? cachedThumbnailImage(for: record),
+            previewImage: thumbnailCache[record.id] ?? cachedThumbnailImage(for: record)
+        )
+        startFilesDrag(
+            entries: [entry],
+            skippedMissing: 0,
+            from: view,
+            event: event,
+            singleRecordID: record.id
+        )
+    }
+
+    /// 批量拖出全部已勾选记录（严格按 checkedRecordOrder 顺序发送）
+    private func beginBatchDragOut(from view: NSView, event: NSEvent) {
+        guard !checkedRecordOrder.isEmpty else { return }
+        let recordByID = Dictionary(allRecords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var entries: [ImageDragCoordinator.DragFileEntry] = []
+        entries.reserveCapacity(checkedRecordOrder.count)
+        var skippedMissing = 0
+
+        for id in checkedRecordOrder {
+            guard let record = recordByID[id] else {
+                skippedMissing += 1
+                continue
+            }
+            guard let fileURL = callbacks?.fileURLForRecord?(record),
+                  FileManager.default.fileExists(atPath: fileURL.path) else {
+                skippedMissing += 1
+                continue
+            }
+            let preview = thumbnailCache[record.id] ?? cachedThumbnailImage(for: record)
+            entries.append(ImageDragCoordinator.DragFileEntry(fileURL: fileURL, previewImage: preview))
+        }
+
+        guard !entries.isEmpty else {
+            CaptureToast.show(message: "选中的记录暂无可拖出的原文件", status: .warn)
+            Log.event(.history, "spotlight.drag.skip_batch", [
+                "checked": "\(checkedRecordOrder.count)",
+                "missing": "\(skippedMissing)",
+            ])
+            return
+        }
+
+        startFilesDrag(
+            entries: entries,
+            skippedMissing: skippedMissing,
+            from: view,
+            event: event,
+            singleRecordID: nil
+        )
+    }
+
+    private func startFilesDrag(
+        entries: [ImageDragCoordinator.DragFileEntry],
+        skippedMissing: Int,
+        from view: NSView,
+        event: NSEvent,
+        singleRecordID: String?
+    ) {
+        let dragCount = entries.count
+        isDragSuspended = true
+        let started = ImageDragCoordinator.shared.beginFilesDrag(
+            entries: entries,
             from: view,
             event: event,
             onEnd: { [weak self] dropped in
                 guard let self else { return }
+                self.dragResignGraceUntil = Date().addingTimeInterval(0.65)
                 self.isDragSuspended = false
                 guard dropped else {
-                    Log.event(.history, "spotlight.drag.cancel", ["id": record.id])
+                    Log.event(.history, "spotlight.drag.cancel", [
+                        "count": "\(dragCount)",
+                        "id": singleRecordID ?? "batch",
+                    ])
                     return
                 }
-                Log.event(.history, "spotlight.drag.done", ["id": record.id])
-                // 拖放成功 = 本轮任务完成，面板优雅退场（还原上一个 App 焦点）
-                self.dismiss()
+                CaptureToast.show(
+                    message: dragCount == 1 ? "已拖出 1 项" : "已拖出 \(dragCount) 项",
+                    status: .ok
+                )
+                Log.event(.history, "spotlight.drag.done", [
+                    "count": "\(dragCount)",
+                    "id": singleRecordID ?? "batch",
+                ])
             }
         )
-        if !started {
+        if started {
+            if skippedMissing > 0 {
+                CaptureToast.show(message: "已跳过 \(skippedMissing) 条原文件缺失的记录", status: .warn)
+            }
+        } else {
             isDragSuspended = false
-            Log.error(.history, "spotlight.drag.fail", ["id": record.id])
+            Log.error(.history, "spotlight.drag.fail", [
+                "count": "\(dragCount)",
+                "id": singleRecordID ?? "batch",
+            ])
         }
     }
 
-    /// 拖拽会话进行中（自己发起或任意模块发起）：一切自动关闭都要让路
+    /// 拖拽会话进行中（自己发起、任意模块发起，或落放后失焦保护宽限期内）：一切自动关闭都要让路
     private var isDragSessionActive: Bool {
-        isDragSuspended || ImageDragCoordinator.shared.isDragging
+        isDragSuspended || ImageDragCoordinator.shared.isDragging || Date() < dragResignGraceUntil
     }
 
     // MARK: - 右键菜单
@@ -1526,7 +2672,20 @@ final class HistorySpotlightPanel: NSObject {
             return item
         }
 
+        let isChecked = checkedRecordOrder.contains(record.id)
+        let checkTitle = isChecked ? "取消勾选" : "勾选"
+        let checkSymbol = isChecked ? "checkmark.circle.fill" : "checkmark.circle"
+        menu.addItem(makeMenuItem(title: checkTitle, action: #selector(menuToggleCheck(_:)), symbol: checkSymbol, actionKey: ""))
         menu.addItem(makeMenuItem(title: currentStarTitle, action: #selector(menuToggleStar(_:)), symbol: starSymbol, actionKey: "toggleStar"))
+        let aiItem = NSMenuItem(
+            title: checkedRecordOrder.count > 1 ? "发给 AI（已选 \(checkedRecordOrder.count) 项）" : "发给 AI",
+            action: #selector(menuSendToAI(_:)),
+            keyEquivalent: "\r"
+        )
+        aiItem.keyEquivalentModifierMask = [.command]
+        aiItem.image = TBIcon.image(.sendToAI, pointSize: 13)
+        aiItem.target = self
+        menu.addItem(aiItem)
         if record.isMediaRecording {
             menu.addItem(makeMenuItem(title: "打开预览 / 裁剪", action: #selector(menuOpenMedia(_:)), symbol: "play.rectangle", actionKey: "copyImage"))
             menu.addItem(makeMenuItem(title: "复制文件", action: #selector(menuCopyMediaFile(_:)), symbol: "doc.on.doc", actionKey: "copyOCR"))
@@ -1560,6 +2719,38 @@ final class HistorySpotlightPanel: NSObject {
     /// 底部「清理」入口：原生 NSMenu（不关面板，`isContextMenuOpen` 防失焦关闭）
     private func presentCleanupMenu() {
         guard let footerCleanButton else { return }
+        if activeTab == .text {
+            let unstarredCount = allTextRecords.reduce(0) { $0 + ($1.isStarred ? 0 : 1) }
+            let totalCount = allTextRecords.count
+
+            let menu = NSMenu(title: "清理文本历史")
+            menu.delegate = self
+
+            let cleanUnstarred = NSMenuItem(
+                title: "清理未星标文本（\(unstarredCount) 条）",
+                action: #selector(menuCleanTextUnstarred(_:)),
+                keyEquivalent: ""
+            )
+            cleanUnstarred.target = self
+            cleanUnstarred.image = TBIcon.symbolImage(named: "trash", pointSize: 12, weight: .regular, hierarchical: false)
+            cleanUnstarred.isEnabled = unstarredCount > 0
+            menu.addItem(cleanUnstarred)
+
+            let cleanAll = NSMenuItem(
+                title: "清空全部文本（含星标，\(totalCount) 条）",
+                action: #selector(menuCleanTextAll(_:)),
+                keyEquivalent: ""
+            )
+            cleanAll.target = self
+            cleanAll.image = TBIcon.symbolImage(named: "trash.slash", pointSize: 12, weight: .regular, hierarchical: false)
+            cleanAll.isEnabled = totalCount > 0
+            menu.addItem(cleanAll)
+
+            let origin = NSPoint(x: 0, y: footerCleanButton.bounds.height + 6)
+            menu.popUp(positioning: nil, at: origin, in: footerCleanButton)
+            return
+        }
+
         let unstarredCount = allRecords.reduce(0) { $0 + ($1.isStarred ? 0 : 1) }
         let totalCount = allRecords.count
 
@@ -1595,6 +2786,8 @@ final class HistorySpotlightPanel: NSObject {
     @objc private func menuCopyMediaFile(_ sender: Any?) { executeCopyMediaFile() }
     @objc private func menuRevealMediaInFinder(_ sender: Any?) { executeRevealMediaInFinder() }
     @objc private func menuCopyImage(_ sender: Any?) { executeCopyImage() }
+    @objc private func menuSendToAI(_ sender: Any?) { executeSendToAI() }
+    @objc private func menuToggleCheck(_ sender: Any?) { executeToggleCheckOnSelection() }
     @objc private func menuToggleStar(_ sender: Any?) { executeToggleStarOnSelection() }
     @objc private func menuReopenEdit(_ sender: Any?) { executeReopenEdit() }
     @objc private func menuPin(_ sender: Any?) { executePin() }
@@ -1602,6 +2795,8 @@ final class HistorySpotlightPanel: NSObject {
     @objc private func menuDelete(_ sender: Any?) { executeDeleteSelection() }
     @objc private func menuCleanUnstarred(_ sender: Any?) { executeClearHistory(includeStarred: false) }
     @objc private func menuCleanAll(_ sender: Any?) { executeClearHistory(includeStarred: true) }
+    @objc private func menuCleanTextUnstarred(_ sender: Any?) { executeClearTextHistory(includeStarred: false) }
+    @objc private func menuCleanTextAll(_ sender: Any?) { executeClearTextHistory(includeStarred: true) }
 
     // MARK: - 键盘事件与网格导航
 
@@ -1680,7 +2875,11 @@ final class HistorySpotlightPanel: NSObject {
         guard flags == .command else { return false }
         guard event.keyCode == 51 || event.keyCode == 117 else { return false }
         if searchFieldHasSelectedText { return false }
-        executeDeleteSelection()
+        if activeTab == .text {
+            executeDeleteTextSelection()
+        } else {
+            executeDeleteSelection()
+        }
         return true
     }
 
@@ -1695,8 +2894,69 @@ final class HistorySpotlightPanel: NSObject {
             return true
         }
 
+        if activeTab == .visual {
+            if !hasMarkedTextInFieldEditor,
+               flags == .command,
+               event.keyCode == 36 || event.keyCode == 76 {
+                executeSendToAI()
+                return true
+            }
+            let isA = Int(event.keyCode) == kVK_ANSI_A
+                || event.charactersIgnoringModifiers?.lowercased() == "a"
+            if flags == .command, isA,
+               !hasMarkedTextInFieldEditor,
+               searchField.stringValue.isEmpty,
+               !matches.isEmpty {
+                toggleSelectAllVisible()
+                return true
+            }
+        }
+
         if !hasMarkedTextInFieldEditor, handleDeleteKeyEquivalent(event) {
             return true
+        }
+
+        if activeTab == .text {
+            if !hasMarkedTextInFieldEditor, flags == .command {
+                // ⌘1~⌘9 快速选中并复制/粘贴第 1~9 条
+                if let digitIndex = Self.commandDigitIndex(for: event.keyCode) {
+                    if textMatches.indices.contains(digitIndex) {
+                        selectTextRow(at: digitIndex, ensureVisible: false)
+                        executeCopyText(at: digitIndex)
+                    }
+                    return true
+                }
+
+                // ⌘C：搜索框或右侧预览区有局部选区时让位给系统原生复制；否则复制整条文本（不直接粘贴）
+                let isC = Int(event.keyCode) == kVK_ANSI_C
+                    || event.charactersIgnoringModifiers?.lowercased() == "c"
+                if isC {
+                    if searchFieldHasSelectedText || textSplitView.hasSelectedPreviewText {
+                        return false
+                    }
+                    if selectedTextMatch != nil {
+                        executeCopyTextSelection(forceDirectPaste: false)
+                        return true
+                    }
+                    return false
+                }
+            }
+
+            if !hasMarkedTextInFieldEditor, matchSpotlightAction(for: event) == "toggleStar" {
+                executeToggleStarOnTextSelection()
+                return true
+            }
+
+            // ⌃/⌥ + ↑/↓：在文本模式同样支持列表上下导航
+            if !hasMarkedTextInFieldEditor,
+               (flags.contains(.control) || flags.contains(.option)) {
+                switch event.keyCode {
+                case 125: moveTextSelection(delta: 1); return true
+                case 126: moveTextSelection(delta: -1); return true
+                default: break
+                }
+            }
+            return false
         }
 
         if !hasMarkedTextInFieldEditor, let actionKey = matchSpotlightAction(for: event) {
@@ -1731,47 +2991,87 @@ final class HistorySpotlightPanel: NSObject {
             guard let self, self.isVisible, event.window === self.panel else { return event }
             let flags = event.modifierFlags.intersection([.command, .option, .control])
             let hasMarked = self.hasMarkedTextInFieldEditor
+            let isSearchEditorFocused = (self.panel?.firstResponder === self.searchField.currentEditor())
 
-            // ⌘⌫ / ⌘⌦：删除当前选中卡片（搜索框有选区时让位给文本编辑）
+            // ⌘⌫ / ⌘⌦：删除当前选中项（搜索框有选区时让位给文本编辑）
             if !hasMarked, self.handleDeleteKeyEquivalent(event) { return nil }
 
-            // ⌃/⌥ + ←/→/↑/↓ 强制网格导航
+            // 焦点不在搜索框 field editor 上时拦截 Tab 键切换双视图（文本剪贴板关闭时保持视觉单视图）
+            if !hasMarked, !isSearchEditorFocused, !self.modeSegment.isHidden, event.keyCode == 48, flags.isEmpty {
+                self.switchTab(to: self.activeTab == .visual ? .text : .visual)
+                return nil
+            }
+
+            // 文本模式下 ⌥↵ 触发反向主动作（仅复制 ↔ 直接粘贴）
+            if !hasMarked, self.activeTab == .text,
+               flags == .option,
+               event.keyCode == 36 || event.keyCode == 76 {
+                self.executeCopyTextSelection(invertedMode: true)
+                return nil
+            }
+
+            // ⌃/⌥ + 方向键导航
             if !hasMarked, (flags.contains(.control) || flags.contains(.option)) {
-                switch event.keyCode {
-                case 123: self.moveSelection(.left); return nil
-                case 124: self.moveSelection(.right); return nil
-                case 125: self.moveSelection(.down); return nil
-                case 126: self.moveSelection(.up); return nil
-                default: break
+                if self.activeTab == .text {
+                    switch event.keyCode {
+                    case 125: self.moveTextSelection(delta: 1); return nil
+                    case 126: self.moveTextSelection(delta: -1); return nil
+                    default: break
+                    }
+                } else {
+                    switch event.keyCode {
+                    case 123: self.moveSelection(.left); return nil
+                    case 124: self.moveSelection(.right); return nil
+                    case 125: self.moveSelection(.down); return nil
+                    case 126: self.moveSelection(.up); return nil
+                    default: break
+                    }
                 }
             }
 
-            // 支持无修饰键的自定义动作键（如 Return / F1-F12）
-            if !hasMarked, flags.isEmpty, let actionKey = self.matchSpotlightAction(for: event) {
+            // 支持无修饰键的自定义动作键（仅视觉模式，文本模式 Return 走专用文本动作）
+            if !hasMarked, self.activeTab == .visual, flags.isEmpty,
+               let actionKey = self.matchSpotlightAction(for: event) {
                 self.performSpotlightAction(actionKey)
                 return nil
             }
 
             // 当焦点不在搜索框 field editor 上时兜底处理 Esc / Return / 方向键
-            if !(self.panel?.firstResponder is NSTextView) {
+            if !isSearchEditorFocused {
                 switch event.keyCode {
                 case 53:
-                    self.dismiss()
+                    self.handleEscapeAction()
                     return nil
                 case 36, 76:
-                    self.executeCopyImage()
+                    if self.activeTab == .text {
+                        self.executeCopyTextSelection(invertedMode: false)
+                    } else {
+                        self.executeCopyImage()
+                    }
                     return nil
                 case 123:
-                    self.moveSelection(.left)
-                    return nil
+                    if self.activeTab == .visual {
+                        self.moveSelection(.left)
+                        return nil
+                    }
                 case 124:
-                    self.moveSelection(.right)
-                    return nil
+                    if self.activeTab == .visual {
+                        self.moveSelection(.right)
+                        return nil
+                    }
                 case 125:
-                    self.moveSelection(.down)
+                    if self.activeTab == .text {
+                        self.moveTextSelection(delta: 1)
+                    } else {
+                        self.moveSelection(.down)
+                    }
                     return nil
                 case 126:
-                    self.moveSelection(.up)
+                    if self.activeTab == .text {
+                        self.moveTextSelection(delta: -1)
+                    } else {
+                        self.moveSelection(.up)
+                    }
                     return nil
                 default:
                     break
@@ -1823,7 +3123,7 @@ final class HistorySpotlightPanel: NSObject {
 
     private func focusSearchFieldKeepingCursor() {
         guard let panel else { return }
-        if !(panel.firstResponder is NSTextView) {
+        if panel.firstResponder !== searchField.currentEditor() {
             focusSearchField()
         }
     }
@@ -1869,6 +3169,10 @@ final class HistorySpotlightPanel: NSObject {
         isPresented = false
         isContextMenuOpen = false
         isDragSuspended = false
+        dragResignGraceUntil = .distantPast
+        checkedRecordOrder = []
+        isBatchSelectMode = false
+        lastCheckedAnchorID = nil
         presentationEpoch += 1
         let epoch = presentationEpoch
 
@@ -1876,6 +3180,7 @@ final class HistorySpotlightPanel: NSObject {
         thumbnailLoadTask = nil
 
         removeEventMonitors()
+        textSplitView?.resetTransientJSONViewState()
 
         if restoreFocus {
             restoreFocusToPreviousApp()
@@ -1903,6 +3208,15 @@ final class HistorySpotlightPanel: NSObject {
                 guard let self, self.presentationEpoch == epoch else { return }
                 panel.orderOut(nil)
                 self.thumbnailCache.removeAll(keepingCapacity: false)
+                for card in self.cardPool {
+                    card.clearThumbnail()
+                }
+                if self.cardPool.count > 12 {
+                    for card in self.cardPool[12...] {
+                        card.removeFromSuperview()
+                    }
+                    self.cardPool.removeSubrange(12...)
+                }
             }
         })
 
@@ -1953,25 +3267,43 @@ extension HistorySpotlightPanel: NSTextFieldDelegate {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         switch commandSelector {
+        case #selector(NSResponder.insertTab(_:)),
+             #selector(NSResponder.insertBacktab(_:)):
+            guard !hasMarkedTextInFieldEditor else { return false }
+            switchTab(to: activeTab == .visual ? .text : .visual)
+            return true
         case #selector(NSResponder.moveUp(_:)):
-            moveSelection(.up)
+            if activeTab == .text {
+                moveTextSelection(delta: -1)
+            } else {
+                moveSelection(.up)
+            }
             return true
         case #selector(NSResponder.moveDown(_:)):
-            moveSelection(.down)
+            if activeTab == .text {
+                moveTextSelection(delta: 1)
+            } else {
+                moveSelection(.down)
+            }
             return true
         case #selector(NSResponder.moveLeft(_:)):
-            if searchField.stringValue.isEmpty {
+            if activeTab == .visual, searchField.stringValue.isEmpty {
                 moveSelection(.left)
                 return true
             }
             return false
         case #selector(NSResponder.moveRight(_:)):
-            if searchField.stringValue.isEmpty {
+            if activeTab == .visual, searchField.stringValue.isEmpty {
                 moveSelection(.right)
                 return true
             }
             return false
         case #selector(NSResponder.insertNewline(_:)):
+            if activeTab == .text {
+                let isOption = NSApp.currentEvent?.modifierFlags.contains(.option) == true
+                executeCopyTextSelection(invertedMode: isOption)
+                return true
+            }
             let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
             let returnKeys = ["copyImage", "reopenEdit", "pin", "copyOCR", "toggleStar"]
             let returnAction = returnKeys.first {
@@ -1984,8 +3316,14 @@ extension HistorySpotlightPanel: NSTextFieldDelegate {
             } ?? "copyImage"
             performSpotlightAction(returnAction)
             return true
+        case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):
+            if activeTab == .text {
+                executeCopyTextSelection(invertedMode: true)
+                return true
+            }
+            return false
         case #selector(NSResponder.cancelOperation(_:)):
-            dismiss()
+            handleEscapeAction()
             return true
         default:
             return false
@@ -2081,6 +3419,7 @@ private struct SpotlightFilterChipModel: Equatable {
         case all
         case starred
         case recordings
+        case textKind(TextClipboardKind)
         case app(String)
     }
 
@@ -2242,6 +3581,14 @@ private final class SpotlightFilterChip: NSView {
             toolTip = "只看星标（也可输入 @star）"
         case .recordings:
             toolTip = "只看录屏与 GIF（也可输入 @rec）"
+        case .textKind(let textKind):
+            switch textKind {
+            case .url: toolTip = "只看链接（也可输入 @url）"
+            case .code: toolTip = "只看代码（也可输入 @code）"
+            case .ocr: toolTip = "只看 OCR 识别文本（也可输入 @ocr）"
+            case .color: toolTip = "只看色值（也可输入 @color）"
+            case .plain: toolTip = nil
+            }
         case .all, .app:
             toolTip = nil
         }
@@ -2259,6 +3606,16 @@ private final class SpotlightFilterChip: NSView {
     override func resetCursorRects() {
         super.resetCursorRects()
         addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2410,6 +3767,10 @@ private final class SpotlightIconButton: NSButton {
         addCursorRect(bounds, cursor: .pointingHand)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyStyle()
@@ -2510,6 +3871,10 @@ private final class SpotlightActionButton: NSButton {
         if isEnabled {
             addCursorRect(bounds, cursor: .pointingHand)
         }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -2705,6 +4070,36 @@ private final class SpotlightEmptyStateView: NSView {
             subtitleLabel.stringValue = "可尝试搜索识别文字、应用名（如 Xcode）或日期（如 11-21）"
         }
     }
+
+    func configureText(
+        isEnabled: Bool,
+        hasAnyRecords: Bool,
+        query: String,
+        hasActiveFilter: Bool,
+        crossTabVisualHits: Int
+    ) {
+        if !isEnabled {
+            iconView.image = TBIcon.symbolImage(named: "doc.on.clipboard", pointSize: 28, weight: .regular, hierarchical: true)
+            titleLabel.stringValue = "文本剪贴板历史已关闭"
+            subtitleLabel.stringValue = "前往「偏好设置 → 通用」开启自动记录复制文本"
+        } else if !hasAnyRecords {
+            iconView.image = TBIcon.symbolImage(named: "doc.on.clipboard", pointSize: 28, weight: .regular, hierarchical: true)
+            titleLabel.stringValue = "暂无文本历史"
+            subtitleLabel.stringValue = "在其他应用按 ⌘C 复制文字，或用 Snapcut 取字后会自动记录在这里"
+        } else if query.isEmpty && hasActiveFilter {
+            iconView.image = TBIcon.symbolImage(named: "line.3.horizontal.decrease.circle", pointSize: 26, weight: .regular, hierarchical: false)
+            titleLabel.stringValue = "当前筛选下没有文本"
+            subtitleLabel.stringValue = "点「全部」复位过滤，或换一个筛选条件试试"
+        } else {
+            iconView.image = TBIcon.symbolImage(named: "magnifyingglass", pointSize: 26, weight: .regular, hierarchical: false)
+            titleLabel.stringValue = "未找到匹配的文本"
+            if !query.isEmpty && crossTabVisualHits > 0 {
+                subtitleLabel.stringValue = "视觉记忆中有 \(crossTabVisualHits) 条匹配，按 Tab 切换查看"
+            } else {
+                subtitleLabel.stringValue = "可尝试搜索文本内容、类型（如 @code）或来源应用"
+            }
+        }
+    }
 }
 
 // MARK: - 卡片星标按钮
@@ -2773,6 +4168,18 @@ private final class SpotlightStarButton: NSView {
         addCursorRect(bounds, cursor: .pointingHand)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 || isStarred || isCardHovered || isHovered else {
+            return nil
+        }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshAppearance()
@@ -2793,6 +4200,9 @@ private final class SpotlightStarButton: NSView {
         TactilePress.animate(view: self, pressed: false)
         onTap?()
     }
+
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
 
     private func refreshAppearance() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -2826,11 +4236,458 @@ private final class SpotlightStarButton: NSView {
     }
 }
 
+// MARK: - 卡片勾选序号圆钮 / 顶部多选切换 / 底部批量拖出主按钮
+
+/// 卡片左上角序号勾选圆钮（22×22pt 毛玻璃圆片，与右上角星标按钮对称）
+///
+/// - 已勾选：实心 `DesignTokens.accent` 蓝底 + 白色粗体等宽数字序号（1, 2, 3…）；
+/// - 未勾选：半透白底 + 细灰环；鼠标悬停在勾选钮上时圆内浮出浅蓝色 `checkmark`；
+/// - 平时未多选且未悬停时柔和隐藏；点击仅切换勾选，绝不触发卡片拖出或双击。
+@MainActor
+private final class SpotlightCheckButton: NSView {
+    var onTap: (() -> Void)?
+
+    private let numberLabel = NSTextField(labelWithString: "")
+    private let hoverCheckIcon = NSImageView()
+    private var checkOrder: Int?
+    private var isBatchModeActive = false
+    private var isCardHovered = false
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.borderWidth = 1.0
+        alphaValue = 0
+
+        numberLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .bold)
+        numberLabel.textColor = DesignTokens.labelOnAccent
+        numberLabel.alignment = .center
+        numberLabel.isHidden = true
+        numberLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(numberLabel)
+
+        hoverCheckIcon.image = TBIcon.symbolImage(named: "checkmark", pointSize: 10.5, weight: .bold, hierarchical: false)
+        hoverCheckIcon.imageScaling = .scaleProportionallyDown
+        hoverCheckIcon.isHidden = true
+        hoverCheckIcon.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(hoverCheckIcon)
+
+        NSLayoutConstraint.activate([
+            numberLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            numberLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hoverCheckIcon.centerXAnchor.constraint(equalTo: centerXAnchor),
+            hoverCheckIcon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            hoverCheckIcon.widthAnchor.constraint(equalToConstant: 12),
+            hoverCheckIcon.heightAnchor.constraint(equalToConstant: 12),
+        ])
+        refreshAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("SpotlightCheckButton 只走代码创建") }
+
+    func setCheckOrder(_ order: Int?) {
+        guard checkOrder != order else { return }
+        checkOrder = order
+        refreshAppearance()
+    }
+
+    func setBatchModeActive(_ active: Bool) {
+        guard isBatchModeActive != active else { return }
+        isBatchModeActive = active
+        refreshAppearance()
+    }
+
+    func setCardHovered(_ hovered: Bool) {
+        guard isCardHovered != hovered else { return }
+        isCardHovered = hovered
+        refreshAppearance()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0.01 || checkOrder != nil || isBatchModeActive || isCardHovered || isHovered else {
+            return nil
+        }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        TactilePress.animate(view: self, pressed: true, scale: 0.9)
+        TactilePress.animate(view: self, pressed: false)
+        onTap?()
+    }
+
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+
+    private func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let visible = checkOrder != nil || isBatchModeActive || isCardHovered || isHovered
+            let targetAlpha: CGFloat = visible ? 1 : 0
+            if abs(alphaValue - targetAlpha) > 0.001 {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                    animator().alphaValue = targetAlpha
+                }
+            }
+
+            if let order = checkOrder {
+                numberLabel.stringValue = "\(order)"
+                numberLabel.isHidden = false
+                hoverCheckIcon.isHidden = true
+                layer?.backgroundColor = DesignTokens.accent.cgColor
+                layer?.borderWidth = 1.0
+                layer?.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
+            } else {
+                numberLabel.isHidden = true
+                hoverCheckIcon.isHidden = !isHovered
+                hoverCheckIcon.contentTintColor = DesignTokens.accent.withAlphaComponent(0.82)
+                layer?.backgroundColor = NSColor(white: 1.0, alpha: isHovered ? 0.94 : 0.78).cgColor
+                layer?.borderWidth = 1.0
+                layer?.borderColor = (isHovered
+                    ? DesignTokens.accent.withAlphaComponent(0.55)
+                    : NSColor.black.withAlphaComponent(0.20)).cgColor
+            }
+        }
+    }
+}
+
+/// 顶部搜索栏右侧「多选」轻量胶囊开关（24pt 高，与 Liquid Glass 过滤胶囊同族）
+@MainActor
+private final class SpotlightBatchModeButton: NSView {
+    private let onTap: () -> Void
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "多选")
+    private var isActive = false
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
+
+    init(onTap: @escaping () -> Void) {
+        self.onTap = onTap
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 0.5
+        toolTip = "批量勾选并一键拖出"
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 13),
+            iconView.heightAnchor.constraint(equalToConstant: 13),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        refreshAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("SpotlightBatchModeButton 只走代码创建") }
+
+    func setState(isActive: Bool) {
+        guard self.isActive != isActive else { return }
+        self.isActive = isActive
+        refreshAppearance()
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let textW = ceil(titleLabel.intrinsicContentSize.width)
+        return NSSize(width: 9 + 13 + 4 + textW + 9, height: 24)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        TactilePress.animate(view: self, pressed: true, scale: 0.94)
+        TactilePress.animate(view: self, pressed: false)
+        onTap()
+    }
+
+    private func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let tint: NSColor
+            let background: NSColor
+            let border: NSColor
+            if isActive {
+                tint = DesignTokens.accent
+                background = DesignTokens.accentSoft
+                border = DesignTokens.accent.withAlphaComponent(0.42)
+            } else if isHovered {
+                tint = DesignTokens.label1
+                background = NSColor(white: 1.0, alpha: 0.94)
+                border = NSColor.black.withAlphaComponent(0.10)
+            } else {
+                tint = DesignTokens.label2
+                background = NSColor(white: 1.0, alpha: 0.66)
+                border = NSColor.black.withAlphaComponent(0.07)
+            }
+
+            iconView.image = TBIcon.symbolImage(
+                named: isActive ? "checkmark.circle.fill" : "checkmark.circle",
+                pointSize: 11.5,
+                weight: isActive ? .semibold : .medium,
+                hierarchical: false
+            )
+            iconView.contentTintColor = tint
+            titleLabel.textColor = tint
+            layer?.backgroundColor = background.cgColor
+            layer?.borderColor = border.cgColor
+        }
+    }
+}
+
+/// 底部批量操作条专属起拖胶囊按钮（按下拖动 ≥3pt 立即发起批量文件拖拽）
+@MainActor
+private final class SpotlightBatchDragButton: NSView {
+    private static let dragThreshold: CGFloat = 3
+
+    var onBeginDrag: ((NSEvent, NSView) -> Void)?
+    var onClickWithoutDrag: ((Int) -> Void)?
+
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "拖出已选")
+    private var count: Int = 0
+    private var isHovered = false
+    private var isPressed = false
+    private var pressOrigin: CGPoint?
+    private var pressEvent: NSEvent?
+    private var dragStarted = false
+    private var trackingArea: NSTrackingArea?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 13
+
+        iconView.image = TBIcon.symbolImage(named: "arrow.up.forward.square", pointSize: 12, weight: .semibold, hierarchical: false)
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(iconView)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
+
+            titleLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 5),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -11),
+            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        refreshAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("SpotlightBatchDragButton 只走代码创建") }
+
+    func update(count: Int) {
+        self.count = count
+        titleLabel.stringValue = count > 0 ? "按住拖出 \(count) 项" : "拖出已选"
+        toolTip = count > 0 ? "按住并拖向微信、飞书、Chrome 或 Finder 一次发送 \(count) 项" : "请先勾选至少 1 项"
+        invalidateIntrinsicContentSize()
+        window?.invalidateCursorRects(for: self)
+        refreshAppearance()
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let textW = ceil(titleLabel.intrinsicContentSize.width)
+        return NSSize(width: 11 + 14 + 5 + textW + 11, height: 26)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if count > 0 {
+            addCursorRect(bounds, cursor: .openHand)
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        refreshAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        refreshAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard count > 0 else { return }
+        pressOrigin = convert(event.locationInWindow, from: nil)
+        pressEvent = event
+        dragStarted = false
+        isPressed = true
+        TactilePress.animate(view: self, pressed: true, scale: 0.96)
+        refreshAppearance()
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard count > 0, let origin = pressOrigin, let startEvent = pressEvent, !dragStarted else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        guard hypot(current.x - origin.x, current.y - origin.y) >= Self.dragThreshold else { return }
+        dragStarted = true
+        isPressed = false
+        TactilePress.animate(view: self, pressed: false)
+        refreshAppearance()
+        onBeginDrag?(startEvent, self)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let wasDragging = dragStarted
+        let activeCount = count
+        isPressed = false
+        pressOrigin = nil
+        pressEvent = nil
+        dragStarted = false
+        TactilePress.animate(view: self, pressed: false)
+        refreshAppearance()
+        if !wasDragging, activeCount > 0 {
+            onClickWithoutDrag?(activeCount)
+        }
+    }
+
+    private func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            if count <= 0 {
+                alphaValue = 0.72
+                layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
+                iconView.contentTintColor = DesignTokens.label3
+                titleLabel.textColor = DesignTokens.label3
+                return
+            }
+
+            alphaValue = 1
+            let bg: NSColor
+            if isPressed {
+                bg = DesignTokens.accentPress
+            } else if isHovered {
+                bg = DesignTokens.accentHover
+            } else {
+                bg = DesignTokens.accent
+            }
+            layer?.backgroundColor = bg.cgColor
+            iconView.contentTintColor = DesignTokens.labelOnAccent
+            titleLabel.textColor = DesignTokens.labelOnAccent
+        }
+    }
+}
+
 // MARK: - 历史截图网格卡片
 
 @MainActor
 private final class HistoryCardView: NSView {
-    /// 起拖位移阈值：< 6pt 算单击（选卡片），≥ 6pt 算拖出文件
+    /// 起拖位移阈值：< 6pt 算单击（选卡片/切换勾选），≥ 6pt 算拖出文件
     private static let dragThreshold: CGFloat = 6
 
     var onSelect: ((Int) -> Void)?
@@ -2840,15 +4697,23 @@ private final class HistoryCardView: NSView {
     var onBeginDrag: ((Int, NSEvent, NSView) -> Void)?
     /// 星标按钮点击：只切星标，不触发拖出/双击
     var onToggleStar: ((Int) -> Void)?
+    /// 左上角勾选圆钮点击：只切换勾选，不触发拖出/双击
+    var onToggleCheck: ((Int) -> Void)?
+    /// 多选态点击 / ⌘+Click / ⇧+Click 手势
+    var onCheckGesture: ((Int, NSEvent.ModifierFlags) -> Void)?
 
     /// 按下点（卡片坐标）与按下事件（起拖热点用）
     private var pressOrigin: CGPoint?
     private var pressEvent: NSEvent?
     private var dragStarted = false
+    private var pendingCheckClickFlags: NSEvent.ModifierFlags?
 
     private var index: Int = 0
     private var currentRecordID: String?
     private var isSelectedCard = false
+    private var checkOrder: Int?
+    private var isBatchModeActive = false
+    private var showsAllCheckboxes = false
     private var isHovered = false
     private var trackingArea: NSTrackingArea?
 
@@ -2858,6 +4723,7 @@ private final class HistoryCardView: NSView {
     private let editableLabel = NSTextField(labelWithString: "✎ 可重编")
     private let mediaBadge = NSView()
     private let mediaBadgeLabel = NSTextField(labelWithString: "")
+    private let checkButton = SpotlightCheckButton()
     private let starButton = SpotlightStarButton()
     private let appLabel = NSTextField(labelWithString: "")
     private let metaLabel = NSTextField(labelWithString: "")
@@ -2937,7 +4803,14 @@ private final class HistoryCardView: NSView {
         snippetLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(snippetLabel)
 
-        // 星标按钮最后加：保证在缩略图之上（hitTest 倒序命中的第一个就是它）
+        // 勾选圆钮 & 星标按钮最后加：保证在缩略图之上（hitTest 优先命中）
+        checkButton.translatesAutoresizingMaskIntoConstraints = false
+        checkButton.onTap = { [weak self] in
+            guard let self else { return }
+            self.onToggleCheck?(self.index)
+        }
+        addSubview(checkButton)
+
         starButton.translatesAutoresizingMaskIntoConstraints = false
         starButton.onTap = { [weak self] in
             guard let self else { return }
@@ -2956,8 +4829,8 @@ private final class HistoryCardView: NSView {
             thumbImageView.leadingAnchor.constraint(equalTo: thumbContainer.leadingAnchor, constant: 2),
             thumbImageView.trailingAnchor.constraint(equalTo: thumbContainer.trailingAnchor, constant: -2),
 
-            editableBadge.topAnchor.constraint(equalTo: thumbContainer.topAnchor, constant: 6),
-            // 「✎ 可重编」移左上，右上让给星标按钮（两者同时出现不重叠）
+            // 「✎ 可重编」置于左下角，与右下角 mediaBadge 对称，左上角让给勾选圆钮
+            editableBadge.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -6),
             editableBadge.leadingAnchor.constraint(equalTo: thumbContainer.leadingAnchor, constant: 6),
             editableBadge.heightAnchor.constraint(equalToConstant: 18),
 
@@ -2985,6 +4858,11 @@ private final class HistoryCardView: NSView {
             snippetLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
             snippetLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -6),
 
+            checkButton.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            checkButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
+            checkButton.widthAnchor.constraint(equalToConstant: 22),
+            checkButton.heightAnchor.constraint(equalToConstant: 22),
+
             starButton.topAnchor.constraint(equalTo: topAnchor, constant: 14),
             starButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -14),
             starButton.widthAnchor.constraint(equalToConstant: 22),
@@ -2997,10 +4875,16 @@ private final class HistoryCardView: NSView {
         match: HistorySearchMatch,
         metaText: String,
         thumbnail: NSImage?,
-        isSelected: Bool
+        isSelected: Bool,
+        checkOrder: Int?,
+        isBatchModeActive: Bool,
+        showCheckboxes: Bool
     ) {
         self.index = index
         self.isSelectedCard = isSelected
+        self.checkOrder = checkOrder
+        self.isBatchModeActive = isBatchModeActive
+        self.showsAllCheckboxes = showCheckboxes
         let record = match.record
 
         if currentRecordID != record.id {
@@ -3014,6 +4898,9 @@ private final class HistoryCardView: NSView {
 
         editableBadge.isHidden = !record.hasEditableAnnotations
         configureMediaBadge(for: record)
+        checkButton.setCheckOrder(checkOrder)
+        checkButton.setBatchModeActive(showsAllCheckboxes)
+        checkButton.setCardHovered(isHovered)
         starButton.setStarred(record.isStarred)
         starButton.setCardHovered(isHovered)
 
@@ -3100,6 +4987,25 @@ private final class HistoryCardView: NSView {
         applyVisualState()
     }
 
+    func setCheckState(order: Int?, batchModeActive: Bool, showCheckboxes: Bool) {
+        let wasChecked = (checkOrder != nil)
+        let wasShowingCheckboxes = showsAllCheckboxes
+        checkOrder = order
+        isBatchModeActive = batchModeActive
+        showsAllCheckboxes = showCheckboxes
+        checkButton.setCheckOrder(order)
+        checkButton.setBatchModeActive(showCheckboxes)
+        if wasChecked != (order != nil) || wasShowingCheckboxes != showCheckboxes {
+            applyVisualState()
+        }
+    }
+
+    /// 面板收起时释放缩略图解码位图，避免常驻内存
+    func clearThumbnail() {
+        thumbImageView.image = nil
+        currentRecordID = nil
+    }
+
     /// 异步补图落到卡片：只有仍展示同一条记录时才换图（防止复用卡片串图）
     func updateThumbnail(_ image: NSImage, forRecordID id: String) {
         guard currentRecordID == id else { return }
@@ -3124,6 +5030,23 @@ private final class HistoryCardView: NSView {
         addCursorRect(bounds, cursor: .pointingHand)
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if let hit = checkButton.hitTest(local) {
+            return hit
+        }
+        if let hit = starButton.hitTest(local) {
+            return hit
+        }
+        return self
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyVisualState()
@@ -3131,21 +5054,32 @@ private final class HistoryCardView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isHovered = true
+        checkButton.setCardHovered(true)
         starButton.setCardHovered(true)
-        if !isSelectedCard { applyVisualState() }
+        if !isSelectedCard && checkOrder == nil { applyVisualState() }
     }
 
     override func mouseExited(with event: NSEvent) {
         isHovered = false
+        checkButton.setCardHovered(false)
         starButton.setCardHovered(false)
-        if !isSelectedCard { applyVisualState() }
+        if !isSelectedCard && checkOrder == nil { applyVisualState() }
     }
 
     override func mouseDown(with event: NSEvent) {
-        // 按下只记录起点：拖动判定推到 mouseDragged（拖出文件 / 单击选中 / 双击复制三条路不打架）
+        // 按下只记录起点：拖动判定推到 mouseDragged（拖出文件 / 勾选 / 单击选中 / 双击复制互不打架）
         pressOrigin = convert(event.locationInWindow, from: nil)
         pressEvent = event
         dragStarted = false
+
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let isCheckGesture = isBatchModeActive || flags.contains(.command) || flags.contains(.shift)
+        if isCheckGesture {
+            pendingCheckClickFlags = flags
+            return
+        }
+
+        pendingCheckClickFlags = nil
         if event.clickCount >= 2 {
             onDoubleClick?(index)
         } else {
@@ -3158,14 +5092,22 @@ private final class HistoryCardView: NSView {
         let current = convert(event.locationInWindow, from: nil)
         guard hypot(current.x - origin.x, current.y - origin.y) >= Self.dragThreshold else { return }
         dragStarted = true
+        pendingCheckClickFlags = nil
         // 交给面板：它知道当前记录与它的原图文件路径（UI 层不直连 HistoryStore）
         onBeginDrag?(index, startEvent, self)
     }
 
     override func mouseUp(with event: NSEvent) {
+        if !dragStarted, let flags = pendingCheckClickFlags {
+            let local = convert(event.locationInWindow, from: nil)
+            if bounds.contains(local) {
+                onCheckGesture?(index, flags)
+            }
+        }
         pressOrigin = nil
         pressEvent = nil
         dragStarted = false
+        pendingCheckClickFlags = nil
         super.mouseUp(with: event)
     }
 
@@ -3175,10 +5117,18 @@ private final class HistoryCardView: NSView {
 
     private func applyVisualState() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            if isSelectedCard {
+            if checkOrder != nil {
+                layer?.backgroundColor = NSColor(srgbRed: 0.89, green: 0.95, blue: 1.0, alpha: 0.94).cgColor
+                layer?.borderWidth = 1.5
+                layer?.borderColor = DesignTokens.accent.cgColor
+            } else if isSelectedCard && !showsAllCheckboxes {
                 layer?.backgroundColor = NSColor(srgbRed: 0.92, green: 0.965, blue: 1.0, alpha: 0.86).cgColor
                 layer?.borderWidth = 1.5
                 layer?.borderColor = DesignTokens.accent.cgColor
+            } else if isSelectedCard && showsAllCheckboxes {
+                layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.86).cgColor
+                layer?.borderWidth = 1.0
+                layer?.borderColor = NSColor.black.withAlphaComponent(0.18).cgColor
             } else if isHovered {
                 layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.84).cgColor
                 layer?.borderWidth = 0.5

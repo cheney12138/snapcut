@@ -25,7 +25,7 @@ final class ScrollCaptureHUDPanel: NSPanel {
     private var dotLayers: [CALayer] = []
     private let countLabel = NSTextField(labelWithString: "")
     private let okIconView = NSImageView()
-    private let okLabel = NSTextField(labelWithString: "已到底 · 自动合成")
+    private let okLabel = NSTextField(labelWithString: "已到底 · 正在合成")
     private var capturingStack: NSStackView!
     private var okStack: NSStackView!
     private var glassView: NSVisualEffectView!
@@ -121,7 +121,7 @@ final class ScrollCaptureHUDPanel: NSPanel {
             dotLayers.append(dot)
         }
 
-        countLabel.attributedStringValue = Self.hintText("等待滚动… · Enter 结束")
+        countLabel.attributedStringValue = Self.hintText("等待滚动… · Enter 完成\(Self.aiSendHintSuffix())")
         countLabel.translatesAutoresizingMaskIntoConstraints = false
 
         capturingStack = NSStackView(views: [dotContainer, countLabel])
@@ -227,9 +227,17 @@ final class ScrollCaptureHUDPanel: NSPanel {
         }
     }
 
+    private static func aiSendHintSuffix() -> String {
+        let raw = AppCoordinatorShared.coordinator?.settings.editorHotkey(for: "sendToAI") ?? "cmd+return"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let display = HotkeySpec.compactDisplay(trimmed)
+        return display.isEmpty ? "" : " · \(display) 发 AI"
+    }
+
     private static func capturingText(screens: Double, heightPx: Int) -> NSAttributedString {
         let screenStr = String(format: "%.1f", max(1.0, screens))
-        let text = "已拼接 \(screenStr) 屏 · \(heightPx) px · Enter 完成"
+        let text = "已拼接 \(screenStr) 屏 · \(heightPx) px · Enter 完成\(Self.aiSendHintSuffix())"
         return NSAttributedString(string: text, attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: DesignTokens.label1,
@@ -238,7 +246,7 @@ final class ScrollCaptureHUDPanel: NSPanel {
 
     private static func containedText(screens: Double) -> NSAttributedString {
         let screenStr = String(format: "%.1f", max(1.0, screens))
-        let text = "已在已采集区 · \(screenStr) 屏 · Enter 完成"
+        let text = "已在已采集区 · \(screenStr) 屏 · Enter 完成\(Self.aiSendHintSuffix())"
         return NSAttributedString(string: text, attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
             .foregroundColor: NSColor.white.withAlphaComponent(0.78),
@@ -259,7 +267,7 @@ final class ScrollCaptureHUDPanel: NSPanel {
         switch state {
         case .waiting:
             kind = "waiting"
-            countLabel.attributedStringValue = Self.hintText("等待滚动… · Enter 结束")
+            countLabel.attributedStringValue = Self.hintText("等待滚动… · Enter 完成\(Self.aiSendHintSuffix())")
             setDotsColor(DesignTokens.accent)
         case .capturing(let screens, let heightPx):
             kind = "capturing"
@@ -312,7 +320,7 @@ final class ScrollCaptureHUDPanel: NSPanel {
 
     /// 到底/到顶：切确认态（呼吸点/帧数 crossfade 出、OK 态 crossfade 入）
     func setBottomState(isTop: Bool = false) {
-        okLabel.stringValue = isTop ? "已到顶 · 自动合成" : "已到底 · 自动合成"
+        okLabel.stringValue = isTop ? "已到顶 · 正在合成" : "已到底 · 正在合成"
         guard !isShowingBottomState else { return }   // 已在确认态（含过渡中），幂等
         isShowingBottomState = true
         bottomTransitionToken &+= 1

@@ -262,6 +262,38 @@ enum DesignTokens {
             )
         }
 
+        /// 读图 / 读字大面积浮窗专用均衡磨砂玻璃（Spotlight 视觉记忆 / 文本历史）：
+        /// - 采用 `.aqua` + `.popover` 宽半径高斯模糊，彻底化开底层密集文字、消除 macOS 26 `.clear` 边缘折射重影与 `tracksLuma` 切屏闪跳；
+        /// - 叠加轻柔冷白提亮面纱（默认 alpha 0.36）与亮白玻璃内边/顶缘镜面高光，在「通透呼吸感」与「文字可读性」之间取得黄金平衡。
+        static func frostedContentGlass(
+            cornerRadius: CGFloat,
+            tintAlpha: CGFloat = 0.36
+        ) -> LiquidGlassSurface {
+            let glassView = AdaptiveGlassView(
+                cornerRadius: cornerRadius,
+                strokeWidth: 0.75,
+                dynamicStrokeColor: NSColor.white.withAlphaComponent(0.76)
+            )
+            glassView.appearance = NSAppearance(named: .aqua)
+            glassView.material = .popover
+            glassView.blendingMode = .behindWindow
+            glassView.state = .active
+
+            if tintAlpha > 0 {
+                let veil = NSView(frame: glassView.bounds)
+                veil.autoresizingMask = [.width, .height]
+                veil.wantsLayer = true
+                veil.layer?.backgroundColor = NSColor(srgbRed: 0.992, green: 0.994, blue: 1.0, alpha: tintAlpha).cgColor
+                glassView.addSubview(veil)
+            }
+
+            return LiquidGlassSurface(
+                hostView: glassView,
+                contentContainer: glassView,
+                isNativeLiquidGlass: false
+            )
+        }
+
         /// 生成与 `NSGlassEffectView` 内部 `CASDFElementLayer` 完全一致的 `.continuous` 连续曲率超椭圆路径
         static func continuousRoundedPath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath {
             let r = min(cornerRadius, min(rect.width, rect.height) / 2)
@@ -795,6 +827,7 @@ final class AdaptiveGlassView: NSVisualEffectView {
         maskImage = DesignTokens.Mat.roundedMaskImage(cornerRadius: cornerRadius)
 
         if strokeWidth > 0 {
+            specularLayer.zPosition = 10
             specularLayer.startPoint = CGPoint(x: 0, y: 0.5)
             specularLayer.endPoint = CGPoint(x: 1, y: 0.5)
             specularLayer.locations = [0, 0.12, 0.88, 1]
@@ -854,11 +887,18 @@ enum TactilePress {
         } else {
             target = CATransform3DIdentity
         }
+        let current = layer.presentation()?.transform ?? layer.transform
         CATransaction.begin()
-        CATransaction.setAnimationDuration(DesignTokens.Motion.pressDuration)
-        CATransaction.setAnimationTimingFunction(DesignTokens.Motion.easeOutStrong)
+        CATransaction.setDisableActions(true)
         layer.transform = target
         CATransaction.commit()
+        guard !CATransform3DEqualToTransform(current, target) else { return }
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: current)
+        anim.toValue = NSValue(caTransform3D: target)
+        anim.duration = DesignTokens.Motion.pressDuration
+        anim.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(anim, forKey: "tactile.press")
     }
 }
 

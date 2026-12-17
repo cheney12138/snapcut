@@ -74,7 +74,9 @@ final class ScrollCaptureController {
     // MARK: - 开始 / 停止
 
     /// 开始对指定区域（AppKit 全局坐标，point）启动 60fps `SCStream` 连续采集。
-    func start(region: CGRect) throws {
+    /// - Parameter includedOwnWindowIDs: 需要允许入镜的本进程内容窗口（如设置面板滚动长截图），
+    ///   通过 `SCContentFilter(..., exceptingWindows:)` 放行，其余自身浮层/光晕/HUD 仍整包排除。
+    func start(region: CGRect, includedOwnWindowIDs: Set<CGWindowID> = []) throws {
         guard !isRunning else { throw ScrollCaptureError.alreadyRunning }
         guard let screen = Self.screen(containing: region) else {
             throw ScrollCaptureError.regionOffScreen
@@ -116,6 +118,7 @@ final class ScrollCaptureController {
                     fps: fps,
                     queueDepth: queueDepth,
                     minFrameHeight: minHeight,
+                    includedOwnWindowIDs: includedOwnWindowIDs,
                     streamQueue: queue,
                     onFrame: { [weak self] image in
                         guard let self, self.isRunning, self.sessionGeneration == generation else { return }
@@ -186,6 +189,7 @@ private actor ScrollStreamBox {
         fps: Int,
         queueDepth: Int,
         minFrameHeight: Int,
+        includedOwnWindowIDs: Set<CGWindowID>,
         streamQueue: DispatchQueue,
         onFrame: @escaping @MainActor (CGImage) -> Void,
         onError: @escaping @MainActor (Error) -> Void
@@ -193,26 +197,44 @@ private actor ScrollStreamBox {
         await stop()
         currentGeneration = generation
 
-        let content = try await SCShareableContent.excludingDesktopWindows(
+        var content = try await SCShareableContent.excludingDesktopWindows(
             false, onScreenWindowsOnly: true
         )
         try Task.checkCancellation()
         guard currentGeneration == generation else { return }
 
+        // 若刚把设置窗 orderFront 回屏，WindowServer 可能延迟一帧才纳入 onScreen 列表；未命中时补等 35ms 重查一次
+        if !includedOwnWindowIDs.isEmpty {
+            let matchedCount = content.windows.filter { includedOwnWindowIDs.contains($0.windowID) }.count
+            if matchedCount == 0 {
+                try? await Task.sleep(for: .milliseconds(35))
+                try Task.checkCancellation()
+                guard currentGeneration == generation else { return }
+                content = try await SCShareableContent.excludingDesktopWindows(
+                    false, onScreenWindowsOnly: true
+                )
+            }
+        }
+
         guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScrollCaptureController.ScrollCaptureError.displayNotFound
         }
 
-        // 进程级排除 Snapcut 自身所有窗口（OverlayWindow / 光晕框 / HUD），从合成层杜绝入镜
+        // 进程级排除 Snapcut 自身浮层（OverlayWindow / 光晕框 / HUD），但对用户显式滚动中的自身内容窗（如设置面板）放行
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let excludedApps = content.applications.filter { $0.processID == ownPID }
+        let exceptedWindows = includedOwnWindowIDs.isEmpty
+            ? []
+            : content.windows.filter { includedOwnWindowIDs.contains($0.windowID) }
         let filter: SCContentFilter
         if !excludedApps.isEmpty {
             filter = SCContentFilter(
-                display: display, excludingApplications: excludedApps, exceptingWindows: []
+                display: display, excludingApplications: excludedApps, exceptingWindows: exceptedWindows
             )
         } else {
-            let ownWindows = content.windows.filter { $0.owningApplication?.processID == ownPID }
+            let ownWindows = content.windows.filter {
+                $0.owningApplication?.processID == ownPID && !includedOwnWindowIDs.contains($0.windowID)
+            }
             filter = SCContentFilter(display: display, excludingWindows: ownWindows)
         }
 

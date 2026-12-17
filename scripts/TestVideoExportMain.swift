@@ -19,6 +19,7 @@ struct TestVideoExportMain {
             try test2ExportPolicyMath()
             try test3SCKRecorderFragmentConfig()
             try await test4EndToEndVideoExport()
+            try await test5ExtractFrameAtStartMidAndTail()
             print("[TestVideoExport] ALL PASS ✅")
         } catch {
             print("[TestVideoExport] FAILED ❌: \(error)")
@@ -274,6 +275,45 @@ struct TestVideoExportMain {
 
         print("  ✓ 1080p@1.5x: \(result1080.pixelWidth)×\(result1080.pixelHeight), \(String(format: "%.2f", result1080.duration))s, \(result1080.fileSizeBytes) B, audio=\(audioTracks1080.count)")
         print("  ✓ 720p@muted: \(result720.pixelWidth)×\(result720.pixelHeight), \(String(format: "%.2f", result720.duration))s, \(result720.fileSizeBytes) B (orig \(originalResult.fileSizeBytes) B), audio=\(audioTracks720.count)")
+    }
+
+    // MARK: - 场景 5：真视频抽帧（首帧 / 中段 / 精确尾帧）
+
+    static func test5ExtractFrameAtStartMidAndTail() async throws {
+        print("[TestVideoExport] 场景5: 合成 1920×1080 MP4 并验证首帧/中段/尾帧全分辨率抽帧")
+
+        let workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("snapcut-frame-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workDir) }
+
+        let sourceURL = workDir.appendingPathComponent("frame-source.mp4")
+        try await synthesizeTestMP4(
+            to: sourceURL,
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            durationSeconds: 1.5
+        )
+
+        let processor = VideoPostProcessor()
+        let info = try await processor.describeVideo(url: sourceURL)
+        try expectEqual(info.pixelWidth, 1920, "抽帧源视频宽 1920")
+        try expectEqual(info.pixelHeight, 1080, "抽帧源视频高 1080")
+
+        let startFrame = try await processor.extractFrame(from: sourceURL, at: 0.0)
+        try expectEqual(startFrame.width, 1920, "首帧 (0.0s) 宽度 1920")
+        try expectEqual(startFrame.height, 1080, "首帧 (0.0s) 高度 1080")
+
+        let midFrame = try await processor.extractFrame(from: sourceURL, at: 0.5)
+        try expectEqual(midFrame.width, 1920, "中段 (0.5s) 宽度 1920")
+        try expectEqual(midFrame.height, 1080, "中段 (0.5s) 高度 1080")
+
+        let tailFrame = try await processor.extractFrame(from: sourceURL, at: info.duration)
+        try expectEqual(tailFrame.width, 1920, "尾帧 (duration=\(String(format: "%.3f", info.duration))s) 宽度 1920")
+        try expectEqual(tailFrame.height, 1080, "尾帧 (duration=\(String(format: "%.3f", info.duration))s) 高度 1080")
+
+        print("  ✓ extractFrame: start=\(startFrame.width)×\(startFrame.height), mid=\(midFrame.width)×\(midFrame.height), tail=\(tailFrame.width)×\(tailFrame.height) @ \(String(format: "%.3f", info.duration))s")
     }
 
     // MARK: - 合成测试 MP4（画面变化帧 + 48kHz 立体声正弦波）

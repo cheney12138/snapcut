@@ -11,6 +11,95 @@ import AppKit
 ///
 /// 纪律：颜色/圆角/字阶/动效从 `DesignTokens` 取值，所有视图严格 `@MainActor`。
 
+// MARK: - 显式 CoreAnimation 辅助（绕过 AppKit NSViewBackingLayer 隐式动作屏蔽，支持中途打断无缝衔接）
+
+@MainActor
+private enum GlassMotion {
+    static func animateBackgroundColor(
+        _ layer: CALayer?,
+        to color: CGColor,
+        duration: CFTimeInterval = DesignTokens.Motion.hoverDuration,
+        animated: Bool
+    ) {
+        guard let layer else { return }
+        let current = layer.presentation()?.backgroundColor ?? layer.backgroundColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.backgroundColor = color
+        CATransaction.commit()
+        guard animated, !DesignTokens.Motion.reduceMotion, let current, current != color else { return }
+        let anim = CABasicAnimation(keyPath: "backgroundColor")
+        anim.fromValue = current
+        anim.toValue = color
+        anim.duration = duration
+        anim.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(anim, forKey: "glass.backgroundColor")
+    }
+
+    static func animateBorderColor(
+        _ layer: CALayer?,
+        to color: CGColor,
+        duration: CFTimeInterval = DesignTokens.Motion.hoverDuration,
+        animated: Bool
+    ) {
+        guard let layer else { return }
+        let current = layer.presentation()?.borderColor ?? layer.borderColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.borderColor = color
+        CATransaction.commit()
+        guard animated, !DesignTokens.Motion.reduceMotion, let current, current != color else { return }
+        let anim = CABasicAnimation(keyPath: "borderColor")
+        anim.fromValue = current
+        anim.toValue = color
+        anim.duration = duration
+        anim.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(anim, forKey: "glass.borderColor")
+    }
+
+    static func animateBorderWidth(
+        _ layer: CALayer?,
+        to width: CGFloat,
+        duration: CFTimeInterval = DesignTokens.Motion.hoverDuration,
+        animated: Bool
+    ) {
+        guard let layer else { return }
+        let current = layer.presentation()?.borderWidth ?? layer.borderWidth
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.borderWidth = width
+        CATransaction.commit()
+        guard animated, !DesignTokens.Motion.reduceMotion, abs(current - width) > 0.01 else { return }
+        let anim = CABasicAnimation(keyPath: "borderWidth")
+        anim.fromValue = current
+        anim.toValue = width
+        anim.duration = duration
+        anim.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(anim, forKey: "glass.borderWidth")
+    }
+
+    static func animateOpacity(
+        _ layer: CALayer?,
+        to opacity: Float,
+        duration: CFTimeInterval = DesignTokens.Motion.hoverDuration,
+        animated: Bool
+    ) {
+        guard let layer else { return }
+        let current = layer.presentation()?.opacity ?? layer.opacity
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.opacity = opacity
+        CATransaction.commit()
+        guard animated, !DesignTokens.Motion.reduceMotion, abs(current - opacity) > 0.005 else { return }
+        let anim = CABasicAnimation(keyPath: "opacity")
+        anim.fromValue = current
+        anim.toValue = opacity
+        anim.duration = duration
+        anim.timingFunction = DesignTokens.Motion.easeOutStrong
+        layer.add(anim, forKey: "glass.opacity")
+    }
+}
+
 // MARK: - 晶透分组卡（干净、轻盈、无脏阴影晕边）
 
 @MainActor
@@ -221,7 +310,7 @@ final class GlassTabRail: NSView {
     }
 
     func setSelectedIndex(_ index: Int, animated: Bool = false) {
-        guard buttons.indices.contains(index) else { return }
+        guard buttons.indices.contains(index), index != selectedIndex || pill.frame == .zero else { return }
         selectedIndex = index
         applySelection(animated: animated)
     }
@@ -243,29 +332,44 @@ final class GlassTabRail: NSView {
     }
 
     private func applySelection(animated: Bool) {
+        let shouldAnimate = animated && window != nil && !DesignTokens.Motion.reduceMotion
         for (i, button) in buttons.enumerated() {
-            button.setSelectedState(i == selectedIndex)
+            button.setSelectedState(i == selectedIndex, animated: shouldAnimate)
         }
         guard buttons.indices.contains(selectedIndex) else { return }
         layoutSubtreeIfNeeded()
         let frame = buttons[selectedIndex].convert(buttons[selectedIndex].bounds, to: self)
         let fromPos = pill.presentation()?.position ?? pill.position
+        let fromBounds = pill.presentation()?.bounds ?? pill.bounds
         let targetPos = CGPoint(x: frame.midX, y: frame.midY)
+        let targetBounds = CGRect(origin: .zero, size: frame.size)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pill.bounds = CGRect(origin: .zero, size: frame.size)
+        pill.bounds = targetBounds
         pill.position = targetPos
         pill.opacity = 1
         CATransaction.commit()
-        guard animated, abs(targetPos.y - fromPos.y) > 0.5 else { return }
-        let spring = CASpringAnimation(keyPath: "position")
-        spring.fromValue = NSValue(point: fromPos)
-        spring.toValue = NSValue(point: targetPos)
-        spring.stiffness = 420
-        spring.damping = 28
-        spring.mass = 0.85
-        spring.duration = spring.settlingDuration
-        pill.add(spring, forKey: "rail.glide")
+        guard shouldAnimate else { return }
+        if abs(targetPos.y - fromPos.y) > 0.5 || abs(targetPos.x - fromPos.x) > 0.5 {
+            let spring = CASpringAnimation(keyPath: "position")
+            spring.fromValue = NSValue(point: fromPos)
+            spring.toValue = NSValue(point: targetPos)
+            spring.stiffness = 300
+            spring.damping = 29
+            spring.mass = 0.90
+            spring.duration = spring.settlingDuration
+            pill.add(spring, forKey: "rail.glide")
+        }
+        if abs(targetBounds.width - fromBounds.width) > 0.5 || abs(targetBounds.height - fromBounds.height) > 0.5 {
+            let bSpring = CASpringAnimation(keyPath: "bounds")
+            bSpring.fromValue = NSValue(rect: fromBounds)
+            bSpring.toValue = NSValue(rect: targetBounds)
+            bSpring.stiffness = 300
+            bSpring.damping = 29
+            bSpring.mass = 0.90
+            bSpring.duration = bSpring.settlingDuration
+            pill.add(bSpring, forKey: "rail.bounds")
+        }
     }
 }
 
@@ -349,9 +453,9 @@ private final class GlassTabRailButton: NSButton {
         CATransaction.commit()
     }
 
-    func setSelectedState(_ selected: Bool) {
+    func setSelectedState(_ selected: Bool, animated: Bool = false) {
         isSelectedState = selected
-        applyStyle()
+        applyStyle(animated: animated)
     }
 
     override func updateTrackingAreas() {
@@ -369,12 +473,12 @@ private final class GlassTabRailButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         isHot = true
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHot = false
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -385,33 +489,36 @@ private final class GlassTabRailButton: NSButton {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyStyle()
+        applyStyle(animated: false)
     }
 
-    private func applyStyle() {
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.isDark
             hoverLayer.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.06)
                 : NSColor.black.withAlphaComponent(0.045)).cgColor
 
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(0.12)
-            hoverLayer.opacity = (!isSelectedState && isHot) ? 1 : 0
-            CATransaction.commit()
+            GlassMotion.animateOpacity(
+                hoverLayer,
+                to: (!isSelectedState && isHot) ? 1 : 0,
+                duration: 0.14,
+                animated: shouldAnimate
+            )
 
             if isSelectedState {
-                iconBadge.layer?.backgroundColor = tintColor.cgColor
+                GlassMotion.animateBackgroundColor(iconBadge.layer, to: tintColor.cgColor, duration: 0.18, animated: shouldAnimate)
                 iconView.contentTintColor = .white
                 textLabel.textColor = DesignTokens.label1
                 textLabel.font = .systemFont(ofSize: 13, weight: .semibold)
             } else if isHot {
-                iconBadge.layer?.backgroundColor = tintColor.withAlphaComponent(0.18).cgColor
+                GlassMotion.animateBackgroundColor(iconBadge.layer, to: tintColor.withAlphaComponent(0.18).cgColor, duration: 0.14, animated: shouldAnimate)
                 iconView.contentTintColor = tintColor
                 textLabel.textColor = DesignTokens.label1
                 textLabel.font = .systemFont(ofSize: 13, weight: .medium)
             } else {
-                iconBadge.layer?.backgroundColor = tintColor.withAlphaComponent(0.12).cgColor
+                GlassMotion.animateBackgroundColor(iconBadge.layer, to: tintColor.withAlphaComponent(0.12).cgColor, duration: 0.16, animated: shouldAnimate)
                 iconView.contentTintColor = tintColor.withAlphaComponent(0.88)
                 textLabel.textColor = DesignTokens.label1.withAlphaComponent(0.78)
                 textLabel.font = .systemFont(ofSize: 13, weight: .regular)
@@ -428,6 +535,9 @@ final class GlassSegmentedControl: NSView {
     private var buttons: [GlassSegmentButton] = []
     private let pill = CALayer()
     private(set) var selectedIndex: Int = 0
+    var isEnabled: Bool = true {
+        didSet { applyEnabledState() }
+    }
     var onSelect: (Int) -> Void = { _ in }
 
     init(titles: [String]) {
@@ -508,10 +618,18 @@ final class GlassSegmentedControl: NSView {
     }
 
     @objc private func segmentTapped(_ sender: NSButton) {
-        guard sender.tag != selectedIndex else { return }
+        guard isEnabled, sender.tag != selectedIndex else { return }
         selectedIndex = sender.tag
         applySelection(animated: true)
         onSelect(selectedIndex)
+    }
+
+    private func applyEnabledState() {
+        for button in buttons {
+            button.isEnabled = isEnabled
+        }
+        alphaValue = isEnabled ? 1.0 : 0.45
+        window?.invalidateCursorRects(for: self)
     }
 
     override func layout() {
@@ -530,24 +648,38 @@ final class GlassSegmentedControl: NSView {
         guard buttons.indices.contains(selectedIndex) else { return }
         let target = buttons[selectedIndex]
         layoutSubtreeIfNeeded()
-        let frame = target.frame
+        let frame = target.convert(target.bounds, to: self)
         let fromPos = pill.presentation()?.position ?? pill.position
+        let fromBounds = pill.presentation()?.bounds ?? pill.bounds
         let targetPos = CGPoint(x: frame.midX, y: frame.midY)
+        let targetBounds = CGRect(origin: .zero, size: frame.size)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        pill.bounds = CGRect(origin: .zero, size: frame.size)
+        pill.bounds = targetBounds
         pill.position = targetPos
         pill.opacity = 1
         CATransaction.commit()
-        guard animated, abs(targetPos.x - fromPos.x) > 0.5 else { return }
-        let spring = CASpringAnimation(keyPath: "position")
-        spring.fromValue = NSValue(point: fromPos)
-        spring.toValue = NSValue(point: targetPos)
-        spring.stiffness = 420
-        spring.damping = 28
-        spring.mass = 0.85
-        spring.duration = spring.settlingDuration
-        pill.add(spring, forKey: "seg.glide")
+        guard animated, window != nil, !DesignTokens.Motion.reduceMotion else { return }
+        if abs(targetPos.x - fromPos.x) > 0.5 || abs(targetPos.y - fromPos.y) > 0.5 {
+            let spring = CASpringAnimation(keyPath: "position")
+            spring.fromValue = NSValue(point: fromPos)
+            spring.toValue = NSValue(point: targetPos)
+            spring.stiffness = 320
+            spring.damping = 30
+            spring.mass = 0.90
+            spring.duration = spring.settlingDuration
+            pill.add(spring, forKey: "seg.glide")
+        }
+        if abs(targetBounds.width - fromBounds.width) > 0.5 || abs(targetBounds.height - fromBounds.height) > 0.5 {
+            let bSpring = CASpringAnimation(keyPath: "bounds")
+            bSpring.fromValue = NSValue(rect: fromBounds)
+            bSpring.toValue = NSValue(rect: targetBounds)
+            bSpring.stiffness = 320
+            bSpring.damping = 30
+            bSpring.mass = 0.90
+            bSpring.duration = bSpring.settlingDuration
+            pill.add(bSpring, forKey: "seg.bounds")
+        }
     }
 }
 
@@ -596,10 +728,13 @@ private final class GlassSegmentButton: NSButton {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
+        if isEnabled {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
         isHot = true
         applyStyle()
     }
@@ -610,6 +745,7 @@ private final class GlassSegmentButton: NSButton {
     }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         TactilePress.animate(view: self, pressed: true)
         super.mouseDown(with: event)
         TactilePress.animate(view: self, pressed: false)
@@ -767,28 +903,31 @@ final class GlassPopUpButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         isHot = true
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHot = false
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyStyle()
+        applyStyle(animated: false)
     }
 
-    private func applyStyle() {
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.isDark
-            glassLayer.backgroundColor = (isHot
+            let bg = (isHot
                 ? (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.95))
                 : (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.78))).cgColor
-            glassLayer.borderColor = (isDark
+            let border = (isDark
                 ? NSColor.white.withAlphaComponent(0.14)
                 : NSColor.black.withAlphaComponent(0.10)).cgColor
+            GlassMotion.animateBackgroundColor(glassLayer, to: bg, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(glassLayer, to: border, animated: shouldAnimate)
             glassLayer.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.2 : 0.05).cgColor
             titleLabel.textColor = DesignTokens.label1
             chevronView.contentTintColor = DesignTokens.label2
@@ -807,8 +946,8 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
 
     var onValueChange: (Int) -> Void = { _ in }
 
-    private let minusBtn = NSButton()
-    private let plusBtn = NSButton()
+    private let minusBtn = GlassStepperButton(cornerSide: .leading)
+    private let plusBtn = GlassStepperButton(cornerSide: .trailing)
     private let valueLabel = NSTextField(labelWithString: "")
     private let inputField = NSTextField()
     private var isEditing = false
@@ -1022,7 +1161,90 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
     }
 }
 
-// MARK: - 玻璃开关（38×22 比例优化 + 微边框增强浅底可读性）
+// MARK: - 步进器微交互端点按钮（轻量悬停淡灰 + 居中按压缩放）
+
+@MainActor
+private final class GlassStepperButton: NSButton {
+    enum CornerSide { case leading, trailing }
+
+    private let cornerSide: CornerSide
+    private var isHot = false
+    private var isPressed = false
+    private var trackingArea: NSTrackingArea?
+
+    init(cornerSide: CornerSide) {
+        self.cornerSide = cornerSide
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 6.5
+        layer?.cornerCurve = .continuous
+        layer?.maskedCorners = cornerSide == .leading
+            ? [.layerMinXMinYCorner, .layerMinXMaxYCorner]
+            : [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+        applyFill(animated: false)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isEnabled: Bool {
+        get { super.isEnabled }
+        set {
+            super.isEnabled = newValue
+            if !newValue { isHot = false; isPressed = false }
+            applyFill(animated: false)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
+        isHot = true
+        applyFill(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHot = false
+        applyFill(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        applyFill(animated: true)
+        TactilePress.animate(view: self, pressed: true, scale: 0.92)
+        super.mouseDown(with: event)
+        isPressed = false
+        TactilePress.animate(view: self, pressed: false)
+        applyFill(animated: true)
+    }
+
+    private func applyFill(animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.isDark
+            let bg: NSColor
+            if !isEnabled {
+                bg = .clear
+            } else if isPressed {
+                bg = isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.08)
+            } else if isHot {
+                bg = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.045)
+            } else {
+                bg = .clear
+            }
+            GlassMotion.animateBackgroundColor(layer, to: bg.cgColor, duration: 0.12, animated: animated && window != nil)
+        }
+    }
+}
+
+// MARK: - 玻璃开关（38×22 比例优化 + 按压微拉伸 + 临界阻尼弹簧滑移 + 轨道色平滑过渡）
 
 @MainActor
 final class GlassSwitch: NSControl {
@@ -1030,8 +1252,10 @@ final class GlassSwitch: NSControl {
     private let trackLayer = CALayer()
     private let knobLayer = CALayer()
     private var tracking = false
+    private var isPressed = false
     private var dragStartX: CGFloat = 0
     private var knobStartOn = false
+    private var lastLaidOutSize: CGSize = .zero
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -1050,7 +1274,7 @@ final class GlassSwitch: NSControl {
             widthAnchor.constraint(equalToConstant: 38),
             heightAnchor.constraint(equalToConstant: 22),
         ])
-        applyStyle(animated: false)
+        applyStyle(animated: false, spring: false)
     }
 
     @available(*, unavailable)
@@ -1059,55 +1283,110 @@ final class GlassSwitch: NSControl {
     func setOn(_ on: Bool, animated: Bool) {
         guard on != isOn else { return }
         isOn = on
-        applyStyle(animated: animated)
+        applyStyle(animated: animated, spring: animated)
     }
 
     override func layout() {
         super.layout()
-        applyGeometry()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if bounds.size != lastLaidOutSize {
+            lastLaidOutSize = bounds.size
+            applyGeometry(animated: false, spring: false)
+        }
     }
 
-    private func applyGeometry() {
-        let trackRect = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height)
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTrackColors(animated: false)
+    }
+
+    private func applyGeometry(animated: Bool, spring: Bool) {
+        let w = bounds.width > 0 ? bounds.width : 38
+        let h = bounds.height > 0 ? bounds.height : 22
+        let trackRect = CGRect(x: 0, y: 0, width: w, height: h)
         let knobSide: CGFloat = 18
-        let knobX: CGFloat = isOn ? bounds.width - knobSide - 2 : 2
-        let knobRect = CGRect(x: knobX, y: 2, width: knobSide, height: knobSide)
+        let knobWidth: CGFloat = isPressed ? 22 : knobSide
+        let knobX: CGFloat = isOn ? (w - knobWidth - 2) : 2
+        let targetBounds = CGRect(x: 0, y: 0, width: knobWidth, height: knobSide)
+        let targetPos = CGPoint(x: knobX + knobWidth / 2, y: 2 + knobSide / 2)
+
+        let fromPos = knobLayer.presentation()?.position ?? knobLayer.position
+        let fromBounds = knobLayer.presentation()?.bounds ?? knobLayer.bounds
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         trackLayer.frame = trackRect
         trackLayer.cornerRadius = trackRect.height / 2
-        knobLayer.frame = knobRect
+        knobLayer.bounds = targetBounds
+        knobLayer.position = targetPos
         knobLayer.cornerRadius = knobSide / 2
         CATransaction.commit()
-    }
 
-    private func applyStyle(animated: Bool) {
-        applyGeometry()
-        let changes = {
-            self.effectiveAppearance.performAsCurrentDrawingAppearance {
-                let isDark = self.effectiveAppearance.isDark
-                self.trackLayer.backgroundColor = (self.isOn
-                    ? DesignTokens.accent
-                    : (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.13))).cgColor
-                self.trackLayer.borderColor = (self.isOn
-                    ? DesignTokens.accent.withAlphaComponent(0.15)
-                    : NSColor.black.withAlphaComponent(0.06)).cgColor
-                self.knobLayer.backgroundColor = NSColor.white.cgColor
+        guard animated, window != nil, !DesignTokens.Motion.reduceMotion else { return }
+
+        let posChanged = abs(targetPos.x - fromPos.x) > 0.25 || abs(targetPos.y - fromPos.y) > 0.25
+        let sizeChanged = abs(targetBounds.width - fromBounds.width) > 0.25 || abs(targetBounds.height - fromBounds.height) > 0.25
+
+        if spring {
+            if posChanged {
+                let pAnim = CASpringAnimation(keyPath: "position")
+                pAnim.fromValue = NSValue(point: fromPos)
+                pAnim.toValue = NSValue(point: targetPos)
+                pAnim.stiffness = 380
+                pAnim.damping = 32
+                pAnim.mass = 0.85
+                pAnim.duration = pAnim.settlingDuration
+                knobLayer.add(pAnim, forKey: "switch.pos")
             }
-        }
-        if animated {
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.18
-                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-                ctx.allowsImplicitAnimation = true
-                changes()
+            if sizeChanged {
+                let bAnim = CASpringAnimation(keyPath: "bounds")
+                bAnim.fromValue = NSValue(rect: fromBounds)
+                bAnim.toValue = NSValue(rect: targetBounds)
+                bAnim.stiffness = 380
+                bAnim.damping = 32
+                bAnim.mass = 0.85
+                bAnim.duration = bAnim.settlingDuration
+                knobLayer.add(bAnim, forKey: "switch.bounds")
             }
         } else {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            changes()
-            CATransaction.commit()
+            if posChanged {
+                let pAnim = CABasicAnimation(keyPath: "position")
+                pAnim.fromValue = NSValue(point: fromPos)
+                pAnim.toValue = NSValue(point: targetPos)
+                pAnim.duration = 0.14
+                pAnim.timingFunction = DesignTokens.Motion.easeOutStrong
+                knobLayer.add(pAnim, forKey: "switch.pos")
+            }
+            if sizeChanged {
+                let bAnim = CABasicAnimation(keyPath: "bounds")
+                bAnim.fromValue = NSValue(rect: fromBounds)
+                bAnim.toValue = NSValue(rect: targetBounds)
+                bAnim.duration = 0.14
+                bAnim.timingFunction = DesignTokens.Motion.easeOutStrong
+                knobLayer.add(bAnim, forKey: "switch.bounds")
+            }
         }
+    }
+
+    private func applyTrackColors(animated: Bool) {
+        let shouldAnimate = animated && window != nil
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.isDark
+            let trackBg = (isOn
+                ? DesignTokens.accent
+                : (isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.13))).cgColor
+            let trackBorder = (isOn
+                ? DesignTokens.accent.withAlphaComponent(0.15)
+                : NSColor.black.withAlphaComponent(0.06)).cgColor
+            GlassMotion.animateBackgroundColor(trackLayer, to: trackBg, duration: 0.20, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(trackLayer, to: trackBorder, duration: 0.20, animated: shouldAnimate)
+            knobLayer.backgroundColor = NSColor.white.cgColor
+        }
+    }
+
+    private func applyStyle(animated: Bool, spring: Bool) {
+        applyGeometry(animated: animated, spring: spring)
+        applyTrackColors(animated: animated)
     }
 
     override func resetCursorRects() {
@@ -1117,14 +1396,16 @@ final class GlassSwitch: NSControl {
 
     override func mouseDown(with event: NSEvent) {
         tracking = true
+        isPressed = true
         knobStartOn = isOn
         dragStartX = event.locationInWindow.x
+        applyGeometry(animated: true, spring: false)
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard tracking else { return }
         let dx = event.locationInWindow.x - dragStartX
-        let threshold: CGFloat = 9
+        let threshold: CGFloat = 8
         if !knobStartOn, dx > threshold {
             setOn(true, animated: true)
         } else if knobStartOn, dx < -threshold {
@@ -1135,8 +1416,12 @@ final class GlassSwitch: NSControl {
     override func mouseUp(with event: NSEvent) {
         defer { tracking = false }
         let dx = event.locationInWindow.x - dragStartX
-        if abs(dx) < 3 {
-            setOn(!isOn, animated: true)
+        isPressed = false
+        if abs(dx) < 4 {
+            isOn.toggle()
+            applyStyle(animated: true, spring: true)
+        } else {
+            applyGeometry(animated: true, spring: false)
         }
         if isOn != knobStartOn {
             sendAction(action, to: target)
@@ -1197,30 +1482,31 @@ final class GlassMiniButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         isHot = true
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHot = false
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseDown(with event: NSEvent) {
         isPressed = true
-        applyStyle()
+        applyStyle(animated: true)
         TactilePress.animate(view: self, pressed: true)
         super.mouseDown(with: event)
         isPressed = false
         TactilePress.animate(view: self, pressed: false)
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyStyle()
+        applyStyle(animated: false)
     }
 
-    private func applyStyle() {
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.isDark
             let bg: NSColor
@@ -1231,10 +1517,11 @@ final class GlassMiniButton: NSButton {
             } else {
                 bg = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.78)
             }
-            layer?.backgroundColor = bg.cgColor
-            layer?.borderColor = (isDark
+            let border = (isDark
                 ? NSColor.white.withAlphaComponent(0.14)
                 : NSColor.black.withAlphaComponent(0.10)).cgColor
+            GlassMotion.animateBackgroundColor(layer, to: bg.cgColor, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(layer, to: border, animated: shouldAnimate)
             layer?.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.2 : 0.05).cgColor
             attributedTitle = NSAttributedString(string: labelText, attributes: [
                 .font: NSFont.systemFont(ofSize: 12, weight: .medium),
@@ -1309,40 +1596,43 @@ final class GlassIconButton: NSButton {
 
     override func mouseEntered(with event: NSEvent) {
         isHot = true
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseExited(with event: NSEvent) {
         isHot = false
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
-        applyStyle()
+        applyStyle(animated: true)
         TactilePress.animate(view: self, pressed: true)
         super.mouseDown(with: event)
         isPressed = false
         TactilePress.animate(view: self, pressed: false)
-        applyStyle()
+        applyStyle(animated: true)
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyStyle()
+        applyStyle(animated: false)
     }
 
-    private func applyStyle() {
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let isDark = effectiveAppearance.isDark
             guard isEnabled else {
-                glassLayer.backgroundColor = (isDark
+                let bg = (isDark
                     ? NSColor.white.withAlphaComponent(0.03)
                     : NSColor.white.withAlphaComponent(0.32)).cgColor
-                glassLayer.borderColor = (isDark
+                let border = (isDark
                     ? NSColor.white.withAlphaComponent(0.06)
                     : NSColor.black.withAlphaComponent(0.045)).cgColor
+                GlassMotion.animateBackgroundColor(glassLayer, to: bg, animated: shouldAnimate)
+                GlassMotion.animateBorderColor(glassLayer, to: border, animated: shouldAnimate)
                 contentTintColor = DesignTokens.label3.withAlphaComponent(0.55)
                 return
             }
@@ -1354,10 +1644,11 @@ final class GlassIconButton: NSButton {
             } else {
                 bg = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.76)
             }
-            glassLayer.backgroundColor = bg.cgColor
-            glassLayer.borderColor = (isDark
+            let border = (isDark
                 ? NSColor.white.withAlphaComponent(0.14)
                 : NSColor.black.withAlphaComponent(0.095)).cgColor
+            GlassMotion.animateBackgroundColor(glassLayer, to: bg.cgColor, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(glassLayer, to: border, animated: shouldAnimate)
             contentTintColor = DesignTokens.label1
         }
     }
@@ -1420,6 +1711,12 @@ final class GlassHotkeyRecorderView: NSButton {
             dot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
             dot.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+    }
+
+    private func startRecordingBlinkAnimation() {
+        guard !DesignTokens.Motion.reduceMotion,
+              let dotLayer = recordingDot?.layer else { return }
+        if dotLayer.animation(forKey: "rec.blink") != nil { return }
         let anim = CABasicAnimation(keyPath: "opacity")
         anim.fromValue = 1.0
         anim.toValue = 0.25
@@ -1427,7 +1724,11 @@ final class GlassHotkeyRecorderView: NSButton {
         anim.autoreverses = true
         anim.repeatCount = .infinity
         anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        dot.layer?.add(anim, forKey: "rec.blink")
+        dotLayer.add(anim, forKey: "rec.blink")
+    }
+
+    private func stopRecordingBlinkAnimation() {
+        recordingDot?.layer?.removeAnimation(forKey: "rec.blink")
     }
 
     func setCombo(_ combo: String) {
@@ -1442,12 +1743,14 @@ final class GlassHotkeyRecorderView: NSButton {
         isRecording = true
         onStart()
         updateDisplay()
+        startRecordingBlinkAnimation()
         window?.makeFirstResponder(self)
     }
 
     func endRecordingIfNeeded() {
         guard isRecording else { return }
         isRecording = false
+        stopRecordingBlinkAnimation()
         updateDisplay()
         window?.makeFirstResponder(nil)
     }
@@ -1486,25 +1789,24 @@ final class GlassHotkeyRecorderView: NSButton {
             .foregroundColor: isRecording ? DesignTokens.accent : idleInk,
         ])
         if let layer {
-            CATransaction.begin()
-            CATransaction.setAnimationDuration(0.16)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            let shouldAnimate = window != nil
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let isDark = effectiveAppearance.isDark
-                layer.backgroundColor = (isRecording
+                let bg = (isRecording
                     ? DesignTokens.accentSoft
                     : (isHot
                         ? (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.white.withAlphaComponent(0.95))
                         : (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.78)))).cgColor
-                layer.borderColor = (isRecording
+                let border = (isRecording
                     ? DesignTokens.accentRing
                     : (isHot
                         ? NSColor.black.withAlphaComponent(0.16)
                         : NSColor.black.withAlphaComponent(0.10))).cgColor
+                GlassMotion.animateBackgroundColor(layer, to: bg, duration: 0.16, animated: shouldAnimate)
+                GlassMotion.animateBorderColor(layer, to: border, duration: 0.16, animated: shouldAnimate)
+                GlassMotion.animateBorderWidth(layer, to: isRecording ? 1.5 : 0.5, duration: 0.16, animated: shouldAnimate)
                 layer.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.2 : 0.045).cgColor
             }
-            layer.borderWidth = isRecording ? 1.5 : 0.5
-            CATransaction.commit()
         }
         recordingDot?.isHidden = !isRecording
     }
@@ -1561,6 +1863,7 @@ final class GlassHotkeyRecorderView: NSButton {
             if isBareFKey || (allowReturnKey && key == "return") {
                 onCombo(key)
                 isRecording = false
+                stopRecordingBlinkAnimation()
                 updateDisplay()
                 window?.makeFirstResponder(nil)
                 flashConfirmed()
@@ -1569,6 +1872,7 @@ final class GlassHotkeyRecorderView: NSButton {
             if allowBare, key.count == 1, (key.first?.isLetter == true || key.first?.isNumber == true) {
                 onCombo(key)
                 isRecording = false
+                stopRecordingBlinkAnimation()
                 updateDisplay()
                 window?.makeFirstResponder(nil)
                 flashConfirmed()
@@ -1579,6 +1883,7 @@ final class GlassHotkeyRecorderView: NSButton {
         }
         onCombo((mods + [key]).joined(separator: "+"))
         isRecording = false
+        stopRecordingBlinkAnimation()
         updateDisplay()
         window?.makeFirstResponder(nil)
         flashConfirmed()
@@ -1653,8 +1958,17 @@ final class ToolbarMiniPreviewView: NSView {
     required init?(coder: NSCoder) { fatalError("ToolbarMiniPreviewView 只走代码创建") }
 
     func update(order: [Int], size: AppSettings.ToolbarSize) {
+        let shouldTransition = window != nil && !currentOrder.isEmpty && (currentOrder != order || currentSize != size) && !DesignTokens.Motion.reduceMotion
         currentOrder = order
         currentSize = size
+
+        if shouldTransition, let layer = pillContainer.layer {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.16
+            fade.timingFunction = DesignTokens.Motion.easeOutStrong
+            layer.add(fade, forKey: "preview.fade")
+        }
 
         let iconPt: CGFloat
         let gap: CGFloat
@@ -1756,6 +2070,358 @@ final class ToolbarMiniPreviewView: NSView {
         case .sequence: return .sequence
         case .highlight: return .highlight
         case .spotlight: return .spotlight
+        }
+    }
+}
+
+// MARK: - 玻璃单行文本输入框（28pt 高 + 7pt 圆角 + 横向单行滚动，避免外层滚动容器滚轮冲突）
+
+@MainActor
+final class SettingsGlassTextField: NSView, NSTextFieldDelegate {
+    private let textField = FocusTrackingTextField()
+    private var isFocused = false
+    private var committedViaReturn = false
+
+    var text: String {
+        get { textField.stringValue }
+        set {
+            if textField.stringValue != newValue {
+                textField.stringValue = newValue
+            }
+        }
+    }
+
+    var placeholder: String {
+        didSet { updatePlaceholder() }
+    }
+
+    var onTextChange: ((String) -> Void)?
+    var onCommit: ((String) -> Void)?
+
+    init(width: CGFloat? = nil, placeholder: String = "") {
+        self.placeholder = placeholder
+        super.init(frame: .zero)
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = DesignTokens.Radius.md
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+
+        textField.isBordered = false
+        textField.drawsBackground = false
+        textField.focusRingType = .none
+        textField.font = .systemFont(ofSize: 12, weight: .regular)
+        textField.usesSingleLineMode = true
+        textField.maximumNumberOfLines = 1
+        textField.lineBreakMode = .byClipping
+        if let cell = textField.cell as? NSTextFieldCell {
+            cell.isScrollable = true
+            cell.wraps = false
+            cell.usesSingleLineMode = true
+        }
+        textField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textField.delegate = self
+        textField.translatesAutoresizingMaskIntoConstraints = false
+        textField.onFocusGain = { [weak self] in
+            self?.setFocused(true)
+        }
+        addSubview(textField)
+
+        var constraints: [NSLayoutConstraint] = [
+            heightAnchor.constraint(equalToConstant: DesignTokens.Control.h),
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            textField.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ]
+        if let width {
+            constraints.append(widthAnchor.constraint(equalToConstant: width))
+        }
+        NSLayoutConstraint.activate(constraints)
+
+        applyStyle()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("SettingsGlassTextField 只走代码创建") }
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(textField)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyStyle()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        onTextChange?(textField.stringValue)
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        setFocused(false)
+        if committedViaReturn {
+            committedViaReturn = false
+            return
+        }
+        onCommit?(textField.stringValue)
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            committedViaReturn = true
+            setFocused(false)
+            onCommit?(textField.stringValue)
+            window?.makeFirstResponder(nil)
+            committedViaReturn = false
+            return true
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            setFocused(false)
+            window?.makeFirstResponder(nil)
+            return true
+        }
+        return false
+    }
+
+    private func setFocused(_ focused: Bool) {
+        guard isFocused != focused else { return }
+        isFocused = focused
+        applyStyle(animated: true)
+    }
+
+    private func updatePlaceholder() {
+        textField.placeholderAttributedString = NSAttributedString(
+            string: placeholder,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: DesignTokens.label3,
+            ]
+        )
+    }
+
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            GlassMotion.animateBackgroundColor(layer, to: DesignTokens.fillCard.cgColor, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(layer, to: (isFocused ? DesignTokens.accent : DesignTokens.stroke).cgColor, duration: 0.16, animated: shouldAnimate)
+            GlassMotion.animateBorderWidth(layer, to: isFocused ? 1.0 : 0.5, duration: 0.16, animated: shouldAnimate)
+            textField.textColor = DesignTokens.label1
+            updatePlaceholder()
+        }
+    }
+}
+
+@MainActor
+private final class FocusTrackingTextField: NSTextField {
+    var onFocusGain: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocusGain?()
+        }
+        return accepted
+    }
+}
+
+// MARK: - 玻璃开关标签胶囊（26pt 高 + 胶囊圆角 + 选中态高亮 + 左右严格对称留白）
+
+@MainActor
+final class GlassFilterChip: NSButton {
+    private static let chipHeight: CGFloat = 26
+    private static let horizontalPadding: CGFloat = 11
+    private static let checkIconSize: CGFloat = 10
+    /// `NSTextField` 自带左右各 ~2pt 文本内边距：布局间距 3pt 对应视觉间距 5pt，右侧留白 9pt 对应视觉留白 11pt
+    private static let iconToTextFieldGap: CGFloat = 3
+    private static let rightEdgeInset: CGFloat = 9
+
+    private let labelText: String
+    private let fixedWidth: CGFloat
+    private let checkIcon = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var isHot = false
+    private var isPressed = false
+    private var trackingArea: NSTrackingArea?
+
+    var isSelected: Bool {
+        didSet {
+            if oldValue != isSelected {
+                applyStyle(animated: true)
+                needsLayout = true
+            }
+        }
+    }
+
+    var onToggle: ((Bool) -> Void)?
+
+    init(title: String, isSelected: Bool = false) {
+        self.labelText = title
+        self.isSelected = isSelected
+        titleLabel.stringValue = title
+        titleLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        titleLabel.lineBreakMode = .byClipping
+        titleLabel.maximumNumberOfLines = 1
+        titleLabel.alignment = .center
+        let measuredFieldW = ceil(titleLabel.fittingSize.width)
+        self.fixedWidth = ceil(
+            Self.horizontalPadding
+                + Self.checkIconSize
+                + Self.iconToTextFieldGap
+                + measuredFieldW
+                + Self.rightEdgeInset
+        )
+        super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .none
+        bezelStyle = .regularSquare
+        self.title = ""
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = Self.chipHeight / 2
+        layer?.cornerCurve = .continuous
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        checkIcon.image = NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold))
+        checkIcon.imageScaling = .scaleProportionallyDown
+        checkIcon.imageAlignment = .alignCenter
+        addSubview(checkIcon)
+        addSubview(titleLabel)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: fixedWidth),
+            heightAnchor.constraint(equalToConstant: Self.chipHeight),
+        ])
+
+        target = self
+        action = #selector(chipTapped)
+        setAccessibilityTitle(title)
+        applyStyle()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("GlassFilterChip 只走代码创建") }
+
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: fixedWidth, height: Self.chipHeight)
+    }
+
+    override func layout() {
+        super.layout()
+        let titleSize = titleLabel.fittingSize
+        let titleW = ceil(titleSize.width)
+        let titleH = ceil(titleSize.height)
+        let titleY = floor((bounds.height - titleH) / 2)
+
+        if isSelected {
+            // 视觉总宽：图标 10pt + 间距 5pt + 文字真实宽 (titleW - 4pt)
+            let visualContentW = Self.checkIconSize + (Self.iconToTextFieldGap + 2) + max(0, titleW - 4)
+            let startX = round((bounds.width - visualContentW) / 2)
+            let iconY = floor((bounds.height - Self.checkIconSize) / 2)
+            checkIcon.frame = NSRect(
+                x: startX,
+                y: iconY,
+                width: Self.checkIconSize,
+                height: Self.checkIconSize
+            )
+            titleLabel.frame = NSRect(
+                x: startX + Self.checkIconSize + Self.iconToTextFieldGap,
+                y: titleY,
+                width: titleW,
+                height: titleH
+            )
+        } else {
+            checkIcon.frame = .zero
+            titleLabel.frame = NSRect(
+                x: round((bounds.width - titleW) / 2),
+                y: titleY,
+                width: titleW,
+                height: titleH
+            )
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    @objc private func chipTapped() {
+        isSelected.toggle()
+        onToggle?(isSelected)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHot = true
+        applyStyle(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHot = false
+        applyStyle(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isPressed = true
+        applyStyle(animated: true)
+        TactilePress.animate(view: self, pressed: true)
+        super.mouseDown(with: event)
+        isPressed = false
+        TactilePress.animate(view: self, pressed: false)
+        applyStyle(animated: true)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyStyle(animated: false)
+    }
+
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.isDark
+            checkIcon.isHidden = !isSelected
+            checkIcon.contentTintColor = DesignTokens.accent
+
+            if isSelected {
+                let bg = isPressed
+                    ? DesignTokens.accent.withAlphaComponent(isDark ? 0.24 : 0.20).cgColor
+                    : DesignTokens.accentSoft.cgColor
+                GlassMotion.animateBackgroundColor(layer, to: bg, duration: 0.16, animated: shouldAnimate)
+                GlassMotion.animateBorderColor(layer, to: DesignTokens.accent.cgColor, duration: 0.16, animated: shouldAnimate)
+                GlassMotion.animateBorderWidth(layer, to: 0.75, duration: 0.16, animated: shouldAnimate)
+                titleLabel.textColor = DesignTokens.accent
+                titleLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
+            } else {
+                let bg: NSColor = isPressed ? DesignTokens.fillPress : (isHot ? DesignTokens.fillHover : DesignTokens.fillCard)
+                GlassMotion.animateBackgroundColor(layer, to: bg.cgColor, duration: 0.14, animated: shouldAnimate)
+                GlassMotion.animateBorderColor(layer, to: DesignTokens.stroke.cgColor, duration: 0.14, animated: shouldAnimate)
+                GlassMotion.animateBorderWidth(layer, to: 0.5, duration: 0.14, animated: shouldAnimate)
+                titleLabel.textColor = DesignTokens.label2
+                titleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
+            }
         }
     }
 }

@@ -7,17 +7,27 @@ import UniformTypeIdentifiers
 @MainActor
 final class ExportCoordinator {
     /// 复制到剪贴板
-    func copyToClipboard(_ image: CGImage) {
-        ClipboardWriter.writeImage(image)
+    func copyToClipboard(
+        _ image: CGImage,
+        scale: CGFloat? = nil,
+        exportScale: ImageExportScale = .native
+    ) {
+        ClipboardWriter.writeImage(image, scale: scale, exportScale: exportScale)
         CaptureSoundPlayer.play()
     }
 
     /// 原生保存面板（R4：⌘S = NSSavePanel）
-    func savePanel(_ image: CGImage, onSaved: ((Bool) -> Void)? = nil) {
+    func savePanel(
+        _ image: CGImage,
+        scale: CGFloat? = nil,
+        options: ImageExportOptions = ImageExportOptions(),
+        onSaved: ((Bool) -> Void)? = nil
+    ) {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = defaultFileName()
+        panel.allowedContentTypes = Self.orderedAllowedContentTypes(preferred: options.format)
+        panel.allowsOtherFileTypes = false
+        panel.nameFieldStringValue = defaultFileName(format: options.format)
         panel.message = "保存截图"
         panel.begin { [weak self] response in
             guard let self else {
@@ -30,7 +40,13 @@ final class ExportCoordinator {
                 onSaved?(false)
                 return
             }
-            let ok = self.writePNG(image, to: url)
+            let resolvedFormat = ImageExportFormat.fromFileExtension(url.pathExtension) ?? options.format
+            let finalOptions = ImageExportOptions(
+                format: resolvedFormat,
+                scale: options.scale,
+                quality: options.quality
+            )
+            let ok = self.writeImage(image, to: url, scale: scale, options: finalOptions)
             if !ok {
                 CaptureToast.show(message: "保存截图失败，请检查目标目录权限", status: .warn)
             }
@@ -45,9 +61,11 @@ final class ExportCoordinator {
     func quickSave(
         _ image: CGImage,
         settings: AppSettings,
+        scale: CGFloat? = nil,
         sourceApp: String? = nil,
         onSaved: ((Bool) -> Void)? = nil
     ) -> Bool {
+        let opts = settings.imageExportOptions
         let dir = URL(fileURLWithPath: (settings.saveDirectoryPath as NSString).expandingTildeInPath)
         let name: String
         switch settings.filenameStyle {
@@ -59,11 +77,11 @@ final class ExportCoordinator {
                 ?? "Snapcut"
             name = "\(Self.sanitizedFilenameComponent(rawApp))_\(Self.timestampName())"
         case .askEveryTime:
-            savePanel(image, onSaved: onSaved)
+            savePanel(image, scale: scale, options: opts, onSaved: onSaved)
             return false
         }
-        let url = dir.appendingPathComponent("\(name).png")
-        let ok = writePNG(image, to: url)
+        let url = dir.appendingPathComponent("\(name).\(opts.format.fileExtension)")
+        let ok = writeImage(image, to: url, scale: scale, options: opts)
         if ok {
             Log.event(.export, "export.quickSave", ["path": url.path])
         } else {
@@ -71,6 +89,64 @@ final class ExportCoordinator {
         }
         onSaved?(ok)
         return ok
+    }
+
+    /// 统一导出写出：支持 1× 降采样、PNG/JPEG/HEIC 编码、有损质量、DPI 元信息，并在 JPEG 导出前自动铺纯白底防黑边
+    @discardableResult
+    func writeImage(
+        _ image: CGImage,
+        to url: URL,
+        scale: CGFloat? = nil,
+        options: ImageExportOptions
+    ) -> Bool {
+        let dir = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            Log.error(.export, "export.save.fail", ["err": error.localizedDescription])
+            return false
+        }
+
+        let rawScale = max(1, scale ?? defaultRetinaScale())
+        let prepared = ClipboardWriter.prepareImageForExport(image, sourceScale: rawScale, mode: options.scale)
+        var outputImage = prepared.image
+        if !options.format.supportsAlpha, Self.imageHasAlpha(outputImage) {
+            outputImage = Self.flattenOnWhiteBackground(outputImage) ?? outputImage
+        }
+
+        let utType = Self.utType(for: options.format)
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            utType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            Log.error(.export, "export.save.fail", ["err": "\(options.format.displayName) 目标创建失败"])
+            return false
+        }
+
+        var properties: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: prepared.dpi,
+            kCGImagePropertyDPIHeight: prepared.dpi,
+        ]
+        if options.format.supportsLossyQuality {
+            properties[kCGImageDestinationLossyCompressionQuality] = ImageExportPolicy.clampedQuality(options.quality)
+        }
+        CGImageDestinationAddImage(destination, outputImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            Log.error(.export, "export.save.fail", ["err": "\(options.format.displayName) 写入失败"])
+            return false
+        }
+
+        CaptureSoundPlayer.play()
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+        Log.event(.export, "export.save.ok", [
+            "fmt": options.format.rawValue,
+            "scaleMode": options.scale.rawValue,
+            "bytes": "\(bytes)",
+            "path": "<private>", // privacy: .private（docs/03 §7.2）
+        ])
+        return true
     }
 
     /// 文件名时间戳：yyyy-MM-dd_HH-mm-ss（与设置面板「时间戳」一致）
@@ -162,10 +238,67 @@ final class ExportCoordinator {
         Log.event(.app, "focus.deactivated")
     }
 
-    private func defaultFileName() -> String {
+    private func defaultFileName(format: ImageExportFormat = .png) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return "Snapcut \(formatter.string(from: Date())).png"
+        return "Snapcut \(formatter.string(from: Date())).\(format.fileExtension)"
+    }
+
+    private static func orderedAllowedContentTypes(preferred: ImageExportFormat) -> [UTType] {
+        let all: [ImageExportFormat] = [.png, .jpeg, .heic]
+        let ordered = [preferred] + all.filter { $0 != preferred }
+        return ordered.map { utType(for: $0) }
+    }
+
+    private static func utType(for format: ImageExportFormat) -> UTType {
+        switch format {
+        case .png: return .png
+        case .jpeg: return .jpeg
+        case .heic: return .heic
+        }
+    }
+
+    private static func imageHasAlpha(_ image: CGImage) -> Bool {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return false
+        default:
+            return true
+        }
+    }
+
+    /// 将含透明通道的图像绘制到不透明纯白底色上（防止 Smart Backdrop 圆角阴影或贴图转 JPEG 变黑）
+    private static func flattenOnWhiteBackground(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preferredSpace = (image.colorSpace?.model == .rgb ? image.colorSpace : nil) ?? srgb
+        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
+
+        let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: preferredSpace,
+            bitmapInfo: bitmapInfo
+        ) ?? CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: bitmapInfo
+        )
+        guard let context else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(rect)
+        context.draw(image, in: rect)
+        return context.makeImage()
     }
 
     private static func sanitizedFilenameComponent(_ raw: String) -> String {
@@ -174,44 +307,6 @@ final class ExportCoordinator {
             .replacingOccurrences(of: ":", with: "-")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? "Snapcut" : cleaned
-    }
-
-    @discardableResult
-    private func writePNG(_ image: CGImage, to url: URL, scale: CGFloat? = nil) -> Bool {
-        let dir = url.deletingLastPathComponent()
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        } catch {
-            Log.error(.export, "export.save.fail", ["err": error.localizedDescription])
-            return false
-        }
-        guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
-            Log.error(.export, "export.save.fail", ["err": "PNG 目标创建失败"])
-            return false
-        }
-        let safeScale = max(1, scale ?? defaultRetinaScale())
-        let dpi = 72.0 * Double(safeScale)
-        let properties: [CFString: Any] = [
-            kCGImagePropertyDPIWidth: dpi,
-            kCGImagePropertyDPIHeight: dpi,
-        ]
-        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
-            Log.error(.export, "export.save.fail", ["err": "PNG 写入失败"])
-            return false
-        }
-        CaptureSoundPlayer.play()
-        let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
-        Log.event(.export, "export.save.ok", [
-            "bytes": "\(bytes)",
-            "path": "<private>", // privacy: .private（docs/03 §7.2）
-        ])
-        return true
     }
 
     private func defaultRetinaScale() -> CGFloat {

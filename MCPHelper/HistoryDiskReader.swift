@@ -1,0 +1,414 @@
+import CoreGraphics
+import Darwin
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// 经 AI 导出策略瘦身并编码后的 MCP 图像负载
+struct EncodedMCPImage: Equatable, Sendable {
+    let base64: String
+    let mimeType: String
+    let width: Int
+    let height: Int
+    let byteCount: Int
+    let estimatedTokens: Int
+}
+
+/// 独立只读历史磁盘读取器（零 AppKit 依赖，直接兼容 `HistoryStore` 落盘格式）
+struct HistoryDiskReader: Sendable {
+    let historyDirectory: URL
+    let socketURL: URL
+
+    init(
+        historyDirectory: URL = HistoryDiskReader.defaultHistoryDirectory(),
+        socketURL: URL = HistoryDiskReader.defaultSocketURL()
+    ) {
+        self.historyDirectory = historyDirectory
+        self.socketURL = socketURL
+    }
+
+    static func defaultHistoryDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let override = environment["SNAPCUT_HISTORY_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            let expanded = (override as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return defaultApplicationSupportDirectory()
+            .appendingPathComponent("Snapcut/history", isDirectory: true)
+    }
+
+    static func defaultSocketURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        if let override = environment["SNAPCUT_MCP_SOCK"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            let expanded = (override as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: false)
+        }
+        return defaultApplicationSupportDirectory()
+            .appendingPathComponent("Snapcut", isDirectory: true)
+            .appendingPathComponent("mcp.sock", isDirectory: false)
+    }
+
+    private static func defaultApplicationSupportDirectory() -> URL {
+        FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first
+            ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+    }
+
+    // MARK: - 索引与 Sidecar 读取
+
+    /// 读取 `index.json` 并转换为 `[HistoryRecord]`（缺失、空文件或损坏时安全降级返回 `[]`）
+    func loadRecords() -> [HistoryRecord] {
+        let indexURL = historyDirectory.appendingPathComponent("index.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: indexURL), !data.isEmpty else {
+            return []
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let entries = try? decoder.decode([DiskHistoryIndexEntry].self, from: data) else {
+            return []
+        }
+
+        return entries
+            .map(\.historyRecord)
+            .sorted { lhs, rhs in
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt > rhs.createdAt
+                }
+                return lhs.id > rhs.id
+            }
+    }
+
+    /// 按记录 ID 查找单条历史记录
+    func loadRecord(id: String) -> HistoryRecord? {
+        guard Self.isSafeRecordID(id) else { return nil }
+        return loadRecords().first { $0.id == id }
+    }
+
+    /// 读取 `<id>.annotations.json` 可重编矢量标注载荷
+    func loadAnnotations(for id: String) -> EditableSessionPayload? {
+        guard Self.isSafeRecordID(id) else { return nil }
+        let url = historyDirectory.appendingPathComponent("\(id).annotations.json", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(EditableSessionPayload.self, from: data)
+    }
+
+    /// 读取 `<id>.events.json` 录屏遥测事件文件
+    func loadTelemetry(for id: String) -> RecordingTelemetryFile? {
+        guard Self.isSafeRecordID(id) else { return nil }
+        let url = historyDirectory.appendingPathComponent("\(id).events.json", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(RecordingTelemetryFile.self, from: data)
+    }
+
+    // MARK: - 图像解码、裁切与 MCP 瘦身编码
+
+    /// 解码记录主图并附带来源标记：截图在 `includeAnnotations == false` 时优先读取 `<id>.base.png` 干净底图；
+    /// 否则回退读取 `<id>.png` / `<id>.jpg`
+    func loadCGImageWithOrigin(
+        for record: HistoryRecord,
+        includeAnnotations: Bool = true
+    ) -> (image: CGImage, usedCleanBase: Bool)? {
+        guard Self.isSafeRecordID(record.id) else { return nil }
+        let baseURL = historyDirectory.appendingPathComponent("\(record.id).base.png", isDirectory: false)
+        let pngURL = historyDirectory.appendingPathComponent("\(record.id).png", isDirectory: false)
+        let jpgURL = historyDirectory.appendingPathComponent("\(record.id).jpg", isDirectory: false)
+
+        if record.mediaKind == .image && !includeAnnotations,
+           FileManager.default.fileExists(atPath: baseURL.path),
+           let source = CGImageSourceCreateWithURL(baseURL as CFURL, nil),
+           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return (image, true)
+        }
+
+        let candidateURLs: [URL] = record.mediaKind == .image
+            ? [pngURL, jpgURL]
+            : [jpgURL, pngURL]
+
+        for url in candidateURLs where FileManager.default.fileExists(atPath: url.path) {
+            if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+                return (image, false)
+            }
+        }
+        return nil
+    }
+
+    /// 解码记录主图：截图读 `<id>.png`（`includeAnnotations == false` 时优先 `<id>.base.png`），录屏/GIF 读 `<id>.jpg` 缩略图（缺失时兜底 `<id>.png`）
+    func loadCGImage(for record: HistoryRecord, includeAnnotations: Bool = true) -> CGImage? {
+        loadCGImageWithOrigin(for: record, includeAnnotations: includeAnnotations)?.image
+    }
+
+    /// 读取历史记录对应磁盘图像文件的字节数（0 额外编码）
+    func fileSizeBytes(for record: HistoryRecord, usedCleanBase: Bool = false) -> Int? {
+        guard Self.isSafeRecordID(record.id) else { return nil }
+        let baseURL = historyDirectory.appendingPathComponent("\(record.id).base.png", isDirectory: false)
+        let pngURL = historyDirectory.appendingPathComponent("\(record.id).png", isDirectory: false)
+        let jpgURL = historyDirectory.appendingPathComponent("\(record.id).jpg", isDirectory: false)
+
+        let targetURL: URL?
+        if usedCleanBase {
+            targetURL = FileManager.default.fileExists(atPath: baseURL.path) ? baseURL : nil
+        } else {
+            let candidates: [URL] = record.mediaKind == .image ? [pngURL, jpgURL] : [jpgURL, pngURL]
+            targetURL = candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+        }
+
+        guard let url = targetURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return nil
+        }
+        return sizeNum.intValue
+    }
+
+    /// 将 MCP 省流审计记录以单行 JSONL 追加写入旁路收件箱（静默忽略错误，绝不阻塞或影响 MCP 工具调用）
+    func appendMCPAuditRecord(_ record: AISavingsRecord) {
+        let dirURL = Self.defaultApplicationSupportDirectory()
+            .appendingPathComponent("Snapcut", isDirectory: true)
+        let inboxURL = dirURL.appendingPathComponent("ai-savings-mcp.jsonl", isDirectory: false)
+
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard var data = try? encoder.encode(record) else { return }
+        data.append(0x0A)
+
+        let fd = Darwin.open(inboxURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            let total = rawBuf.count
+            while offset < total {
+                let written = Darwin.write(fd, base.advanced(by: offset), total - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    /// 按 `AIExportPolicy` 缩放到档位上限并编码为白底 JPEG 或窄图无损 PNG 的 base64 载荷
+    func optimizeForMCP(_ image: CGImage, tier: AIImageQualityTier) -> EncodedMCPImage? {
+        let spec = AIExportPolicy.resolve(
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            tier: tier
+        )
+
+        let outputImage: CGImage
+        if spec.needsDownscale || !spec.preferPNG {
+            guard let rendered = Self.renderImage(
+                image,
+                targetWidth: spec.targetWidth,
+                targetHeight: spec.targetHeight,
+                preserveAlpha: spec.preferPNG
+            ) else {
+                return nil
+            }
+            outputImage = rendered
+        } else {
+            outputImage = image
+        }
+
+        guard let encodedData = Self.encodeImage(
+            outputImage,
+            preferPNG: spec.preferPNG,
+            jpegQuality: spec.jpegQuality
+        ) else {
+            return nil
+        }
+
+        return EncodedMCPImage(
+            base64: encodedData.base64EncodedString(),
+            mimeType: spec.preferPNG ? "image/png" : "image/jpeg",
+            width: outputImage.width,
+            height: outputImage.height,
+            byteCount: encodedData.count,
+            estimatedTokens: spec.estimatedTokens
+        )
+    }
+
+    /// 按归一化矩形裁切原图，再按 `tier` 瘦身编码（裁切块不放大，仅超上限时缩小）
+    func cropForMCP(
+        _ image: CGImage,
+        normalizedRect: CGRect,
+        tier: AIImageQualityTier
+    ) -> EncodedMCPImage? {
+        let cropRect = AIExportPolicy.resolveCropRect(
+            normalized: normalizedRect,
+            pixelWidth: image.width,
+            pixelHeight: image.height
+        )
+        guard let cropped = image.cropping(to: cropRect) else {
+            return nil
+        }
+        return optimizeForMCP(cropped, tier: tier)
+    }
+
+    // MARK: - 内部渲染与安全辅助
+
+    private static func isSafeRecordID(_ id: String) -> Bool {
+        guard !id.isEmpty, id != ".", id != ".." else { return false }
+        return !id.contains("/") && !id.contains("\\")
+    }
+
+    private static func renderImage(
+        _ image: CGImage,
+        targetWidth: Int,
+        targetHeight: Int,
+        preserveAlpha: Bool
+    ) -> CGImage? {
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: UInt32 = preserveAlpha
+            ? CGImageAlphaInfo.premultipliedLast.rawValue
+            : CGImageAlphaInfo.noneSkipLast.rawValue
+
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+
+        context.interpolationQuality = .high
+        let drawRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+        if !preserveAlpha {
+            let white = CGColor(colorSpace: srgb, components: [1, 1, 1, 1])
+                ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+            context.setFillColor(white)
+            context.fill(drawRect)
+        }
+        context.draw(image, in: drawRect)
+        return context.makeImage()
+    }
+
+    private static func encodeImage(
+        _ image: CGImage,
+        preferPNG: Bool,
+        jpegQuality: Double
+    ) -> Data? {
+        let utType = preferPNG ? UTType.png : UTType.jpeg
+        guard let mutableData = CFDataCreateMutable(kCFAllocatorDefault, 0),
+              let destination = CGImageDestinationCreateWithData(
+                  mutableData,
+                  utType.identifier as CFString,
+                  1,
+                  nil
+              ) else {
+            return nil
+        }
+
+        let properties: CFDictionary? = preferPNG
+            ? nil
+            : ([kCGImageDestinationLossyCompressionQuality: jpegQuality] as CFDictionary)
+        CGImageDestinationAddImage(destination, image, properties)
+
+        guard CGImageDestinationFinalize(destination) else {
+            return nil
+        }
+        return mutableData as Data
+    }
+}
+
+// MARK: - HistoryStore 磁盘 index.json 解码镜像
+
+private struct DiskHistoryIndexEntry: Decodable, Sendable {
+    let id: String
+    let date: Date
+    let width: CGFloat
+    let height: CGFloat
+    let sourceApp: String?
+    let sourceBundleID: String?
+    let windowTitle: String?
+    let ocrText: String
+    let hasEditableAnnotations: Bool
+    let isStarred: Bool
+    let mediaKind: HistoryMediaKind
+    let mediaFilePath: String?
+    let mediaDuration: TimeInterval?
+    let mediaFileSizeBytes: Int64?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case date
+        case width
+        case height
+        case sourceApp
+        case sourceBundleID
+        case windowTitle
+        case ocrText
+        case hasEditableAnnotations
+        case isStarred
+        case mediaKind
+        case mediaFilePath
+        case mediaDuration
+        case mediaFileSizeBytes
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        date = try container.decodeIfPresent(Date.self, forKey: .date) ?? .distantPast
+        width = try container.decodeIfPresent(CGFloat.self, forKey: .width) ?? 0
+        height = try container.decodeIfPresent(CGFloat.self, forKey: .height) ?? 0
+        sourceApp = try container.decodeIfPresent(String.self, forKey: .sourceApp)
+        sourceBundleID = try container.decodeIfPresent(String.self, forKey: .sourceBundleID)
+        windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
+        ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
+        hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
+        isStarred = try container.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+        mediaKind = try container.decodeIfPresent(HistoryMediaKind.self, forKey: .mediaKind) ?? .image
+        mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
+        mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
+        mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
+    }
+
+    var historyRecord: HistoryRecord {
+        HistoryRecord(
+            id: id,
+            createdAt: date,
+            width: Int(width.rounded()),
+            height: Int(height.rounded()),
+            sourceApp: sourceApp,
+            sourceBundleID: sourceBundleID,
+            windowTitle: windowTitle,
+            ocrText: ocrText,
+            hasEditableAnnotations: hasEditableAnnotations,
+            isStarred: isStarred,
+            mediaKind: mediaKind,
+            mediaFilePath: mediaFilePath,
+            mediaDuration: mediaDuration,
+            mediaFileSizeBytes: mediaFileSizeBytes
+        )
+    }
+}

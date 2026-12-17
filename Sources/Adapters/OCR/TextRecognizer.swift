@@ -107,9 +107,27 @@ enum TextRecognizer {
     /// 邮箱、Token 或 IP 地址强行纠错为英文单词；并通过 `candidate.boundingBox(for:)`
     /// 获取命中的精确子串坐标，绝不误盖同行其余正常文字。
     static func detectSensitiveRegions(_ image: CGImage) async throws -> [DetectedSensitiveRegion] {
+        try await detectSensitiveRegions(image, config: .default)
+    }
+
+    /// 按指定脱敏规则配置检测图中全部敏感信息的精确词级包围盒（100% 本地离线 Vision + Core 规则引擎）。
+    ///
+    /// 关闭语言自动纠错（usesLanguageCorrection = false），防止 Vision 把 API Key、
+    /// 邮箱、Token 或 IP 地址强行纠错为英文单词；并通过 `candidate.boundingBox(for:)`
+    /// 获取命中的精确子串坐标，绝不误盖同行其余正常文字。
+    static func detectSensitiveRegions(
+        _ image: CGImage,
+        config: RedactionRuleConfig
+    ) async throws -> [DetectedSensitiveRegion] {
+        if config.enabledBuiltInKinds.isEmpty
+            && config.customKeywords.isEmpty
+            && config.customRegexPatterns.isEmpty {
+            Log.event(.ocr, "redact.detect", ["ms": "0", "matches": "0", "skipped": "empty-config"])
+            return []
+        }
         let start = ContinuousClock.now
         do {
-            let regions = try await runSensitiveDetection(image)
+            let regions = try await runSensitiveDetection(image, config: config)
             let ms = elapsedMs(since: start)
             Log.event(.ocr, "redact.detect", ["ms": ms, "matches": "\(regions.count)"])
             return regions
@@ -119,7 +137,10 @@ enum TextRecognizer {
         }
     }
 
-    private static func runSensitiveDetection(_ image: CGImage) async throws -> [DetectedSensitiveRegion] {
+    private static func runSensitiveDetection(
+        _ image: CGImage,
+        config: RedactionRuleConfig
+    ) async throws -> [DetectedSensitiveRegion] {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
@@ -134,7 +155,7 @@ enum TextRecognizer {
                     for observation in request.results ?? [] {
                         guard let candidate = observation.topCandidates(1).first else { continue }
                         let text = candidate.string
-                        let matches = SensitiveTextDetector.detectRanges(in: text)
+                        let matches = SensitiveTextDetector.detectRanges(in: text, config: config)
                         guard !matches.isEmpty else { continue }
 
                         let lineBox = observation.boundingBox

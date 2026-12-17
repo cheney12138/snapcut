@@ -37,6 +37,12 @@ struct TestAnnotationEditingMain {
             try test16RemoveAndUpdateStyle()
             try test17SpotlightGeometryAndStyle()
             try test18CodableBackwardCompatibility()
+            try test19AnnotationPreferencesClampingAndCodable()
+            try test20DuplicateAnnotation()
+            try test21SolidShapesBorderOnlyHitTest()
+            try test22RulerGeometryAndLabel()
+            try test23RulerCodableBackwardCompatibility()
+            try test24AnnotationManifestFormatter()
             print("[TestAnnotationEditing] ALL PASS ✅")
         } catch {
             print("[TestAnnotationEditing] FAILED ❌: \(error)")
@@ -1006,6 +1012,504 @@ struct TestAnnotationEditingMain {
         try expectEqual(listDecoded, list, "annotations 数组整体往返一致")
     }
 
+    // MARK: - 场景 19：AnnotationPreferences 越界钳制与 Codable 向后兼容
+
+    static func test19AnnotationPreferencesClampingAndCodable() throws {
+        print("[TestAnnotationEditing] 场景19: AnnotationPreferences 钳制与 JSON 往返")
+
+        let def = AnnotationPreferences.default
+        try expectEqual(def.colorIndex, 0, "默认颜色索引")
+        try expectApprox(def.strokeWidth, 2, "默认线宽")
+        try expectApprox(def.textFontSize, 14, "默认字号")
+        try expectEqual(def.redactStyle, .pixelate, "默认打码风格")
+        try expectEqual(def.spotlightCornerStyle, .rounded, "默认聚光灯形态")
+        try expectApprox(def.spotlightDimOpacity, 0.55, "默认聚光灯浓度")
+        try expectEqual(AnnotationPreferences.validTextFontSizes, [12, 14, 17, 21], "有效字阶")
+
+        // 越界钳制
+        let raw = AnnotationPreferences(
+            colorIndex: 99,
+            strokeWidth: 25,
+            textFontSize: 16,
+            redactStyle: .blur,
+            spotlightCornerStyle: .sharp,
+            spotlightDimOpacity: 0.99
+        ).clamped(paletteCount: 5)
+        try expectEqual(raw.colorIndex, 4, "colorIndex 上界钳制到 paletteCount - 1")
+        try expectApprox(raw.strokeWidth, 12, "strokeWidth 上界钳制 12")
+        try expectApprox(raw.textFontSize, 17, "textFontSize 16 贴近 17")
+        try expectEqual(raw.redactStyle, .blur, "保留 redactStyle")
+        try expectEqual(raw.spotlightCornerStyle, .sharp, "保留 spotlightCornerStyle")
+        try expectApprox(raw.spotlightDimOpacity, 0.85, "spotlightDimOpacity 上界钳制 0.85")
+
+        let low = AnnotationPreferences(
+            colorIndex: -5,
+            strokeWidth: 0.2,
+            textFontSize: 13,
+            spotlightDimOpacity: 0.1
+        ).clamped(paletteCount: 0)
+        try expectEqual(low.colorIndex, 0, "负 colorIndex 且 paletteCount=0 钳制 0")
+        try expectApprox(low.strokeWidth, 1, "strokeWidth 下界钳制 1")
+        try expectApprox(low.textFontSize, 12, "textFontSize 13 贴近 12")
+        try expectApprox(low.spotlightDimOpacity, 0.25, "spotlightDimOpacity 下界钳制 0.25")
+
+        let nonFinite = AnnotationPreferences(
+            colorIndex: 2,
+            strokeWidth: .nan,
+            textFontSize: .infinity,
+            spotlightDimOpacity: -.infinity
+        ).clamped(paletteCount: 5)
+        try expectApprox(nonFinite.strokeWidth, 2, "NaN strokeWidth 回落 2")
+        try expectApprox(nonFinite.textFontSize, 14, "Inf textFontSize 回落 14")
+        try expectApprox(nonFinite.spotlightDimOpacity, 0.55, "-Inf spotlightDimOpacity 回落 0.55")
+
+        // Codable 完整往返 + 缺失字段/未知枚举向后兼容
+        let encoded = try JSONEncoder().encode(raw)
+        let decoded = try JSONDecoder().decode(AnnotationPreferences.self, from: encoded)
+        try expectEqual(decoded, raw, "AnnotationPreferences JSON 往返一致")
+
+        let emptyJSON = Data("{}".utf8)
+        let fromEmpty = try JSONDecoder().decode(AnnotationPreferences.self, from: emptyJSON)
+        try expectEqual(fromEmpty, .default, "空 JSON 解码回落默认值")
+
+        let partialJSON = Data(#"{"colorIndex":3,"redactStyle":"future-style","spotlightCornerStyle":"unknown"}"#.utf8)
+        let fromPartial = try JSONDecoder().decode(AnnotationPreferences.self, from: partialJSON)
+        try expectEqual(fromPartial.colorIndex, 3, "部分字段保留已知键")
+        try expectEqual(fromPartial.redactStyle, .pixelate, "未知 redactStyle 回落默认")
+        try expectEqual(fromPartial.spotlightCornerStyle, .rounded, "未知 spotlightCornerStyle 回落默认")
+        try expectApprox(fromPartial.strokeWidth, 2, "缺失 strokeWidth 回落默认")
+    }
+
+    // MARK: - 场景 20：AnnotationStore.duplicate 快速复刻（⌘D）
+
+    @MainActor
+    static func test20DuplicateAnnotation() throws {
+        print("[TestAnnotationEditing] 场景20: AnnotationStore.duplicate 偏移复刻、边界回夹、序号+1、单步撤销")
+
+        let store = AnnotationStore()
+        // 1. 普通矩形向右下偏移 (+16, +16)
+        let rect = make(.rect(CGRect(x: 40, y: 50, width: 100, height: 60)), strokeWidth: 3, colorIndex: 2)
+        store.add(rect)
+        store.add(make(.rect(CGRect(x: 10, y: 10, width: 20, height: 20))))
+        store.undo() // 制造一条 redo 记录，验证 duplicate 会清空 redo 栈
+        try expectTrue(store.canRedo, "复刻前存在 redo")
+
+        let newRectIndex = store.duplicate(at: 0, canvasSize: CGSize(width: 500, height: 500))
+        try expectEqual(newRectIndex, 1, "复刻后返回新下标 1")
+        try expectTrue(!store.canRedo, "复刻后清空 redo 栈")
+        try expectEqual(store.annotations.count, 2, "复刻后共 2 条标注")
+        try expectEqual(
+            store.annotations[1].shape,
+            .rect(CGRect(x: 56, y: 66, width: 100, height: 60)),
+            "矩形向右下偏移 (+16, +16)"
+        )
+        try expectEqual(store.annotations[1].colorIndex, 2, "保留颜色")
+        try expectEqual(store.annotations[1].strokeWidth, 3, "保留线宽")
+
+        // 单步 undo() 撤回克隆项
+        store.undo()
+        try expectEqual(store.annotations, [rect], "undo 单步撤回克隆项")
+        store.redo()
+        try expectEqual(store.annotations.count, 2, "redo 恢复克隆项")
+
+        // 2. 靠近右下边界时自动回夹不越界且不与原标注重合
+        let edgeStore = AnnotationStore()
+        let edgeRect = make(.rect(CGRect(x: 175, y: 175, width: 20, height: 20)))
+        edgeStore.add(edgeRect)
+        let edgeDupIdx = edgeStore.duplicate(at: 0, canvasSize: CGSize(width: 200, height: 200))
+        try expectEqual(edgeDupIdx, 1, "贴边矩形复刻成功")
+        guard case .rect(let edgeDupBox) = edgeStore.annotations[1].shape else {
+            throw Failure.message("期望复刻出矩形")
+        }
+        try expectTrue(
+            edgeDupBox.minX >= 0 && edgeDupBox.maxX <= 200 && edgeDupBox.minY >= 0 && edgeDupBox.maxY <= 200,
+            "回夹后完整留在 [0, 200]×[0, 200] 画布内（实际 \(edgeDupBox)）"
+        )
+        try expectTrue(edgeDupBox != CGRect(x: 175, y: 175, width: 20, height: 20), "回夹后不与原标注重合")
+        try expectRect(edgeDupBox, CGRect(x: 159, y: 159, width: 20, height: 20), "右下贴边自动回退向左上 (-16, -16)")
+
+        // 宽度接近画布时，一侧贴边也能通过另一侧偏移避免重合
+        let wideStore = AnnotationStore()
+        wideStore.add(make(.rect(CGRect(x: 10, y: 10, width: 190, height: 20))))
+        let wideDupIdx = wideStore.duplicate(at: 0, canvasSize: CGSize(width: 200, height: 200))
+        try expectEqual(wideDupIdx, 1, "宽矩形复刻成功")
+        guard case .rect(let wideBox) = wideStore.annotations[1].shape else {
+            throw Failure.message("期望宽矩形")
+        }
+        try expectTrue(wideBox.minX >= 0 && wideBox.maxX <= 200, "宽矩形 X 不越界")
+        try expectTrue(wideBox != CGRect(x: 10, y: 10, width: 190, height: 20), "宽矩形不与原标注重合")
+
+        // canvasSize <= 0 时不做边界回夹，原样应用 offset
+        let unClampedStore = AnnotationStore()
+        unClampedStore.add(edgeRect)
+        _ = unClampedStore.duplicate(at: 0, canvasSize: .zero)
+        try expectEqual(
+            unClampedStore.annotations[1].shape,
+            .rect(CGRect(x: 191, y: 191, width: 20, height: 20)),
+            "canvasSize 为 0 时原样偏移不回夹"
+        )
+
+        // 3. .sequence 序号自动取 max + 1
+        let seqStore = AnnotationStore()
+        seqStore.add(make(.sequence(anchor: CGPoint(x: 40, y: 40)), index: 1))
+        seqStore.add(make(.sequence(anchor: CGPoint(x: 90, y: 40)), index: 2))
+        let seqDupIdx = seqStore.duplicate(at: 0, canvasSize: CGSize(width: 300, height: 300))
+        try expectEqual(seqDupIdx, 2, "序号复刻返回下标 2")
+        try expectEqual(seqStore.annotations[2].index, 3, "序号复刻自动取当前最大序号 + 1 (=3)")
+        try expectEqual(seqStore.annotations[2].shape, .sequence(anchor: CGPoint(x: 56, y: 56)), "序号同步偏移")
+        seqStore.undo()
+        try expectEqual(seqStore.annotations.count, 2, "undo 单步撤回序号复刻")
+
+        // 4. 不存在/越界下标返回 nil 且不污染撤销栈
+        try expectTrue(seqStore.duplicate(at: -1, canvasSize: CGSize(width: 300, height: 300)) == nil, "负下标返回 nil")
+        try expectTrue(seqStore.duplicate(at: 99, canvasSize: CGSize(width: 300, height: 300)) == nil, "越界下标返回 nil")
+        try expectEqual(seqStore.annotations.count, 2, "越界复刻不新增标注")
+    }
+
+    // MARK: - 场景 21：画图工具激活时聚光灯/马赛克仅命中边框（solidShapesBorderOnly）
+
+    static func test21SolidShapesBorderOnlyHitTest() throws {
+        print("[TestAnnotationEditing] 场景21: solidShapesBorderOnly 双口径命中（聚光灯/马赛克边框命中与内部穿透）")
+
+        // 1. 大尺寸聚光灯 (200×120)：中心点默认命中、borderOnly 穿透，四边均命中
+        let spotlight = make(.spotlight(CGRect(x: 100, y: 100, width: 200, height: 120)), strokeWidth: 2)
+        let spotlightCenter = CGPoint(x: 200, y: 160)
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: spotlightCenter, for: spotlight),
+            "大聚光灯默认口径中心点命中"
+        )
+        try expectTrue(
+            !AnnotationEditorGeometry.hitTestBody(at: spotlightCenter, for: spotlight, solidShapesBorderOnly: true),
+            "大聚光灯 borderOnly 中心点穿透"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 100, y: 160), for: spotlight, solidShapesBorderOnly: true),
+            "大聚光灯 borderOnly 左边框命中"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 300, y: 160), for: spotlight, solidShapesBorderOnly: true),
+            "大聚光灯 borderOnly 右边框命中"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 200, y: 100), for: spotlight, solidShapesBorderOnly: true),
+            "大聚光灯 borderOnly 上边框命中"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 200, y: 220), for: spotlight, solidShapesBorderOnly: true),
+            "大聚光灯 borderOnly 下边框命中"
+        )
+
+        // 2. 大尺寸马赛克 (160×100)：中心点默认命中、borderOnly 穿透，四边均命中
+        let mosaic = make(.mosaic(CGRect(x: 50, y: 50, width: 160, height: 100)), strokeWidth: 2)
+        let mosaicCenter = CGPoint(x: 130, y: 100)
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: mosaicCenter, for: mosaic, solidShapesBorderOnly: false),
+            "大马赛克默认口径中心点命中"
+        )
+        try expectTrue(
+            !AnnotationEditorGeometry.hitTestBody(at: mosaicCenter, for: mosaic, solidShapesBorderOnly: true),
+            "大马赛克 borderOnly 中心点穿透"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 50, y: 100), for: mosaic, solidShapesBorderOnly: true),
+            "大马赛克 borderOnly 左边框命中"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 210, y: 100), for: mosaic, solidShapesBorderOnly: true),
+            "大马赛克 borderOnly 右边框命中"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 130, y: 50), for: mosaic, solidShapesBorderOnly: true),
+            "大马赛克 borderOnly 上边框命中"
+        )
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 130, y: 150), for: mosaic, solidShapesBorderOnly: true),
+            "大马赛克 borderOnly 下边框命中"
+        )
+
+        // 3. 小尺寸马赛克 (48×14，典型单行自动脱敏块)：borderOnly 下内缩塌陷保护，中心点仍可命中
+        let tinyMosaic = make(.mosaic(CGRect(x: 400, y: 400, width: 48, height: 14)), strokeWidth: 2)
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 424, y: 407), for: tinyMosaic, solidShapesBorderOnly: true),
+            "小马赛克 borderOnly 内缩塌陷后中心点仍命中"
+        )
+        try expectTrue(
+            !AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 424, y: 430), for: tinyMosaic, solidShapesBorderOnly: true),
+            "小马赛克 borderOnly 远处不命中"
+        )
+
+        // 4. 叠放场景：大聚光灯上方叠放一条箭头
+        let arrow = make(.arrow(from: CGPoint(x: 140, y: 180), to: CGPoint(x: 260, y: 180)), strokeWidth: 3)
+        let stack = [spotlight, arrow]
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 200, y: 130), in: stack, solidShapesBorderOnly: true) == nil,
+            "borderOnly 下点在聚光灯亮区空白处返回 nil（可自由叠画新图）"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 200, y: 180), in: stack, solidShapesBorderOnly: true),
+            1,
+            "borderOnly 下点在箭头线上命中箭头下标"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 100, y: 160), in: stack, solidShapesBorderOnly: true),
+            0,
+            "borderOnly 下点在聚光灯边框上命中聚光灯下标"
+        )
+    }
+
+    // MARK: - 场景 22：标尺（.ruler）几何、手柄、拖拽、缩放、撤销与读数格式化
+
+    @MainActor
+    static func test22RulerGeometryAndLabel() throws {
+        print("[TestAnnotationEditing] 场景22: .ruler 几何编辑、Store 撤销与 formattedRulerLabel")
+
+        let ruler = make(
+            .ruler(from: CGPoint(x: 100, y: 200), to: CGPoint(x: 124, y: 200)),
+            strokeWidth: 2,
+            rulerShowPixels: false
+        )
+
+        // 1. 包围盒（含反向拖拽归一）
+        try expectRect(
+            AnnotationEditorGeometry.boundingRect(for: ruler, textSize: nil),
+            CGRect(x: 100, y: 200, width: 24, height: 0),
+            "水平标尺包围盒"
+        )
+        let reversedRuler = make(.ruler(from: CGPoint(x: 300, y: 240), to: CGPoint(x: 200, y: 140)))
+        try expectRect(
+            AnnotationEditorGeometry.boundingRect(for: reversedRuler, textSize: nil),
+            CGRect(x: 200, y: 140, width: 100, height: 100),
+            "反向标尺包围盒归一"
+        )
+
+        // 2. 双端点手柄布局与命中
+        let handles = AnnotationEditorGeometry.handles(for: ruler)
+        try expectEqual(handles.map(\.handle), [.start, .end], "标尺双端点手柄")
+        try expectEqual(handles.map(\.point), [CGPoint(x: 100, y: 200), CGPoint(x: 124, y: 200)], "标尺手柄坐标")
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestHandle(at: CGPoint(x: 102, y: 202), for: ruler),
+            .start,
+            "命中标尺起点手柄"
+        )
+        try expectEqual(
+            AnnotationEditorGeometry.hitTestHandle(at: CGPoint(x: 125, y: 199), for: ruler),
+            .end,
+            "命中标尺终点手柄"
+        )
+
+        // 3. 本体线段命中（含 >= 10pt 容差）
+        try expectTrue(
+            AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 112, y: 209), for: ruler),
+            "标尺 9pt 偏移仍在 10pt 容差内命中"
+        )
+        try expectTrue(
+            !AnnotationEditorGeometry.hitTestBody(at: CGPoint(x: 112, y: 220), for: ruler),
+            "标尺 20pt 偏移不命中"
+        )
+
+        // 4. .start / .end / .body 拖拽变换
+        let movedStart = AnnotationEditorGeometry.transformed(
+            ruler, handle: .start, delta: CGSize(width: -10, height: 5)
+        )
+        try expectEqual(
+            movedStart.shape,
+            .ruler(from: CGPoint(x: 90, y: 205), to: CGPoint(x: 124, y: 200)),
+            "标尺拖动起点"
+        )
+        let movedEnd = AnnotationEditorGeometry.transformed(
+            ruler, handle: .end, delta: CGSize(width: 16, height: 0)
+        )
+        try expectEqual(
+            movedEnd.shape,
+            .ruler(from: CGPoint(x: 100, y: 200), to: CGPoint(x: 140, y: 200)),
+            "标尺拖动终点"
+        )
+        let movedBody = AnnotationEditorGeometry.transformed(
+            ruler, handle: .body, delta: CGSize(width: 10, height: -20)
+        )
+        try expectEqual(
+            movedBody.shape,
+            .ruler(from: CGPoint(x: 110, y: 180), to: CGPoint(x: 134, y: 180)),
+            "标尺整体平移"
+        )
+
+        // 5. offsetBy / scaled / approximateBoundingRect
+        let pxRuler = make(
+            .ruler(from: CGPoint(x: 10, y: 20), to: CGPoint(x: 40, y: 60)),
+            rulerShowPixels: true
+        )
+        let shifted = pxRuler.offsetBy(dx: 5, dy: -5)
+        try expectEqual(shifted.shape, .ruler(from: CGPoint(x: 15, y: 15), to: CGPoint(x: 45, y: 55)), "标尺 offsetBy")
+        try expectTrue(shifted.rulerShowPixels, "标尺 offsetBy 保留 rulerShowPixels")
+        let scaled = pxRuler.scaled(by: 2)
+        try expectEqual(scaled.shape, .ruler(from: CGPoint(x: 20, y: 40), to: CGPoint(x: 80, y: 120)), "标尺 scaled")
+        try expectTrue(scaled.rulerShowPixels, "标尺 scaled 保留 rulerShowPixels")
+        try expectRect(
+            pxRuler.approximateBoundingRect(),
+            CGRect(x: 10, y: 20, width: 30, height: 40),
+            "标尺 approximateBoundingRect"
+        )
+
+        // 6. AnnotationStore 预览 + 单步撤销/重做
+        let store = AnnotationStore()
+        store.add(ruler)
+        let snapshot = store.annotations
+        store.previewReplace(at: 0, with: movedEnd)
+        store.commitMutation(previousAnnotations: snapshot)
+        try expectEqual(
+            store.annotations[0].shape,
+            .ruler(from: CGPoint(x: 100, y: 200), to: CGPoint(x: 140, y: 200)),
+            "Store 提交标尺终点拖拽"
+        )
+        store.undo()
+        try expectEqual(store.annotations[0].shape, ruler.shape, "Store undo 恢复标尺")
+        store.redo()
+        try expectEqual(store.annotations[0].shape, movedEnd.shape, "Store redo 重做标尺")
+
+        // 7. formattedRulerLabel（pt 与 px）
+        try expectEqual(
+            AnnotationModel.formattedRulerLabel(
+                from: CGPoint(x: 360, y: 200),
+                to: CGPoint(x: 384, y: 200),
+                scale: 2.0,
+                showPixels: false
+            ),
+            "24pt",
+            "标尺 pt 读数"
+        )
+        try expectEqual(
+            AnnotationModel.formattedRulerLabel(
+                from: CGPoint(x: 360, y: 200),
+                to: CGPoint(x: 384, y: 200),
+                scale: 2.0,
+                showPixels: true
+            ),
+            "48px",
+            "标尺 Retina 2x px 读数"
+        )
+        try expectEqual(
+            AnnotationModel.formattedRulerLabel(
+                from: CGPoint(x: 10, y: 10),
+                to: CGPoint(x: 10, y: 10),
+                scale: 0.5,
+                showPixels: true
+            ),
+            "1px",
+            "标尺零长度保底 1px"
+        )
+    }
+
+    // MARK: - 场景 23：标尺 Codable 往返与旧版 annotations.json 向后兼容
+
+    static func test23RulerCodableBackwardCompatibility() throws {
+        print("[TestAnnotationEditing] 场景23: 旧版 annotations.json 兼容与 .ruler Codable 往返")
+
+        // 1. 构造完整新版 .ruler + 其它标注，验证编码解码 1:1 往返
+        let rulerPt = make(.ruler(from: CGPoint(x: 10, y: 20), to: CGPoint(x: 110, y: 20)), rulerShowPixels: false)
+        let rulerPx = make(.ruler(from: CGPoint(x: 50, y: 80), to: CGPoint(x: 50, y: 160)), rulerShowPixels: true)
+        let list = [rulerPt, rulerPx]
+        let listData = try JSONEncoder().encode(list)
+        let decodedList = try JSONDecoder().decode([AnnotationModel].self, from: listData)
+        try expectEqual(decodedList, list, "新版 .ruler 数组 Codable 往返一致")
+
+        // 2. 模拟旧版 annotations.json（无 rulerShowPixels、无 .ruler）
+        let legacyRect = AnnotationModel(
+            shape: .rect(CGRect(x: 12, y: 24, width: 120, height: 60)),
+            colorIndex: 1,
+            strokeWidth: 3
+        )
+        let legacyEncoded = try JSONEncoder().encode([legacyRect])
+        guard var rawArray = try JSONSerialization.jsonObject(with: legacyEncoded) as? [[String: Any]],
+              var firstObj = rawArray.first else {
+            throw Failure.message("旧版 JSON 构造失败")
+        }
+        firstObj.removeValue(forKey: "rulerShowPixels")
+        firstObj.removeValue(forKey: "redactStyle")
+        firstObj.removeValue(forKey: "spotlightCornerStyle")
+        firstObj.removeValue(forKey: "spotlightDimOpacity")
+        rawArray[0] = firstObj
+        let legacyData = try JSONSerialization.data(withJSONObject: rawArray)
+
+        let decodedLegacy = try JSONDecoder().decode([AnnotationModel].self, from: legacyData)
+        try expectEqual(decodedLegacy.count, 1, "旧版 annotations.json 成功解码 1 条")
+        try expectTrue(!decodedLegacy[0].rulerShowPixels, "旧版存档缺失 rulerShowPixels 默认回落 false")
+        try expectEqual(decodedLegacy[0].shape, legacyRect.shape, "旧版几何无损还原")
+    }
+
+    // MARK: - 场景 24：AnnotationManifestFormatter 结构化语义清单与 480 字符硬控
+
+    static func test24AnnotationManifestFormatter() throws {
+        print("[TestAnnotationEditing] 场景24: AnnotationManifestFormatter 聚类与长度硬控")
+
+        let canvas = CGSize(width: 1440, height: 900)
+
+        // 1. 空标注返回 nil
+        try expectTrue(
+            AnnotationManifestFormatter.format(
+                annotations: [],
+                canvasSize: canvas,
+                sourceApp: "Chrome",
+                windowTitle: "localhost:3000"
+            ) == nil,
+            "空标注返回 nil"
+        )
+
+        // 2. 序号 + 矩形 + 文字 + 箭头 + 标尺 + 马赛克空间聚类合并
+        let seq1 = make(.sequence(anchor: CGPoint(x: 108, y: 52)), index: 1)
+        let rect1 = make(.rect(CGRect(x: 120, y: 48, width: 240, height: 44)))
+        let text1 = make(.text(anchor: CGPoint(x: 128, y: 110)), text: "右侧 padding 偏大")
+
+        let seq2 = make(.sequence(anchor: CGPoint(x: 690, y: 126)), index: 2)
+        let arrow2 = make(.arrow(from: CGPoint(x: 620, y: 170), to: CGPoint(x: 680, y: 120)))
+        let text2 = make(.text(anchor: CGPoint(x: 625, y: 185)), text: "移除按钮")
+
+        let standaloneRuler = make(
+            .ruler(from: CGPoint(x: 360, y: 500), to: CGPoint(x: 384, y: 500)),
+            rulerShowPixels: false
+        )
+        let mosaic1 = make(.mosaic(CGRect(x: 900, y: 700, width: 120, height: 40)))
+        let mosaic2 = make(.mosaic(CGRect(x: 900, y: 760, width: 100, height: 32)))
+
+        let manifest = AnnotationManifestFormatter.format(
+            annotations: [seq2, arrow2, text2, seq1, rect1, text1, standaloneRuler, mosaic1, mosaic2],
+            canvasSize: canvas,
+            sourceApp: "Chrome",
+            windowTitle: "localhost:3000",
+            scale: 2.0
+        )
+        guard let manifest else {
+            throw Failure.message("有效标注不应返回 nil")
+        }
+        try expectTrue(manifest.contains("[来源: Chrome · localhost:3000 · 1440×900]"), "包含来源上下文头")
+        try expectTrue(manifest.contains("#1 [矩形 (120,48 240×44)]：\"右侧 padding 偏大\""), "序号 #1 聚合并升序排前")
+        try expectTrue(manifest.contains("#2 [箭头 -> (680,120)]：\"移除按钮\""), "序号 #2 聚类箭头与文字")
+        try expectTrue(manifest.contains("[标尺 24pt]：(360,500 → 384,500)"), "独立标尺格式正确")
+        try expectTrue(manifest.contains("[已打码脱敏 2 处]"), "马赛克合并为 1 条脱敏汇总")
+        try expectTrue(manifest.count <= AnnotationManifestFormatter.maxCharacters, "常规清单不超过 480 字符")
+
+        // 3. 大量标注（25 条）严格 <= 480 字符，并带收尾提示
+        var dense: [AnnotationModel] = []
+        for i in 0..<25 {
+            let y = CGFloat(40 + i * 32)
+            dense.append(make(.rect(CGRect(x: 80, y: y, width: 320, height: 28))))
+        }
+        let denseManifest = AnnotationManifestFormatter.format(
+            annotations: dense,
+            canvasSize: canvas,
+            sourceApp: "Safari",
+            windowTitle: "Dashboard"
+        )
+        guard let denseManifest else {
+            throw Failure.message("25 条标注清单不应返回 nil")
+        }
+        try expectTrue(
+            denseManifest.count <= AnnotationManifestFormatter.maxCharacters,
+            "25 条标注输出严格 <= 480 字符（实际 \(denseManifest.count)）"
+        )
+        try expectTrue(denseManifest.contains("… 另有 "), "超限清单包含优雅截断尾注")
+        try expectTrue(denseManifest.contains("处标注"), "超限清单尾注格式完整")
+    }
+
     // MARK: - 工具
 
     enum Failure: Error {
@@ -1021,7 +1525,8 @@ struct TestAnnotationEditingMain {
         colorIndex: Int = 0,
         redactStyle: AnnotationModel.RedactStyle = .pixelate,
         spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded,
-        spotlightDimOpacity: CGFloat = 0.55
+        spotlightDimOpacity: CGFloat = 0.55,
+        rulerShowPixels: Bool = false
     ) -> AnnotationModel {
         AnnotationModel(
             shape: shape,
@@ -1032,7 +1537,8 @@ struct TestAnnotationEditingMain {
             fontSize: fontSize,
             redactStyle: redactStyle,
             spotlightCornerStyle: spotlightCornerStyle,
-            spotlightDimOpacity: spotlightDimOpacity
+            spotlightDimOpacity: spotlightDimOpacity,
+            rulerShowPixels: rulerShowPixels
         )
     }
 

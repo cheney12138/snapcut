@@ -88,6 +88,8 @@ final class ToolbarPanel: NSPanel {
     /// - `commit == false`：滑杆拖动中的预览帧（不压撤销栈）
     /// - `commit == true`：颜色点选 / 滑杆松手，整段拖动只占一步撤销
     var onStyleChange: ((_ colorIndex: Int?, _ strokeWidth: CGFloat?, _ commit: Bool) -> Void)?
+    /// 选中 `.text` 标注时修改字号（12 / 14 / 17 / 21）
+    var onFontSizeChange: ((Int) -> Void)?
 
     /// 打码风格（像素 / 模糊）切换：既影响下一个新画的马赛克，也原地改选中的马赛克标注
     var onRedactStyleChange: ((AnnotationModel.RedactStyle) -> Void)?
@@ -95,11 +97,23 @@ final class ToolbarPanel: NSPanel {
     var onSpotlightCornerChange: ((AnnotationModel.SpotlightCornerStyle) -> Void)?
     /// 聚光灯压暗浓度（`commit == false` 为滑杆拖动中的预览帧）
     var onSpotlightDimChange: ((CGFloat, Bool) -> Void)?
+    /// 复刻当前选中的已有标注（⌘D 同源逻辑）
+    var onDuplicateSelected: (() -> Void)?
+    /// 删除当前选中的已有标注（⌫ 同源逻辑）
+    var onDeleteSelected: (() -> Void)?
+    /// 动态返回「发给 AI」按钮悬停文案（如 `"发给 Herdr (路径) · ⌘↵（右键切目标）"`）
+    var aiTargetTooltipProvider: (() -> String)?
+    /// 右键点击 `→ AI` 按钮或快捷键 `⌥⌘↵` 时触发，传入锚点视图供外部弹出宿主切换选单
+    var onSendToAIContextMenu: ((NSView) -> Void)?
 
-    /// 选中已有标注的样式上下文：供二级浮岛按「选中标注自身」呈献马赛克 / 聚光灯选项
+    /// 选中已有标注的样式上下文：供二级浮岛按「选中标注自身」呈献颜色 / 线宽 / 字号 / 马赛克 / 聚光灯选项
     struct SelectionStyleContext {
+        var isText = false
         var isMosaic = false
         var isSpotlight = false
+        var colorIndex: Int?
+        var strokeWidth: CGFloat?
+        var textFontSize: Int?
         var redactStyle: AnnotationModel.RedactStyle = .pixelate
         var spotlightCornerStyle: AnnotationModel.SpotlightCornerStyle = .rounded
         var spotlightDimOpacity: CGFloat = 0.55
@@ -110,13 +124,25 @@ final class ToolbarPanel: NSPanel {
     /// 由 OverlayController 在选中态变化时同步（nil = 没选中任何标注）
     var selectedStyle: SelectionStyleContext?
 
+    /// 当前选中标注的全局包框（用于属性/操作浮条就近定位；nil = 贴主工具栏排布）
+    var selectedAnnotationGlobalRect: CGRect?
+
     /// 编辑画布是否有「已选中标注」：为真时即使当前是 `.none`（选择/移动态）也浮出属性胶囊，
     /// 否则选中一条线想改颜色/线宽就没有任何入口
     var annotationSelectionActive = false
 
+    /// 由 OverlayController 同步当前像素测距模式开关态
+    var isRulerModeActive: Bool = false {
+        didSet {
+            moreButton?.setSelected(backdropStyle.enabled || isRulerModeActive)
+        }
+    }
+
     enum Action {
-        case undo, redo, toggleVisibility, done, save, cancel, ocr, pin, scroll, autoRedact, toggleBackdrop
+        case undo, redo, toggleVisibility, done, save, cancel, ocr, translate, pin, scroll, autoRedact, toggleBackdrop
+        case toggleRuler
         case record, recordGIF
+        case sendToAI
     }
 
     struct Capabilities {
@@ -137,6 +163,7 @@ final class ToolbarPanel: NSPanel {
     private var redoButton: TBIconButton!
     private var scrollButton: TBIconButton!
     private var recordButton: TBIconButton!
+    private var sendToAIButton: TBIconButton!
     private var moreButton: TBIconButton!
     private var tooltip: ToolbarTooltipWindow?
     /// 工具上下文属性胶囊（选中任意标注工具时在主栏上方/下方自动展开对应属性）
@@ -205,11 +232,15 @@ final class ToolbarPanel: NSPanel {
         ignoresMouseEvents = false
         alphaValue = 1
         annotationSelectionActive = false
+        isRulerModeActive = false
         selectedStyle = nil
+        selectedAnnotationGlobalRect = nil
         lastSelectedTool = session.currentTool
         backdropStyle = BackdropStyle()
         scrollButton?.isHidden = !capabilities.supportsScroll
         recordButton?.isHidden = !capabilities.supportsRecording
+        let showAIButton = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig.showToolbarButton ?? true
+        sendToAIButton?.isHidden = !showAIButton
         moreButton?.setSelected(false)
         smartAttributePill?.hide(immediate: true)
         smartBackdropPill?.hide(immediate: true)
@@ -388,8 +419,25 @@ final class ToolbarPanel: NSPanel {
 
         stack.addArrangedSubview(makeSeparator())
 
-        // 4) 主按钮「复制」（32×32 纯图标 accent 实心键，唯一彩色 accent；tooltip 保留）
+        // 4) 发给 AI（紧靠主按钮「复制」左侧）+ 主按钮「复制」（32×32 纯图标 accent 实心键，唯一彩色 accent；tooltip 保留）
         //    + 保存 + 取消（同构，无彩）
+        let sendAI = TBIconButton(icon: .sendToAI, fallback: "AI")
+        sendAI.tag = 210
+        sendAI.target = self
+        sendAI.action = #selector(actionTapped(_:))
+        sendAI.onHover = { [weak self, weak sendAI] inside in
+            guard let self, let sendAI else { return }
+            let tip = self.aiTargetTooltipProvider?() ?? "发给 AI \(Self.hotkeyTip("sendToAI"))（右键切目标）"
+            self.handleHover(inside, button: sendAI, text: tip)
+        }
+        sendAI.onRightClick = { [weak self, weak sendAI] _ in
+            guard let self, let sendAI else { return }
+            self.tooltip?.hide()
+            self.onSendToAIContextMenu?(sendAI)
+        }
+        sendToAIButton = sendAI
+        stack.addArrangedSubview(sendAI)
+
         let copy = TBPrimaryButton(icon: .copy)
         copy.tag = 201
         copy.target = self
@@ -521,6 +569,7 @@ final class ToolbarPanel: NSPanel {
     override func orderOut(_ sender: Any?) {
         resetCanvasDrawingInteractionState()
         anchorSelectionGlobal = nil
+        selectedAnnotationGlobalRect = nil
         tooltip?.hide()
         smartAttributePill?.hide(immediate: true)
         smartBackdropPill?.hide(immediate: true)
@@ -806,7 +855,7 @@ final class ToolbarPanel: NSPanel {
             }
             indicators.updateToolPill(to: toolFrame, animated: animated)
         }
-        moreButton?.setSelected(backdropStyle.enabled)
+        moreButton?.setSelected(backdropStyle.enabled || isRulerModeActive)
         syncSmartAttributePill(animated: animated)
         syncSmartBackdropPill(animated: animated)
     }
@@ -818,8 +867,9 @@ final class ToolbarPanel: NSPanel {
     /// 粗细 / 强度滑杆悬停文案：马赛克按当前风格显示块大小或模糊半径
     private func strokeHoverText(for width: CGFloat) -> String {
         guard let session else { return String(format: "线宽 %.1f pt", width) }
-        let isMosaicContext = session.currentTool == .mosaic
-            || (session.currentTool == .none && (selectedStyle?.isMosaic ?? false))
+        let isMosaicContext = annotationSelectionActive
+            ? (selectedStyle?.isMosaic ?? false)
+            : (session.currentTool == .mosaic)
         guard isMosaicContext else { return String(format: "线宽 %.1f pt", width) }
         let style = (selectedStyle?.isMosaic == true ? selectedStyle?.redactStyle : nil)
             ?? session.redactStyle
@@ -835,7 +885,7 @@ final class ToolbarPanel: NSPanel {
     func updateBackdropStyle(_ style: BackdropStyle) {
         let wasEnabled = backdropStyle.enabled
         backdropStyle = style
-        moreButton?.setSelected(style.enabled)
+        moreButton?.setSelected(style.enabled || isRulerModeActive)
         if isVisible && style.enabled && !wasEnabled {
             moreButton?.playSelectPop()
         }
@@ -843,8 +893,8 @@ final class ToolbarPanel: NSPanel {
         syncSmartBackdropPill(animated: true)
     }
 
-    /// 方案 B：仅当选中具体标注工具时，在工具图标上方/下方自动浮出对应属性胶囊
-    /// （额外：选中已有标注时，`.none` 选择态也浮出「颜色 + 线宽」样式胶囊）
+    /// 方案 B：选中具体标注工具时在主栏上方/下方自动展开对应属性胶囊；
+    /// 选中任意已有标注时（全工具态通用）就近弹出该标注自身跨类型样式胶囊
     private func syncSmartAttributePill(animated: Bool) {
         guard isVisible,
               let session,
@@ -853,7 +903,7 @@ final class ToolbarPanel: NSPanel {
             smartAttributePill?.hide(immediate: !animated)
             return
         }
-        let styleMode = session.currentTool == .none && annotationSelectionActive
+        let styleMode = annotationSelectionActive
         let anchorBtn = toolButtons[session.currentTool]
         guard styleMode || (session.currentTool != .none && anchorBtn != nil) else {
             smartAttributePill?.hide(immediate: !animated)
@@ -871,7 +921,9 @@ final class ToolbarPanel: NSPanel {
                 },
                 onStrokeChange: { [weak self] width, sender in
                     guard let self else { return }
-                    self.session?.strokeWidth = width
+                    if !(self.annotationSelectionActive && (self.selectedStyle?.isMosaic == true)) {
+                        self.session?.strokeWidth = width
+                    }
                     // 拖动中的逐帧预览：只套样式不压栈（松手 onStrokeCommit 时整段算一步）
                     self.onStyleChange?(nil, width, false)
                     self.handlePillHover(view: sender, text: self.strokeHoverText(for: width))
@@ -884,6 +936,7 @@ final class ToolbarPanel: NSPanel {
                 onFontSizeSelect: { [weak self] size in
                     guard let self else { return }
                     self.session?.textFontSize = size
+                    self.onFontSizeChange?(size)
                     self.refreshSelectionState(animated: true)
                     self.onToolChange()
                     Log.event(.editor, "editor.text.fontSize", ["size": "\(size)"])
@@ -913,6 +966,12 @@ final class ToolbarPanel: NSPanel {
                         self.handlePillHover(view: sender, text: "压暗 \(Int((value * 100).rounded()))%")
                     }
                 },
+                onDuplicate: { [weak self] in
+                    self?.onDuplicateSelected?()
+                },
+                onDelete: { [weak self] in
+                    self?.onDeleteSelected?()
+                },
                 onHoverTip: { [weak self] view, text in
                     self?.handlePillHover(view: view, text: text)
                 }
@@ -921,18 +980,25 @@ final class ToolbarPanel: NSPanel {
             return p
         }()
         pill.appearance = appearance
-        // 选中已有标注时，浮岛按「选中标注自身」呈现（如选中的是模糊马赛克 / 圆角聚光灯）
+        // 选中已有标注时，浮岛按「选中标注自身」呈现跨类型选项（普通形状 / 文字 / 马赛克 / 聚光灯）
         let selection = styleMode ? selectedStyle : nil
-        let mosaicContext = session.currentTool == .mosaic || (styleMode && (selection?.isMosaic ?? false))
-        let spotlightContext = session.currentTool == .spotlight || (styleMode && (selection?.isSpotlight ?? false))
+        let textContext = styleMode ? (selection?.isText ?? false) : (session.currentTool == .text)
+        let mosaicContext = styleMode ? (selection?.isMosaic ?? false) : (session.currentTool == .mosaic)
+        let spotlightContext = styleMode ? (selection?.isSpotlight ?? false) : (session.currentTool == .spotlight)
+        let effectiveColorIndex = styleMode ? (selection?.colorIndex ?? session.colorIndex) : session.colorIndex
+        let effectiveStrokeWidth = styleMode
+            ? (selection?.strokeWidth ?? selection?.mosaicStrokeWidth ?? session.strokeWidth)
+            : session.strokeWidth
+        let effectiveFontSize = styleMode ? (selection?.textFontSize ?? session.textFontSize) : session.textFontSize
         let usesSelectionStyle = styleMode && (selection?.isMosaic == true || selection?.isSpotlight == true)
         pill.sync(
             tool: session.currentTool,
-            colorIndex: session.colorIndex,
-            strokeWidth: styleMode ? (selection?.mosaicStrokeWidth ?? session.strokeWidth) : session.strokeWidth,
-            textFontSize: session.textFontSize,
+            colorIndex: effectiveColorIndex,
+            strokeWidth: effectiveStrokeWidth,
+            textFontSize: effectiveFontSize,
             animated: animated,
             styleMode: styleMode,
+            textContext: textContext,
             mosaicContext: mosaicContext,
             spotlightContext: spotlightContext,
             redactStyle: usesSelectionStyle ? (selection?.redactStyle ?? session.redactStyle) : session.redactStyle,
@@ -944,15 +1010,6 @@ final class ToolbarPanel: NSPanel {
                 : session.spotlightDimOpacity
         )
         let barGlobal = plannedBarFrameGlobal ?? visibleBarFrameGlobal
-        // 样式模式没有「当前工具按钮」：锚在工具栏水平中心，胶囊自然浮在工具栏正上方
-        let anchorGlobal: CGRect
-        if styleMode {
-            anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
-        } else if let anchorBtn {
-            anchorGlobal = convertToScreen(anchorBtn.convert(anchorBtn.bounds, to: nil))
-        } else {
-            anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
-        }
         let visible = targetScreen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero
         let preferBelow = ToolbarPlacementPolicy.prefersSecondaryBelowBar(
             barRect: barGlobal,
@@ -961,13 +1018,35 @@ final class ToolbarPanel: NSPanel {
             pillHeight: SmartToolAttributePillPanel.pillHeight,
             gap: SmartToolAttributePillPanel.gapFromBar
         )
-        pill.show(
-            anchoredTo: anchorGlobal,
-            barRect: barGlobal,
-            visible: visible,
-            preferBelow: preferBelow,
-            animated: animated
-        )
+        if styleMode,
+           let annotGlobal = selectedAnnotationGlobalRect,
+           !annotGlobal.isNull,
+           !annotGlobal.isEmpty {
+            pill.showNearAnnotation(
+                rectGlobal: annotGlobal,
+                barRect: barGlobal,
+                visible: visible,
+                preferBelow: preferBelow,
+                animated: animated
+            )
+        } else {
+            // 样式模式无具体坐标时兜底锚在工具栏水平中心；绘制态锚在当前工具按钮
+            let anchorGlobal: CGRect
+            if styleMode {
+                anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
+            } else if let anchorBtn {
+                anchorGlobal = convertToScreen(anchorBtn.convert(anchorBtn.bounds, to: nil))
+            } else {
+                anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
+            }
+            pill.show(
+                anchoredTo: anchorGlobal,
+                barRect: barGlobal,
+                visible: visible,
+                preferBelow: preferBelow,
+                animated: animated
+            )
+        }
     }
 
     /// 仅在 `backdropStyle.enabled == true` 且工具栏可见时，在主工具栏外侧（避让 SmartToolAttributePillPanel）展开微调胶囊
@@ -1144,6 +1223,28 @@ final class ToolbarPanel: NSPanel {
         Log.event(.editor, "toolbar.visibility", ["state": hidden ? "hidden" : "visible"])
     }
 
+    /// 弹出「发给 AI」宿主切换选单（供 `⌥⌘↵` 快捷键调用，即使按钮隐藏也可锚定到更多按钮）
+    func presentAIContextMenu() {
+        tooltip?.hide()
+        let anchor: NSView? = (sendToAIButton?.isHidden == false ? sendToAIButton : nil) ?? moreButton
+        if let anchor {
+            onSendToAIContextMenu?(anchor)
+        }
+    }
+
+    /// 动态刷新「发给 AI」按钮显隐并重算工具栏宽度（设置切换后立即生效）
+    func refreshAIVisibility() {
+        let showAIButton = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig.showToolbarButton ?? true
+        sendToAIButton?.isHidden = !showAIButton
+        if let root = panelRoot {
+            let m = TBStyle.shadowMargin
+            root.layoutSubtreeIfNeeded()
+            let fitting = root.fittingSize
+            setContentSize(NSSize(width: fitting.width + m * 2, height: fitting.height + m * 2))
+            applyPanelShadowPaths()
+        }
+    }
+
     // MARK: - 悬停提示
 
     private func handleHover(_ inside: Bool, button: NSView?, text: String) {
@@ -1217,6 +1318,7 @@ final class ToolbarPanel: NSPanel {
         case 207: onAction(.toggleBackdrop)
         case 208: toggleMoreMenu()
         case 209: onAction(.record)
+        case 210: onAction(.sendToAI)
         default: break
         }
     }
@@ -1233,8 +1335,14 @@ final class ToolbarPanel: NSPanel {
                 onToggleBackdrop: { [weak self] in
                     self?.onAction(.toggleBackdrop)
                 },
+                onToggleRuler: { [weak self] in
+                    self?.onAction(.toggleRuler)
+                },
                 onOCR: { [weak self] in
                     self?.onAction(.ocr)
+                },
+                onTranslate: { [weak self] in
+                    self?.onAction(.translate)
                 },
                 onToggleVisibility: { [weak self] in
                     self?.onAction(.toggleVisibility)
@@ -1255,6 +1363,7 @@ final class ToolbarPanel: NSPanel {
         let ocrTip = HotkeySpec.compactDisplay(ocrCombo)
         panel.updateState(
             backdropEnabled: backdropStyle.enabled,
+            rulerActive: isRulerModeActive,
             ocrShortcut: ocrTip,
             hideShortcut: toggleTip,
             gifShortcut: gifTip,
@@ -1306,6 +1415,7 @@ final class ToolbarPanel: NSPanel {
 @MainActor
 class TBIconButton: NSButton {
     var onHover: ((Bool) -> Void)?
+    var onRightClick: ((NSEvent) -> Void)?
     private var trackingArea: NSTrackingArea?
     var isHot = false
     /// 固定宽约束（粗细档要改成 26）
@@ -1415,6 +1525,14 @@ class TBIconButton: NSButton {
         TactilePress.animate(view: self, pressed: true)
         super.mouseDown(with: event)
         TactilePress.animate(view: self, pressed: false)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if isEnabled, let onRightClick {
+            onRightClick(event)
+        } else {
+            super.rightMouseDown(with: event)
+        }
     }
 
     /// 换图标（眼睛显隐态用，保持与 SF Symbols 光学字号/Hierarchical 质感一致）
@@ -2677,6 +2795,8 @@ private final class SmartToolAttributePillPanel: NSPanel {
     private let onRedactStyleSelect: (AnnotationModel.RedactStyle) -> Void
     private let onSpotlightCornerSelect: (AnnotationModel.SpotlightCornerStyle) -> Void
     private let onSpotlightDimChange: (CGFloat, Bool, NSView) -> Void
+    private let onDuplicate: () -> Void
+    private let onDelete: () -> Void
     private let onHoverTip: (NSView?, String?) -> Void
 
     private let glassSurface: DesignTokens.Mat.LiquidGlassSurface
@@ -2706,6 +2826,17 @@ private final class SmartToolAttributePillPanel: NSPanel {
     private let spotlightSeparator = TBHairlineView()
     /// 压暗浓度滑杆（量程 0.30–0.80，quantum 0.01 = 1% 步进）
     private let dimSlider = TBStrokeSlider(minWidth: 0.30, maxWidth: 0.80, compactForPill: true, quantum: 0.01)
+    private let duplicateSeparator = TBHairlineView()
+    private let duplicateButton = BackdropOptionPillButton(
+        title: "复刻",
+        symbolName: "plus.square.on.square",
+        monospacedDigits: false
+    )
+    private let deleteButton = BackdropOptionPillButton(
+        title: "",
+        symbolName: "trash",
+        monospacedDigits: false
+    )
 
     private var currentColorIndex = 0
     private var currentRedactStyle: AnnotationModel.RedactStyle = .pixelate
@@ -2732,6 +2863,8 @@ private final class SmartToolAttributePillPanel: NSPanel {
         onRedactStyleSelect: @escaping (AnnotationModel.RedactStyle) -> Void,
         onSpotlightCornerSelect: @escaping (AnnotationModel.SpotlightCornerStyle) -> Void,
         onSpotlightDimChange: @escaping (CGFloat, Bool, NSView) -> Void,
+        onDuplicate: @escaping () -> Void,
+        onDelete: @escaping () -> Void,
         onHoverTip: @escaping (NSView?, String?) -> Void
     ) {
         self.onColorSelect = onColorSelect
@@ -2742,6 +2875,8 @@ private final class SmartToolAttributePillPanel: NSPanel {
         self.onRedactStyleSelect = onRedactStyleSelect
         self.onSpotlightCornerSelect = onSpotlightCornerSelect
         self.onSpotlightDimChange = onSpotlightDimChange
+        self.onDuplicate = onDuplicate
+        self.onDelete = onDelete
         self.onHoverTip = onHoverTip
         self.glassSurface = DesignTokens.Mat.fixedLightCrystalBlur(
             cornerRadius: 11,
@@ -2989,6 +3124,28 @@ private final class SmartToolAttributePillPanel: NSPanel {
         }
         contentStack.addArrangedSubview(dimSlider)
 
+        // 7) 选中已有标注时的「复刻」按钮（仅 styleMode == true 显示）
+        duplicateSeparator.translatesAutoresizingMaskIntoConstraints = false
+        duplicateSeparator.widthAnchor.constraint(equalToConstant: 0.5).isActive = true
+        duplicateSeparator.heightAnchor.constraint(equalToConstant: 16).isActive = true
+        contentStack.addArrangedSubview(duplicateSeparator)
+
+        duplicateButton.target = self
+        duplicateButton.action = #selector(duplicateTapped)
+        duplicateButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            self.onHoverTip(inside ? self.duplicateButton : nil, inside ? "复刻选中标注 (⌘D)" : nil)
+        }
+        contentStack.addArrangedSubview(duplicateButton)
+
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteTapped)
+        deleteButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            self.onHoverTip(inside ? self.deleteButton : nil, inside ? "删除标注 (⌫)" : nil)
+        }
+        contentStack.addArrangedSubview(deleteButton)
+
         contentView = outer
     }
 
@@ -3003,6 +3160,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
         textFontSize: Int,
         animated: Bool,
         styleMode: Bool = false,
+        textContext: Bool = false,
         mosaicContext: Bool = false,
         spotlightContext: Bool = false,
         redactStyle: AnnotationModel.RedactStyle = .pixelate,
@@ -3015,16 +3173,18 @@ private final class SmartToolAttributePillPanel: NSPanel {
         currentMosaicContext = mosaicContext
         currentStrokeValue = strokeWidth
 
-        // 样式模式（选中已有标注、当前是 .none 选择态）：只露「颜色 + 线宽」；
-        // 选中的是马赛克 / 聚光灯时改为呈献对应专属选项
-        let showColors = !spotlightContext && (styleMode || (tool != .none && tool != .mosaic))
-        let showStroke = !spotlightContext
+        // 样式模式（选中已有标注）：按选中标注自身类型自适应露出的控件；
+        // 选中的是文字 / 马赛克 / 聚光灯时改为呈献对应专属选项
+        let showColors = !spotlightContext && !mosaicContext && (styleMode || tool != .none)
+        let showStroke = !spotlightContext && !textContext
             && (styleMode || (tool == .arrow || tool == .rect || tool == .ellipse
                               || tool == .highlight || tool == .sequence || tool == .mosaic))
-        let showFontSize = !styleMode && (tool == .text)
+        let showFontSize = textContext || (!styleMode && tool == .text)
         let showRedact = !styleMode && (tool == .mosaic)
         let showRedactStyle = mosaicContext
         let showSpotlightOptions = spotlightContext
+        let showDuplicate = styleMode
+        let hasLeadingControls = showColors || showStroke || showFontSize || showRedact || showRedactStyle || showSpotlightOptions
 
         colorsGroup.isHidden = !showColors
         strokeSlider.isHidden = !showStroke
@@ -3037,6 +3197,9 @@ private final class SmartToolAttributePillPanel: NSPanel {
         spotlightCornerGroup.isHidden = !showSpotlightOptions
         spotlightSeparator.isHidden = !showSpotlightOptions
         dimSlider.isHidden = !showSpotlightOptions
+        duplicateSeparator.isHidden = !(showDuplicate && hasLeadingControls)
+        duplicateButton.isHidden = !showDuplicate
+        deleteButton.isHidden = !showDuplicate
 
         for (i, btn) in colorButtons.enumerated() {
             let isSel = (i == colorIndex)
@@ -3108,14 +3271,10 @@ private final class SmartToolAttributePillPanel: NSPanel {
     }
 
     func show(anchoredTo buttonRect: CGRect, barRect: CGRect, visible: CGRect, preferBelow: Bool, animated: Bool) {
-        hideToken += 1
-        ignoresMouseEvents = false
         contentView?.layoutSubtreeIfNeeded()
-        let m = Self.shadowMargin
         let pillW = max(120, ceil(max(pillRoot.fittingSize.width, contentStack.fittingSize.width)))
         let pillH = Self.pillHeight
 
-        lastAnchorGlobalX = buttonRect.midX
         var x = buttonRect.midX - pillW / 2
         if barRect.width >= pillW {
             x = max(barRect.minX, min(x, barRect.maxX - pillW))
@@ -3133,14 +3292,76 @@ private final class SmartToolAttributePillPanel: NSPanel {
             visible: visible
         )
         openedBelowBar = placement.openedBelowBar
-        let y = placement.y
-        targetVisiblePillFrame = CGRect(x: x.rounded(), y: y.rounded(), width: pillW, height: pillH)
+        let visibleFrame = CGRect(x: x.rounded(), y: placement.y.rounded(), width: pillW, height: pillH)
+        presentPill(visibleFrame: visibleFrame, anchorGlobalX: buttonRect.midX, animated: animated)
+    }
 
+    /// 选中已有标注时就近浮在标注正上方（躲开虚线框与操控柄），超顶或压到主栏时翻到正下方，两者均不可用时回退贴主工具栏排布
+    func showNearAnnotation(
+        rectGlobal: CGRect,
+        barRect: CGRect,
+        visible: CGRect,
+        preferBelow: Bool = true,
+        animated: Bool
+    ) {
+        contentView?.layoutSubtreeIfNeeded()
+        let pillW = max(120, ceil(max(pillRoot.fittingSize.width, contentStack.fittingSize.width)))
+        let pillH = Self.pillHeight
+        let gap: CGFloat = 12
+        let inset = ToolbarPlacementPolicy.screenInset
+
+        var x = rectGlobal.midX - pillW / 2
+        x = max(visible.minX + inset, min(x, visible.maxX - pillW - inset))
+
+        let safeBarRect = barRect.insetBy(dx: -4, dy: -4)
+        let safeVisible = visible.insetBy(dx: 0, dy: inset)
+
+        let aboveY = rectGlobal.maxY + gap
+        let aboveRect = CGRect(x: x.rounded(), y: aboveY.rounded(), width: pillW, height: pillH)
+        let aboveFits = safeVisible.contains(aboveRect) && !aboveRect.intersects(safeBarRect)
+
+        let belowY = rectGlobal.minY - gap - pillH
+        let belowRect = CGRect(x: x.rounded(), y: belowY.rounded(), width: pillW, height: pillH)
+        let belowFits = safeVisible.contains(belowRect) && !belowRect.intersects(safeBarRect)
+
+        let chosenRect: CGRect
+        if aboveFits {
+            openedBelowBar = false
+            chosenRect = aboveRect
+        } else if belowFits {
+            openedBelowBar = true
+            chosenRect = belowRect
+        } else {
+            let fallbackAnchor = CGRect(x: barRect.midX, y: barRect.maxY, width: 1, height: 1)
+            show(
+                anchoredTo: fallbackAnchor,
+                barRect: barRect,
+                visible: visible,
+                preferBelow: preferBelow,
+                animated: animated
+            )
+            return
+        }
+
+        presentPill(visibleFrame: chosenRect, anchorGlobalX: rectGlobal.midX, animated: animated)
+        Log.event(.editor, "toolbar.attrPill.show", [
+            "mode": "selection",
+            "frame": "\(Int(chosenRect.minX)),\(Int(chosenRect.minY)),\(Int(chosenRect.width)),\(Int(chosenRect.height))",
+        ])
+    }
+
+    private func presentPill(visibleFrame: CGRect, anchorGlobalX: CGFloat, animated: Bool) {
+        hideToken += 1
+        ignoresMouseEvents = false
+        lastAnchorGlobalX = anchorGlobalX
+        targetVisiblePillFrame = visibleFrame
+
+        let m = Self.shadowMargin
         let targetFrame = CGRect(
-            x: (x - m).rounded(),
-            y: (y - m).rounded(),
-            width: pillW + m * 2,
-            height: pillH + m * 2
+            x: (visibleFrame.minX - m).rounded(),
+            y: (visibleFrame.minY - m).rounded(),
+            width: visibleFrame.width + m * 2,
+            height: visibleFrame.height + m * 2
         )
 
         let wasShown = isShown
@@ -3157,7 +3378,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
                 orderFrontRegardless()
                 IslandMotion.expand(
                     motionHost,
-                    anchorGlobalX: buttonRect.midX,
+                    anchorGlobalX: anchorGlobalX,
                     panelFrame: targetFrame,
                     openedBelowBar: openedBelowBar,
                     shadowMargin: m
@@ -3244,6 +3465,14 @@ private final class SmartToolAttributePillPanel: NSPanel {
     @objc private func spotlightCornerTapped(_ sender: NSButton) {
         let style: AnnotationModel.SpotlightCornerStyle = sender.tag == 1 ? .sharp : .rounded
         onSpotlightCornerSelect(style)
+    }
+
+    @objc private func duplicateTapped() {
+        onDuplicate()
+    }
+
+    @objc private func deleteTapped() {
+        onDelete()
     }
 }
 
@@ -3918,7 +4147,7 @@ private final class BackdropOptionPillButton: NSButton {
         layer?.cornerRadius = 12
         if let symbolName {
             image = TBIcon.symbolImage(named: symbolName, pointSize: 11, weight: .medium, hierarchical: true)
-            imagePosition = .imageLeading
+            imagePosition = title.isEmpty ? .imageOnly : .imageLeading
             imageHugsTitle = true
         } else {
             imagePosition = .noImage
@@ -3936,6 +4165,9 @@ private final class BackdropOptionPillButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override var intrinsicContentSize: NSSize {
+        if labelText.isEmpty, image != nil {
+            return NSSize(width: 26, height: 24)
+        }
         let textW = ceil(attributedTitle.size().width)
         let imageW = image.map { ceil($0.size.width) + 2 } ?? 0
         return NSSize(width: max(34, textW + imageW + 14), height: 24)
@@ -4018,7 +4250,7 @@ private final class BackdropOptionPillButton: NSButton {
             let font = monospacedDigits
                 ? NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
                 : NSFont.systemFont(ofSize: 11, weight: .medium)
-            let display = (image != nil) ? " \(labelText)" : labelText
+            let display = (image != nil && !labelText.isEmpty) ? " \(labelText)" : labelText
             attributedTitle = NSAttributedString(string: display, attributes: [
                 .font: font,
                 .foregroundColor: textColor,
@@ -4049,7 +4281,9 @@ private final class SmartMoreMenuPanel: NSPanel {
     private static let cornerRadius: CGFloat = 12
 
     private let onToggleBackdrop: () -> Void
+    private let onToggleRuler: () -> Void
     private let onOCR: () -> Void
+    private let onTranslate: () -> Void
     private let onToggleVisibility: () -> Void
     private let onRecordGIF: () -> Void
 
@@ -4061,7 +4295,9 @@ private final class SmartMoreMenuPanel: NSPanel {
     private let outerShadowView: OuterShadowView
 
     private let backdropRow: MoreMenuItemRowButton
+    private let rulerRow: MoreMenuItemRowButton
     private let ocrRow: MoreMenuItemRowButton
+    private let translateRow: MoreMenuItemRowButton
     private let recordGIFRow: MoreMenuItemRowButton
     private let hideRow: MoreMenuItemRowButton
 
@@ -4081,12 +4317,16 @@ private final class SmartMoreMenuPanel: NSPanel {
 
     init(
         onToggleBackdrop: @escaping () -> Void,
+        onToggleRuler: @escaping () -> Void,
         onOCR: @escaping () -> Void,
+        onTranslate: @escaping () -> Void,
         onToggleVisibility: @escaping () -> Void,
         onRecordGIF: @escaping () -> Void
     ) {
         self.onToggleBackdrop = onToggleBackdrop
+        self.onToggleRuler = onToggleRuler
         self.onOCR = onOCR
+        self.onTranslate = onTranslate
         self.onToggleVisibility = onToggleVisibility
         self.onRecordGIF = onRecordGIF
         self.glassSurface = DesignTokens.Mat.fixedLightCrystalBlur(
@@ -4095,7 +4335,17 @@ private final class SmartMoreMenuPanel: NSPanel {
         )
         self.outerShadowView = OuterShadowView(spec: .pill, margin: Self.shadowMargin, cornerRadius: Self.cornerRadius)
         self.backdropRow = MoreMenuItemRowButton(icon: .backdrop, title: "画框美化", shortcut: "B")
+        self.rulerRow = MoreMenuItemRowButton(
+            iconImage: TBIcon.symbolImage(named: "ruler", pointSize: 12.5, weight: .medium, hierarchical: false),
+            title: "像素测距",
+            shortcut: "⌃"
+        )
         self.ocrRow = MoreMenuItemRowButton(icon: .ocr, title: "取字", shortcut: "O")
+        self.translateRow = MoreMenuItemRowButton(
+            iconImage: TBIcon.symbolImage(named: "translate", pointSize: 12.5, weight: .medium, hierarchical: false),
+            title: "截图翻译",
+            shortcut: "⌘L"
+        )
         self.recordGIFRow = MoreMenuItemRowButton(icon: .recordGIF, title: "录制 GIF", shortcut: "G")
         self.hideRow = MoreMenuItemRowButton(icon: .eye, title: "隐藏工具栏", shortcut: "H")
 
@@ -4188,19 +4438,27 @@ private final class SmartMoreMenuPanel: NSPanel {
 
         backdropRow.target = self
         backdropRow.action = #selector(backdropTapped)
+        rulerRow.target = self
+        rulerRow.action = #selector(rulerTapped)
         ocrRow.target = self
         ocrRow.action = #selector(ocrTapped)
+        translateRow.target = self
+        translateRow.action = #selector(translateTapped)
         recordGIFRow.target = self
         recordGIFRow.action = #selector(recordGIFTapped)
         hideRow.target = self
         hideRow.action = #selector(hideTapped)
 
         contentStack.addArrangedSubview(backdropRow)
+        contentStack.addArrangedSubview(rulerRow)
         contentStack.addArrangedSubview(ocrRow)
+        contentStack.addArrangedSubview(translateRow)
         contentStack.addArrangedSubview(recordGIFRow)
         contentStack.addArrangedSubview(hideRow)
         backdropRow.widthAnchor.constraint(equalToConstant: Self.panelWidth - 12).isActive = true
+        rulerRow.widthAnchor.constraint(equalToConstant: Self.panelWidth - 12).isActive = true
         ocrRow.widthAnchor.constraint(equalToConstant: Self.panelWidth - 12).isActive = true
+        translateRow.widthAnchor.constraint(equalToConstant: Self.panelWidth - 12).isActive = true
         recordGIFRow.widthAnchor.constraint(equalToConstant: Self.panelWidth - 12).isActive = true
         hideRow.widthAnchor.constraint(equalToConstant: Self.panelWidth - 12).isActive = true
 
@@ -4209,12 +4467,14 @@ private final class SmartMoreMenuPanel: NSPanel {
 
     func updateState(
         backdropEnabled: Bool,
+        rulerActive: Bool,
         ocrShortcut: String,
         hideShortcut: String,
         gifShortcut: String,
         supportsRecording: Bool
     ) {
         backdropRow.setChecked(backdropEnabled)
+        rulerRow.setChecked(rulerActive)
         ocrRow.setShortcut(ocrShortcut.isEmpty ? "O" : ocrShortcut)
         hideRow.setShortcut(hideShortcut.isEmpty ? "H" : hideShortcut)
         recordGIFRow.setShortcut(gifShortcut.isEmpty ? "G" : gifShortcut)
@@ -4372,6 +4632,11 @@ private final class SmartMoreMenuPanel: NSPanel {
         onToggleBackdrop()
     }
 
+    @objc private func rulerTapped() {
+        hide(immediate: true)
+        onToggleRuler()
+    }
+
     @objc private func recordGIFTapped() {
         hide(immediate: true)
         onRecordGIF()
@@ -4380,6 +4645,11 @@ private final class SmartMoreMenuPanel: NSPanel {
     @objc private func ocrTapped() {
         hide(immediate: true)
         onOCR()
+    }
+
+    @objc private func translateTapped() {
+        hide(immediate: true)
+        onTranslate()
     }
 
     @objc private func hideTapped() {
@@ -4399,7 +4669,11 @@ private final class MoreMenuItemRowButton: NSButton {
     private var isPressed = false
     private var isChecked = false
 
-    init(icon: TBIcon.Kind, title titleText: String, shortcut: String) {
+    convenience init(icon: TBIcon.Kind, title titleText: String, shortcut: String) {
+        self.init(iconImage: TBIcon.image(icon, pointSize: 12.5), title: titleText, shortcut: shortcut)
+    }
+
+    init(iconImage: NSImage, title titleText: String, shortcut: String) {
         super.init(frame: .zero)
         isBordered = false
         bezelStyle = .regularSquare
@@ -4409,7 +4683,7 @@ private final class MoreMenuItemRowButton: NSButton {
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
 
-        iconView.image = TBIcon.image(icon, pointSize: 12.5)
+        iconView.image = iconImage
         iconView.imageScaling = .scaleProportionallyDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(iconView)

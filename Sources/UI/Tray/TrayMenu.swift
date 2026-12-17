@@ -14,7 +14,10 @@ struct TrayMenuContent: View {
 
     /// 每次弹窗打开时从协调器实时刷新，彻底避免旧快照不同步
     @State private var currentSettings: AppSettings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+    @State private var colorHistory: [ColorHistoryEntry] = ColorHistoryStore.entries()
+    @State private var colorCopyFormat: ColorCopyFormat = ColorCopyFormat.persisted
     @State private var hostingWindow: NSWindow?
+    @State private var isClosingPopover: Bool = false
 
     private var appVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
@@ -32,16 +35,21 @@ struct TrayMenuContent: View {
                 authorizedContent
             }
         }
-        .padding(DesignTokens.Spacing.s3)
+        .padding(10)
         .frame(width: 300)
         .background(
             ZStack {
                 escapeKeyDismissButton
-                MenuWindowAccessor { window in
-                    if hostingWindow !== window {
-                        hostingWindow = window
+                MenuWindowAccessor(
+                    onResolve: { window in
+                        if hostingWindow !== window {
+                            hostingWindow = window
+                        }
+                    },
+                    onVisibilityChanged: { visible in
+                        handlePanelVisibilityChanged(visible)
                     }
-                }
+                )
             }
         )
         .onAppear {
@@ -51,6 +59,12 @@ struct TrayMenuContent: View {
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
             if let window = note.object as? NSWindow, window === hostingWindow {
                 refreshLiveState()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ColorHistoryStore.didChangeNotification)) { _ in
+            let liveColors = ColorHistoryStore.entries()
+            if colorHistory != liveColors {
+                colorHistory = liveColors
             }
         }
     }
@@ -107,7 +121,11 @@ struct TrayMenuContent: View {
         }
 
         captureGrid
+        hairDivider
         secondaryList
+        if !colorHistory.isEmpty {
+            recentColorsBar
+        }
         hairDivider
         footerBar(showSettings: true)
     }
@@ -311,54 +329,131 @@ struct TrayMenuContent: View {
         }
     }
 
-    // MARK: - 次级快捷行
+    // MARK: - 次级工具与历史列表（单列原生 macOS 菜单风格）
 
     private var secondaryList: some View {
-        VStack(spacing: DesignTokens.Spacing.s1) {
-            TraySecondaryRowButton(
-                title: "延时 3 秒截图",
-                systemImage: "timer",
-                hotkeyCombo: nil
-            ) {
-                runCaptureAction {
-                    Log.event(.tray, "tray.action", ["item": "captureDelayed"])
-                    AppCoordinatorShared.coordinator?.beginDelayedCapture(seconds: 3)
-                }
-            }
-
-            TraySecondaryRowButton(
-                title: "搜索视觉记忆",
+        VStack(spacing: 2) {
+            TrayMenuRowButton(
+                title: "视觉记忆",
                 systemImage: "clock.arrow.circlepath",
-                hotkeyCombo: currentSettings.hotkeyHistorySpotlight
+                hotkeyCombo: currentSettings.hotkeyHistorySpotlight,
+                showsDisclosure: false
             ) {
                 runImmediateAction {
                     Log.event(.tray, "tray.action", ["item": "historySpotlight"])
                     AppCoordinatorShared.coordinator?.toggleHistorySpotlight()
                 }
             }
+            .help("搜索截图与录屏视觉记忆")
 
-            TraySecondaryRowButton(
-                title: "录屏 / GIF 历史",
-                systemImage: "play.rectangle.on.rectangle",
-                hotkeyCombo: nil
+            TrayMenuRowButton(
+                title: "文本历史",
+                systemImage: "doc.on.clipboard",
+                hotkeyCombo: currentSettings.hotkeyTextClipboard,
+                showsDisclosure: false
             ) {
                 runImmediateAction {
-                    Log.event(.tray, "tray.action", ["item": "recordingsHistory"])
-                    AppCoordinatorShared.coordinator?.openRecordingsHistory()
+                    Log.event(.tray, "tray.action", ["item": "textClipboard"])
+                    AppCoordinatorShared.coordinator?.toggleTextClipboardSpotlight()
                 }
             }
+            .help("搜索复制的文字与取字历史")
 
-            TraySecondaryRowButton(
-                title: "打开视频裁剪 / 转 GIF…",
+            TrayMenuRowButton(
+                title: "延时 3 秒截图",
+                systemImage: "timer",
+                hotkeyCombo: nil,
+                showsDisclosure: false
+            ) {
+                runCaptureAction {
+                    Log.event(.tray, "tray.action", ["item": "captureDelayed"])
+                    AppCoordinatorShared.coordinator?.beginDelayedCapture(seconds: 3)
+                }
+            }
+            .help("延时 3 秒截取区域")
+
+            TrayMenuRowButton(
+                title: "视频裁剪 / 转 GIF…",
                 systemImage: "film.stack",
-                hotkeyCombo: nil
+                hotkeyCombo: nil,
+                showsDisclosure: true
             ) {
                 runImmediateAction {
                     Log.event(.tray, "tray.action", ["item": "openExternalVideo"])
                     AppCoordinatorShared.coordinator?.openLocalVideoForTrimOrGIF()
                 }
             }
+            .help("打开本地视频裁剪、压缩或转 GIF")
         }
+    }
+
+    // MARK: - 最近取色条（单行 30pt 微型色点条）
+
+    private var recentColorsBar: some View {
+        HStack(spacing: DesignTokens.Spacing.s2) {
+            HStack(spacing: 4) {
+                Image(systemName: "eyedropper")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color(nsColor: DesignTokens.label3))
+
+                Text("取色")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color(nsColor: DesignTokens.label2))
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            HStack(spacing: 5) {
+                ForEach(Array(colorHistory.prefix(ColorHistoryStack.defaultCapacity)), id: \.hexString) { entry in
+                    let formatted = ColorHistoryStore.formatted(entry, format: colorCopyFormat)
+                    let secondary = colorCopyFormat == .hex
+                        ? "RGB(\(entry.r), \(entry.g), \(entry.b))"
+                        : entry.hexString
+                    TrayColorSwatchButton(entry: entry, formatted: formatted) {
+                        runImmediateAction {
+                            _ = ClipboardWriter.writeText(formatted)
+                            _ = TextClipboardStore.shared.record(
+                                text: formatted,
+                                sourceApp: "Snapcut",
+                                sourceBundleID: Bundle.main.bundleIdentifier,
+                                origin: .snapcutColor
+                            )
+                            CaptureSoundPlayer.play()
+                            Log.event(.tray, "tray.action", [
+                                "item": "copyRecentColor",
+                                "format": colorCopyFormat.rawValue,
+                                "value": formatted,
+                            ])
+                            CaptureToast.showColorCopied(
+                                formatted: formatted,
+                                secondary: secondary,
+                                r: Int(entry.r),
+                                g: Int(entry.g),
+                                b: Int(entry.b)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(minLength: DesignTokens.Spacing.s1)
+
+            TrayClearColorsButton {
+                ColorHistoryStore.clear()
+                colorHistory = []
+                Log.event(.tray, "tray.action", ["item": "clearColorHistory"])
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .frame(minHeight: 30, maxHeight: 30)
+        .background(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                .fill(Color(nsColor: DesignTokens.fillCard))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                .stroke(Color(nsColor: DesignTokens.stroke), lineWidth: 0.5)
+        )
     }
 
     // MARK: - 底栏
@@ -422,15 +517,44 @@ struct TrayMenuContent: View {
         .accessibilityHidden(true)
     }
 
-    private func closePopover() {
-        dismiss()
-        if let window = hostingWindow, window.isVisible {
-            window.close()
+    private func handlePanelVisibilityChanged(_ visible: Bool) {
+        isClosingPopover = false
+        if visible {
+            refreshLiveState()
         }
     }
 
+    private func closePopover() {
+        guard !isClosingPopover else { return }
+        guard let window = hostingWindow, window.isVisible else {
+            dismiss()
+            return
+        }
+        isClosingPopover = true
+        let exitDuration: TimeInterval = DesignTokens.Motion.reduceMotion ? 0.07 : 0.095
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = exitDuration
+            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+            window.animator().alphaValue = 0
+        }, completionHandler: { [weak window] in
+            MainActor.assumeIsolated {
+                dismiss()
+                if let window {
+                    if window.isVisible {
+                        window.close()
+                    }
+                    window.alphaValue = 0
+                }
+                isClosingPopover = false
+            }
+        })
+    }
+
     private func refreshLiveState() {
-        currentSettings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+        let latestSettings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+        if currentSettings != latestSettings {
+            currentSettings = latestSettings
+        }
         let liveClip = ClipboardImageReader.hasImageInPasteboard()
         if hasClipboardImage != liveClip {
             hasClipboardImage = liveClip
@@ -440,6 +564,14 @@ struct TrayMenuContent: View {
         }
         if let active = AppCoordinatorShared.coordinator?.isRecordingActive, isRecordingActive != active {
             isRecordingActive = active
+        }
+        let liveColors = ColorHistoryStore.entries()
+        if colorHistory != liveColors {
+            colorHistory = liveColors
+        }
+        let persistedFormat = ColorCopyFormat.persisted
+        if colorCopyFormat != persistedFormat {
+            colorCopyFormat = persistedFormat
         }
     }
 
@@ -452,8 +584,17 @@ struct TrayMenuContent: View {
         }
     }
 
+    private func dismissPopoverImmediately() {
+        dismiss()
+        if let window = hostingWindow {
+            window.orderOut(nil)
+            window.alphaValue = 0
+        }
+        isClosingPopover = false
+    }
+
     private func runImmediateAction(_ action: @escaping @MainActor () -> Void) {
-        closePopover()
+        dismissPopoverImmediately()
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 action()
@@ -463,23 +604,196 @@ struct TrayMenuContent: View {
 }
 
 private struct MenuWindowAccessor: NSViewRepresentable {
-    let onResolve: (NSWindow) -> Void
+    let onResolve: @MainActor (NSWindow) -> Void
+    let onVisibilityChanged: @MainActor (Bool) -> Void
+
+    @MainActor
+    final class Coordinator {
+        var onResolve: @MainActor (NSWindow) -> Void
+        var onVisibilityChanged: @MainActor (Bool) -> Void
+        private weak var observedWindow: NSWindow?
+        private var visibilityObservation: NSKeyValueObservation?
+        private var resizeObserver: NSObjectProtocol?
+        private var lastVisibleState: Bool = false
+        private var animationGeneration: Int = 0
+        private var isAnimatingEntrance: Bool = false
+        private var currentSessionAnchorX: CGFloat?
+
+        init(
+            onResolve: @escaping @MainActor (NSWindow) -> Void,
+            onVisibilityChanged: @escaping @MainActor (Bool) -> Void
+        ) {
+            self.onResolve = onResolve
+            self.onVisibilityChanged = onVisibilityChanged
+        }
+
+        isolated deinit {
+            visibilityObservation?.invalidate()
+            if let resizeObserver {
+                NotificationCenter.default.removeObserver(resizeObserver)
+            }
+        }
+
+        func attach(to window: NSWindow) {
+            onResolve(window)
+            guard observedWindow !== window else { return }
+            visibilityObservation?.invalidate()
+            if let resizeObserver {
+                NotificationCenter.default.removeObserver(resizeObserver)
+                self.resizeObserver = nil
+            }
+            observedWindow = window
+            window.animationBehavior = .none
+            if !window.isVisible {
+                window.alphaValue = 0
+            }
+            lastVisibleState = false
+            isAnimatingEntrance = false
+
+            visibilityObservation = window.observe(\.isVisible, options: [.initial, .new]) { [weak self] win, _ in
+                MainActor.assumeIsolated {
+                    self?.handleWindowVisibility(win)
+                }
+            }
+
+            resizeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResizeNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window, window.isVisible else { return }
+                    let target = self.desiredOrigin(for: window)
+                    let current = window.frame.origin
+                    if abs(current.x - target.x) > 0.5 || abs(current.y - target.y) > 0.5 {
+                        window.setFrameOrigin(target)
+                    }
+                }
+            }
+        }
+
+        private func handleWindowVisibility(_ window: NSWindow) {
+            let visible = window.isVisible
+            guard visible != lastVisibleState else { return }
+            lastVisibleState = visible
+            animationGeneration &+= 1
+            let generation = animationGeneration
+
+            if visible {
+                currentSessionAnchorX = nil
+                onVisibilityChanged(true)
+                animateWindowEntrance(window, generation: generation)
+            } else {
+                isAnimatingEntrance = false
+                currentSessionAnchorX = nil
+                window.alphaValue = 0
+                onVisibilityChanged(false)
+            }
+        }
+
+        private func desiredOrigin(for window: NSWindow) -> CGPoint {
+            guard let screen = window.screen ?? DisplayRegistry.screenAtMouse() ?? NSScreen.main else {
+                return window.frame.origin
+            }
+            let topGap: CGFloat = 10
+            let targetY = (screen.visibleFrame.maxY - window.frame.height - topGap).rounded()
+
+            let statusCandidates = NSApp.windows.filter { w in
+                guard w !== window, w.isVisible else { return false }
+                let isStatusClass = NSStringFromClass(type(of: w)).contains("StatusBarWindow")
+                let isStatusGeometry = w.level.rawValue >= NSWindow.Level.statusBar.rawValue
+                    && w.frame.height > 0 && w.frame.height <= 44
+                    && w.frame.width > 0 && w.frame.width <= 80
+                guard isStatusClass || isStatusGeometry else { return false }
+                return abs(w.frame.maxY - screen.frame.maxY) <= 8 || screen.frame.intersects(w.frame)
+            }
+            let statusWin = statusCandidates.first(where: { screen.frame.intersects($0.frame) }) ?? statusCandidates.first
+
+            let anchorX: CGFloat? = {
+                if let statusWin {
+                    currentSessionAnchorX = statusWin.frame.midX
+                    return statusWin.frame.midX
+                }
+                if let cached = currentSessionAnchorX {
+                    return cached
+                }
+                let mouse = NSEvent.mouseLocation
+                if screen.frame.contains(mouse), mouse.y >= screen.visibleFrame.maxY - 6 {
+                    currentSessionAnchorX = mouse.x
+                    return mouse.x
+                }
+                return nil
+            }()
+
+            let rawX: CGFloat = if let anchorX {
+                (anchorX - window.frame.width * 0.5).rounded()
+            } else {
+                window.frame.origin.x
+            }
+            let minX = screen.visibleFrame.minX + 10
+            let maxX = screen.visibleFrame.maxX - window.frame.width - 10
+            let targetX = maxX >= minX ? min(max(rawX, minX), maxX) : minX
+            return CGPoint(x: targetX, y: targetY)
+        }
+
+        /// 菜单栏面板纯 GPU 合成淡入：直接落定居中终态坐标（避免 NSWindow 整点步进移动掉帧），
+        /// 从 alpha 0.01 起步预热液态玻璃缓冲，整窗 0.14s 强缓出丝滑浮现
+        private func animateWindowEntrance(_ window: NSWindow, generation: Int) {
+            let reduceMotion = DesignTokens.Motion.reduceMotion
+            let targetOrigin = desiredOrigin(for: window)
+
+            isAnimatingEntrance = true
+            window.setFrameOrigin(targetOrigin)
+            window.alphaValue = 0.01
+
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = reduceMotion ? 0.09 : 0.14
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                window.animator().alphaValue = 1
+            }, completionHandler: { [weak self, weak window] in
+                MainActor.assumeIsolated {
+                    guard let self, let window, self.animationGeneration == generation else { return }
+                    self.isAnimatingEntrance = false
+                    guard window.isVisible else { return }
+                    window.alphaValue = 1
+                    let settledOrigin = self.desiredOrigin(for: window)
+                    if abs(window.frame.origin.x - settledOrigin.x) > 0.5 || abs(window.frame.origin.y - settledOrigin.y) > 0.5 {
+                        window.setFrameOrigin(settledOrigin)
+                    }
+                }
+            })
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onResolve: onResolve, onVisibilityChanged: onVisibilityChanged)
+    }
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { [weak view] in
-            if let window = view?.window {
-                onResolve(window)
-            }
+        let view = MenuWindowHostProbeView()
+        view.onWindowResolved = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
         }
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async { [weak nsView] in
-            if let window = nsView?.window {
-                onResolve(window)
-            }
+        context.coordinator.onResolve = onResolve
+        context.coordinator.onVisibilityChanged = onVisibilityChanged
+        if let window = nsView.window {
+            context.coordinator.attach(to: window)
+        }
+    }
+}
+
+@MainActor
+private final class MenuWindowHostProbeView: NSView {
+    var onWindowResolved: ((NSWindow) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            onWindowResolved?(window)
         }
     }
 }
@@ -557,16 +871,16 @@ private struct TrayTileButton: View {
                     KeycapBadge(combo: hotkeyCombo)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 Text(title)
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color(nsColor: DesignTokens.label1))
                     .lineLimit(1)
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, minHeight: 62, maxHeight: 62, alignment: .leading)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 54, maxHeight: 54, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
                     .fill(fillColor)
@@ -586,10 +900,11 @@ private struct TrayTileButton: View {
     }
 }
 
-private struct TraySecondaryRowButton: View {
+private struct TrayMenuRowButton: View {
     let title: String
     let systemImage: String
     let hotkeyCombo: String?
+    let showsDisclosure: Bool
     let action: () -> Void
 
     @State private var isHovered = false
@@ -599,11 +914,11 @@ private struct TraySecondaryRowButton: View {
             HStack(spacing: DesignTokens.Spacing.s2) {
                 Image(systemName: systemImage)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(Color(nsColor: DesignTokens.label2))
-                    .frame(width: 16, alignment: .center)
+                    .foregroundStyle(Color(nsColor: isHovered ? DesignTokens.label1 : DesignTokens.label2))
+                    .frame(width: 18, alignment: .center)
 
                 Text(title)
-                    .font(.system(size: 12.5, weight: .regular))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(Color(nsColor: DesignTokens.label1))
                     .lineLimit(1)
 
@@ -611,15 +926,20 @@ private struct TraySecondaryRowButton: View {
 
                 if let hotkeyCombo {
                     KeycapBadge(combo: hotkeyCombo)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if showsDisclosure {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: DesignTokens.label3))
                 }
             }
-            .padding(.horizontal, DesignTokens.Spacing.s2)
-            .frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32, alignment: .leading)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 30, maxHeight: 30, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
                     .fill(isHovered ? Color(nsColor: DesignTokens.fillHover) : Color.clear)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
         }
         .buttonStyle(TactileTileButtonStyle())
         .onHover { hovering in
@@ -826,5 +1146,73 @@ private struct TactileTileButtonStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.975 : 1.0)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private struct TrayColorSwatchButton: View {
+    let entry: ColorHistoryEntry
+    let formatted: String
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var fillColor: Color {
+        Color(
+            red: Double(entry.r) / 255.0,
+            green: Double(entry.g) / 255.0,
+            blue: Double(entry.b) / 255.0
+        )
+    }
+
+    var body: some View {
+        Button(action: action) {
+            Circle()
+                .fill(fillColor)
+                .frame(width: 14, height: 14)
+                .overlay(
+                    Circle()
+                        .stroke(
+                            Color(nsColor: DesignTokens.stroke),
+                            lineWidth: 0.5
+                        )
+                )
+                .scaleEffect(isHovered ? 1.14 : 1.0)
+                .animation(.easeOut(duration: 0.12), value: isHovered)
+                .contentShape(Circle())
+        }
+        .buttonStyle(TactileTileButtonStyle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .help(formatted)
+        .accessibilityLabel("复制颜色 \(formatted)")
+    }
+}
+
+private struct TrayClearColorsButton: View {
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(Color(nsColor: isHovered ? DesignTokens.label1 : DesignTokens.label3))
+                .frame(width: 18, height: 18)
+                .background(
+                    Circle()
+                        .fill(isHovered ? Color(nsColor: DesignTokens.fillHover) : Color.clear)
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(TactileTileButtonStyle())
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .help("清空最近取色")
+        .accessibilityLabel("清空最近取色")
     }
 }

@@ -1,0 +1,33 @@
+#!/bin/bash
+# 本地敏感信息识别引擎与自定义规则纯 Core 单测（Release -O + Debug -Onone 双口径，Swift 6 -warnings-as-errors）
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+OUT_DIR=/tmp/sensitive_detector_test
+MOD_CACHE=/tmp/swift_modcache
+mkdir -p "$OUT_DIR" "$MOD_CACHE"
+
+SRC_FILES=(
+    Sources/Core/Domain/SensitiveTextDetector.swift
+    scripts/TestSensitiveDetectorMain.swift
+)
+
+echo "[test-sensitive-detector] 编译 Release (-O, swift-version 6, -warnings-as-errors)..."
+swiftc -swift-version 6 -warnings-as-errors -O \
+    -module-cache-path "$MOD_CACHE" \
+    "${SRC_FILES[@]}" \
+    -o "$OUT_DIR/test-sensitive-detector"
+
+echo "[test-sensitive-detector] 运行 Release..."
+"$OUT_DIR/test-sensitive-detector"
+
+echo "[test-sensitive-detector] 编译 Debug (-Onone, swift-version 6, -warnings-as-errors)..."
+swiftc -swift-version 6 -warnings-as-errors -Onone \
+    -module-cache-path "$MOD_CACHE" \
+    "${SRC_FILES[@]}" \
+    -o "$OUT_DIR/test-sensitive-detector-debug"
+
+echo "[test-sensitive-detector] 运行 Debug..."
+"$OUT_DIR/test-sensitive-detector-debug"
+
+echo "[test-sensitive-detector] DONE ✅"

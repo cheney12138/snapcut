@@ -35,6 +35,7 @@ public struct EditableSessionPayload: Equatable, Codable, Sendable {
 /// 导出写入历史时携带的可选上下文（内存瞬态，不直接序列化进 index JSON）
 public struct HistoryCaptureMetadata: Sendable {
     public var sourceApp: String?
+    public var sourceBundleID: String?
     public var windowTitle: String?
     public var baseImage: CGImage?
     public var canvasSize: CGSize?
@@ -43,6 +44,7 @@ public struct HistoryCaptureMetadata: Sendable {
 
     public init(
         sourceApp: String? = nil,
+        sourceBundleID: String? = nil,
         windowTitle: String? = nil,
         baseImage: CGImage? = nil,
         canvasSize: CGSize? = nil,
@@ -50,6 +52,7 @@ public struct HistoryCaptureMetadata: Sendable {
         strokeWidth: CGFloat = 2
     ) {
         self.sourceApp = sourceApp
+        self.sourceBundleID = sourceBundleID
         self.windowTitle = windowTitle
         self.baseImage = baseImage
         self.canvasSize = canvasSize
@@ -72,6 +75,8 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
     public let width: Int
     public let height: Int
     public var sourceApp: String?
+    /// 来源应用 Bundle ID（可选，旧版 index.json 缺省为 nil，供 MCP 按 bundle id 过滤）
+    public var sourceBundleID: String? = nil
     public var windowTitle: String?
     public var ocrText: String
     public var hasEditableAnnotations: Bool
@@ -95,6 +100,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         width: Int,
         height: Int,
         sourceApp: String? = nil,
+        sourceBundleID: String? = nil,
         windowTitle: String? = nil,
         ocrText: String = "",
         hasEditableAnnotations: Bool = false,
@@ -109,6 +115,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         self.width = width
         self.height = height
         self.sourceApp = sourceApp
+        self.sourceBundleID = sourceBundleID
         self.windowTitle = windowTitle
         self.ocrText = ocrText
         self.hasEditableAnnotations = hasEditableAnnotations
@@ -125,6 +132,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         case width
         case height
         case sourceApp
+        case sourceBundleID
         case windowTitle
         case ocrText
         case hasEditableAnnotations
@@ -142,6 +150,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         width = try container.decodeIfPresent(Int.self, forKey: .width) ?? 0
         height = try container.decodeIfPresent(Int.self, forKey: .height) ?? 0
         sourceApp = try container.decodeIfPresent(String.self, forKey: .sourceApp)
+        sourceBundleID = try container.decodeIfPresent(String.self, forKey: .sourceBundleID)
         windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
         ocrText = try container.decodeIfPresent(String.self, forKey: .ocrText) ?? ""
         hasEditableAnnotations = try container.decodeIfPresent(Bool.self, forKey: .hasEditableAnnotations) ?? false
@@ -488,14 +497,21 @@ public enum HistorySearch {
         if recordingsOnly, !record.isMediaRecording { return false }
         if gifOnly, record.mediaKind != .gif { return false }
         let recordApp = normalized(record.sourceApp)
+        let recordBundleID = normalized(record.sourceBundleID)
         if let sourceApp {
-            guard let recordApp, recordApp.caseInsensitiveCompare(sourceApp) == .orderedSame else {
+            let appMatched = recordApp?.caseInsensitiveCompare(sourceApp) == .orderedSame
+            let bundleMatched = recordBundleID?.caseInsensitiveCompare(sourceApp) == .orderedSame
+            guard appMatched || bundleMatched else {
                 return false
             }
         }
         if !appFilters.isEmpty {
-            guard let recordApp else { return false }
-            guard appFilters.allSatisfy({ recordApp.localizedCaseInsensitiveContains($0) }) else {
+            guard recordApp != nil || recordBundleID != nil else { return false }
+            let allMatched = appFilters.allSatisfy { term in
+                (recordApp?.localizedCaseInsensitiveContains(term) == true)
+                    || (recordBundleID?.localizedCaseInsensitiveContains(term) == true)
+            }
+            guard allMatched else {
                 return false
             }
         }

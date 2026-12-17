@@ -26,7 +26,7 @@ import Foundation
 ///   详见 `decideDefaultIndex`。候选栈本身仍然完整保留，滚轮随时可以逐级切遍表格结构与整窗。
 /// - **表格要能精准到单元格**：只框整张表是不够的。光标在表格内部时默认落在最内层
 ///   `.tableCell`（没有单元格就退 `.tableRow` → `.tableColumn` → `.table`），
-///   光标贴着表格外边缘（≤ 8pt）时一键截整表。AX 没给出表格粒度（Electron/PDF/Canvas/
+///   光标贴着表格外边缘（≤ 4pt）时一键截整表。AX 没给出表格粒度（Electron/PDF/Canvas/
 ///   未授权）时，由 `DetectedVisualTable`（像素线检测结果）补齐同一套层级。
 /// - **表格粒度齐全时不要视觉噪点**：AX 已给出表格/单元格/行时，Vision 的视觉矩形只是
 ///   背景填充块，只有明显更小（< 0.65 倍最深 AX 元素）时才值得作为候选；
@@ -112,19 +112,27 @@ public struct SmartSelectionCandidate: Sendable, Equatable {
     public let ownerName: String
     /// 窗口/控件标题（展示用；空串 = 无）
     public let title: String
+    /// 是否为真实视觉媒体元素（如 AXImage / AXCanvas / 光学条码，免受纯白透明幽灵 DOM 过滤）
+    public let isVisualMedia: Bool
+    /// 是否经光学条码/二维码验真
+    public let isBarcode: Bool
 
     public init(
         rectGlobal: CGRect,
         kind: SmartCandidateKind,
         windowID: CGWindowID? = nil,
         ownerName: String = "",
-        title: String = ""
+        title: String = "",
+        isVisualMedia: Bool = false,
+        isBarcode: Bool = false
     ) {
         self.rectGlobal = rectGlobal
         self.kind = kind
         self.windowID = windowID
         self.ownerName = ownerName
         self.title = title
+        self.isVisualMedia = isVisualMedia
+        self.isBarcode = isBarcode
     }
 }
 
@@ -196,7 +204,7 @@ public enum SmartCandidateResolver {
     /// 窗口与容器「近似等大」的容差（保留 window 以带出 windowID / ownerName）
     public static let sameSizeAreaTolerance: CGFloat = 0.15
     /// 表格外边缘命中宽度（逻辑点）：光标距表格四边任意一边 ≤ 它 → 一键截整张表格
-    public static let tableEdgeTolerance: CGFloat = 8
+    public static let tableEdgeTolerance: CGFloat = 4
 
     /// 合成光标处的候选栈
     ///
@@ -205,18 +213,22 @@ public enum SmartCandidateResolver {
     ///   - screenFrame: 当前屏幕全局 frame
     ///   - textLines: Vision 文本行（全局坐标）
     ///   - visualRects: Vision 视觉矩形（全局坐标）
+    ///   - barcodeRects: Vision 光学二维码/二维条码矩形（全局坐标）
     ///   - visualTables: Vision 视觉表格结构（整表/行/列/单元格，全局坐标）；
     ///     AX 没给出表格内部粒度时用它补齐层级，默认空以向后兼容
     ///   - axCandidates: AX 探测到的元素（含 kind / windowID / ownerName / title）
     ///   - windowCandidate: 光标下的窗口
+    ///   - grayImage: 可选的 1x 对比度保留灰度图，用于过滤纯白幽灵 DOM 与切字错位框
     public static func buildStack(
         atGlobalPoint point: CGPoint,
         screenFrame: CGRect,
         textLines: [CGRect],
         visualRects: [CGRect],
+        barcodeRects: [CGRect] = [],
         visualTables: [DetectedVisualTable] = [],
         axCandidates: [SmartSelectionCandidate],
-        windowCandidate: SmartSelectionCandidate?
+        windowCandidate: SmartSelectionCandidate?,
+        grayImage: OrthogonalGrayImage? = nil
     ) -> SmartCandidateStack {
         let screenBounds = screenFrame.standardized
         guard screenBounds.width > 0, screenBounds.height > 0 else { return .empty }
@@ -262,24 +274,81 @@ public enum SmartCandidateResolver {
             collected.append(SmartSelectionCandidate(rectGlobal: bestTextLine, kind: .textLine))
         }
 
-        // MARK: 3. AX 候选（全部纳入，但要先裁剪到窗口域并过有效性）
+        // MARK: 3. AX 候选（全部纳入，但要先裁剪到窗口域并过有效性 + 可选像素边界验真）
+
+        let hasVisualTableAtPoint = visualTables.contains { table in
+            guard let rect = validRect(table.tableRect, within: childBounds) else { return false }
+            return containsPoint(rect, point)
+        }
 
         var acceptedAX: [SmartSelectionCandidate] = []
         for candidate in axCandidates {
             guard let clipped = validRect(candidate.rectGlobal, within: childBounds),
                 containsPoint(clipped, point)
             else { continue }
+            if let gray = grayImage, !candidate.isVisualMedia {
+                switch candidate.kind {
+                case .listItem, .container:
+                    let verdict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(
+                        of: clipped,
+                        in: gray,
+                        screenFrame: screenBounds
+                    )
+                    if verdict.clipsText || !verdict.hasVisibleBounds {
+                        continue
+                    }
+                case .element:
+                    let verdict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(
+                        of: clipped,
+                        in: gray,
+                        screenFrame: screenBounds
+                    )
+                    if verdict.clipsText && !verdict.hasVisibleBounds {
+                        continue
+                    }
+                case .tableCell, .tableRow, .tableColumn, .table:
+                    if hasVisualTableAtPoint {
+                        let verdict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(
+                            of: clipped,
+                            in: gray,
+                            screenFrame: screenBounds
+                        )
+                        if verdict.clipsText && !verdict.hasVisibleBounds {
+                            continue
+                        }
+                    }
+                case .textLine, .visualRect, .window, .display:
+                    break
+                }
+            }
             acceptedAX.append(
                 SmartSelectionCandidate(
                     rectGlobal: clipped,
                     kind: candidate.kind,
                     windowID: candidate.windowID,
                     ownerName: candidate.ownerName,
-                    title: candidate.title
+                    title: candidate.title,
+                    isVisualMedia: candidate.isVisualMedia,
+                    isBarcode: candidate.isBarcode
                 )
             )
         }
         collected.append(contentsOf: acceptedAX)
+
+        // MARK: 3.5. 光学二维码 / 二维条码（不受 deepestAXArea 或 grayImage 抑制）
+
+        for rect in barcodeRects {
+            guard let clipped = validRect(rect, within: childBounds), containsPoint(clipped, point)
+            else { continue }
+            collected.append(
+                SmartSelectionCandidate(
+                    rectGlobal: clipped,
+                    kind: .element,
+                    isVisualMedia: true,
+                    isBarcode: true
+                )
+            )
+        }
 
         // MARK: 4. 视觉矩形兜底（AX 没细化时替它把大块矩形框住）
         //
@@ -306,40 +375,66 @@ public enum SmartCandidateResolver {
             collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .visualRect))
         }
 
-        // MARK: 5. 视觉表格兜底（无 AX 表格粒度时补齐 单元格 / 行 / 列 / 整表）
+        // MARK: 5. 视觉表格兜底（精细化融合：AX 缺单元格或单元格过粗时补齐）
         //
         // Electron 自定义 div 表格 / 静态图片 / PDF / Canvas 里，AX 往往只吐一个巨壳
-        // 甚至什么都不吐；但用户要的「逐格精准框选」只能靠像素线检测的结构。
-        // 铁门：只有 AX **完全没给出**表格内部粒度（.tableCell / .tableRow）时才融合，
-        // 绝不用像素结果覆盖 AX 的精确元素。
+        // 或只吐到 .table / .tableRow 却没有 .tableCell；此时用视觉表格结构补齐单元格与列。
+        // 铁门：只有 AX **尚未给出同级或更细的单元格**时才融合，绝不用粗糙像素结果覆盖精准 AX 单元格。
 
-        let hasAXTableGranularity = acceptedAX.contains {
-            $0.kind == .tableCell || $0.kind == .tableRow
-        }
-        if !hasAXTableGranularity {
-            for table in visualTables {
-                guard let tableRect = validRect(table.tableRect, within: childBounds),
-                    containsPoint(tableRect, point)
+        var axCells = acceptedAX.filter { $0.kind == .tableCell }
+
+        for table in visualTables {
+            guard let tableRect = validRect(table.tableRect, within: childBounds),
+                containsPoint(tableRect, point)
+            else { continue }
+
+            let validVisualCells = table.cellRects.compactMap { cell -> CGRect? in
+                guard let clipped = validRect(cell, within: childBounds),
+                    containsPoint(clipped, point)
+                else { return nil }
+                return clipped
+            }
+            let hitVisualCell = validVisualCells.min { area($0) < area($1) }
+            let minAXCellArea = axCells.map { area($0.rectGlobal) }.min()
+            var axAlreadyHasFineCell = (minAXCellArea != nil)
+                && (hitVisualCell == nil || minAXCellArea! <= area(hitVisualCell!) * 2.2)
+
+            if axAlreadyHasFineCell, let gray = grayImage, let visualCell = hitVisualCell, !axCells.isEmpty {
+                let allOffsetGhost = axCells.allSatisfy { axCell in
+                    guard maxEdgeDelta(axCell.rectGlobal, visualCell) > 5 else { return false }
+                    let verdict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(
+                        of: axCell.rectGlobal,
+                        in: gray,
+                        screenFrame: screenBounds
+                    )
+                    return !verdict.hasVisibleBounds
+                }
+                if allOffsetGhost {
+                    axAlreadyHasFineCell = false
+                    let ghostCells = axCells
+                    collected.removeAll { candidate in
+                        candidate.kind == .tableCell && ghostCells.contains { $0.rectGlobal == candidate.rectGlobal }
+                    }
+                    axCells.removeAll()
+                }
+            }
+            guard !axAlreadyHasFineCell else { continue }
+
+            collected.append(SmartSelectionCandidate(rectGlobal: tableRect, kind: .table))
+            for clipped in validVisualCells {
+                collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .tableCell))
+            }
+            for row in table.rowRects {
+                guard let clipped = validRect(row, within: childBounds),
+                    containsPoint(clipped, point)
                 else { continue }
-                collected.append(SmartSelectionCandidate(rectGlobal: tableRect, kind: .table))
-                for cell in table.cellRects {
-                    guard let clipped = validRect(cell, within: childBounds),
-                        containsPoint(clipped, point)
-                    else { continue }
-                    collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .tableCell))
-                }
-                for row in table.rowRects {
-                    guard let clipped = validRect(row, within: childBounds),
-                        containsPoint(clipped, point)
-                    else { continue }
-                    collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .tableRow))
-                }
-                for column in table.columnRects {
-                    guard let clipped = validRect(column, within: childBounds),
-                        containsPoint(clipped, point)
-                    else { continue }
-                    collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .tableColumn))
-                }
+                collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .tableRow))
+            }
+            for column in table.columnRects {
+                guard let clipped = validRect(column, within: childBounds),
+                    containsPoint(clipped, point)
+                else { continue }
+                collected.append(SmartSelectionCandidate(rectGlobal: clipped, kind: .tableColumn))
             }
         }
 
@@ -390,7 +485,7 @@ public enum SmartCandidateResolver {
     /// 默认落在哪一层（只影响初始高亮，候选栈本身完整保留，滚轮随时可切换）
     ///
     /// 优先级（用户口径 2026-11-28：表格要能精准到单元格/行/列/整表，其次大块，最后单行字）：
-    /// 1. 表格结构：贴着表格外边缘（≤ 8pt）→ 整张表；表格内部 → 最内层单元格 →
+    /// 1. 表格结构：贴着表格外边缘（≤ 4pt）→ 整张表；表格内部 → 最内层单元格 →
     ///    整行（无竖线表格）→ 整列 → 整张表格；
     /// 2. 无序列表的每一行（非背景巨壳、高度合理）；
     /// 3. 网页 / GUI 的大块目标：合理大块视觉矩形 / 独立大块控件 / 非背景容器 / 其他控件；
@@ -444,6 +539,12 @@ public enum SmartCandidateResolver {
                 .max { area(rect(at: $0)) < area(rect(at: $1)) }
         }
 
+        // 0. 光学验真的二维码 / 条码：直接精准落位（外层卡片/表格/窗口仍在候选栈中，滚轮可逐级放大）
+        let barcodeIndices = candidates.indices.filter {
+            candidates[$0].isBarcode && !isBackgroundShell($0)
+        }
+        if let barcode = smallest(barcodeIndices) { return barcode }
+
         // 1. 表格结构优先：整表 / 单元格 / 行 / 列
         //
         // 用户口径（2026-11-28）：「表格只能框整张表」是核心病。鼠标在单元格之间
@@ -463,7 +564,7 @@ public enum SmartCandidateResolver {
             }
             let innermostTable = smallest(tableIndices)
 
-            // 1b. 光标贴着表格外边缘（距四边任意一边 ≤ 8pt）→ 一键截整张表格。
+            // 1b. 光标贴着表格外边缘（距四边任意一边 ≤ 4pt）→ 一键截整张表格。
             //     这样「轻轻碰一下表格边」就能拿到整表，不用先钻进单元格再滚轮往上翻。
             if let innermostTable,
                 !rect(at: innermostTable)
@@ -521,14 +622,13 @@ public enum SmartCandidateResolver {
                 && box.width >= visualRectMinWidth && box.height >= visualRectMinHeight
         }
 
-        // 3a. AX 没给出同样贴合的块时，Vision 的大块矩形（表格框/卡片）直接胜出。
+        // 3a. AX 没给出精确大块控件或尺寸匹配的容器时，Vision 的大块矩形（表格框/卡片）才作为兜底胜出。
         //     多块时取**最大**的那块：这一层的目的就是「大块优先」，
         //     否则一张贴着单行字的 120×40 细条会抢走整张表格的焦点（细块仍在栈里可滚轮切入）。
         if let visualRect = largest(visualIndices, minArea: significantVisualRectArea) {
             let visualArea = area(rect(at: visualRect))
-            let hasFinerAX = (containerIndices + elementIndices).contains {
-                area(rect(at: $0)) <= visualArea * finerAXAreaRatio
-            }
+            let hasFinerAX = elementIndices.contains { area(rect(at: $0)) >= significantElementArea }
+                || containerIndices.contains { area(rect(at: $0)) <= visualArea * 1.5 }
             if !hasFinerAX { return visualRect }
         }
 
@@ -598,14 +698,17 @@ public enum SmartCandidateResolver {
         return sortBySpecificity(merged)
     }
 
-    static func isNearDuplicate(_ lhs: SmartSelectionCandidate, _ rhs: SmartSelectionCandidate) -> Bool {
-        let a = lhs.rectGlobal
-        let b = rhs.rectGlobal
-        let edgeDelta = max(
+    static func maxEdgeDelta(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        max(
             max(abs(a.minX - b.minX), abs(a.minY - b.minY)),
             max(abs(a.maxX - b.maxX), abs(a.maxY - b.maxY))
         )
-        if edgeDelta < dedupeEdgeDelta { return true }
+    }
+
+    static func isNearDuplicate(_ lhs: SmartSelectionCandidate, _ rhs: SmartSelectionCandidate) -> Bool {
+        let a = lhs.rectGlobal
+        let b = rhs.rectGlobal
+        if maxEdgeDelta(a, b) < dedupeEdgeDelta { return true }
         return intersectionOverUnion(a, b) > dedupeIoU
     }
 
@@ -616,6 +719,16 @@ public enum SmartCandidateResolver {
         _ lhs: SmartSelectionCandidate,
         _ rhs: SmartSelectionCandidate
     ) -> SmartSelectionCandidate {
+        if lhs.isBarcode != rhs.isBarcode {
+            return lhs.isBarcode ? lhs : rhs
+        }
+        if lhs.isVisualMedia != rhs.isVisualMedia {
+            let media = lhs.isVisualMedia ? lhs : rhs
+            let other = lhs.isVisualMedia ? rhs : lhs
+            if other.kind == .container || other.kind == .visualRect {
+                return media
+            }
+        }
         if lhs.kind == .window || rhs.kind == .window {
             let windowCandidate = lhs.kind == .window ? lhs : rhs
             let other = lhs.kind == .window ? rhs : lhs

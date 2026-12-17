@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import ImageIO
 import UniformTypeIdentifiers
 
 /// 出图拖拽底座（功能 #2「随手拖拽出图」）：把「一张图」变成一次系统原生文件拖拽会话。
@@ -35,6 +36,11 @@ final class ImageDragCoordinator: NSObject {
     private var onEndHandler: ((Bool) -> Void)?
     /// 本次会话的负载文件名（日志用）
     private var activeFileName = "-"
+    /// 本次会话的负载文件数量（日志用）
+    private var activeItemCount = 0
+    /// 延迟出图 provider 保活（拖放结束后延迟释放，兼容 Electron/Chromium 异步读取 URL）
+    private var activeDragProviders: [LazyDragFileProvider] = []
+    private var dragSessionGeneration: UInt64 = 0
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -65,17 +71,38 @@ final class ImageDragCoordinator: NSObject {
         onStart: (() -> Void)? = nil,
         onEnd: ((Bool) -> Void)? = nil
     ) -> Bool {
+        // 预览直接用内存里的 CGImage 渲染（绝不重新解码刚写下的 PNG：5K 图要 50ms+）
+        let preview = Self.roundedPreview(from: cgImage, maxSide: previewMaxSide)
+        if let aiTier = Self.activeAIOptimizationTier {
+            let decision = DragTargetDecision()
+            let provider = LazyDragFileProvider(
+                source: .cgImage(cgImage, suggestedName: suggestedName),
+                tier: aiTier,
+                decision: decision,
+                isLastInBatch: true
+            )
+            let pasteboardItem = NSPasteboardItem()
+            pasteboardItem.setDataProvider(provider, forTypes: [.fileURL])
+            let displayName = Self.sanitizedBaseName(suggestedName).map { "\($0).png" } ?? "Snapcut.png"
+            return beginDragSession(
+                items: [(writer: pasteboardItem, displayName: displayName, preview: preview)],
+                providers: [provider],
+                from: view,
+                event: event,
+                onStart: onStart,
+                onEnd: onEnd
+            )
+        }
+
         guard let fileURL = Self.writeTemporaryPNG(cgImage, suggestedName: suggestedName) else {
             Log.error(.export, "drag.image.write_fail", [
                 "pxW": "\(cgImage.width)", "pxH": "\(cgImage.height)",
             ])
             return false
         }
-        // 预览直接用内存里的 CGImage 渲染（绝不重新解码刚写下的 PNG：5K 图要 50ms+）
-        let preview = Self.roundedPreview(from: cgImage, maxSide: previewMaxSide)
         let started = beginDragSession(
-            fileURL: fileURL,
-            preview: preview,
+            items: [(writer: fileURL as NSURL, displayName: fileURL.lastPathComponent, preview: preview)],
+            providers: [],
             from: view,
             event: event,
             onStart: onStart,
@@ -87,6 +114,12 @@ final class ImageDragCoordinator: NSObject {
             Log.event(.export, "drag.image.abort", ["name": fileURL.lastPathComponent])
         }
         return started
+    }
+
+    /// 批量文件出图条目（保持调用方传入顺序）
+    struct DragFileEntry {
+        let fileURL: URL
+        let previewImage: NSImage?
     }
 
     /// 现成文件出图（视觉记忆库卡片等）：不做任何重新编码，拖原文件本身。
@@ -106,23 +139,127 @@ final class ImageDragCoordinator: NSObject {
         onStart: (() -> Void)? = nil,
         onEnd: ((Bool) -> Void)? = nil
     ) -> Bool {
-        let dragURL = Self.dragFileURL(for: fileURL)
-        let preview = Self.makePreview(
-            image: previewImage,
-            fileURL: fileURL,
-            maxSide: previewMaxSide
+        beginFilesDrag(
+            entries: [DragFileEntry(fileURL: fileURL, previewImage: previewImage)],
+            from: view,
+            event: event,
+            previewMaxSide: previewMaxSide,
+            onStart: onStart,
+            onEnd: onEnd
         )
+    }
+
+    /// 批量文件出图：保持输入顺序，前 3 张生成圆角叠卡预览（后续复用第 3 张），
+    /// 统一在全部安全名副本暂存完成后执行一次滚动清理，防止批内误删。
+    @discardableResult
+    func beginFilesDrag(
+        entries: [DragFileEntry],
+        from view: NSView,
+        event: NSEvent,
+        previewMaxSide: CGFloat = 120,
+        onStart: (() -> Void)? = nil,
+        onEnd: ((Bool) -> Void)? = nil
+    ) -> Bool {
+        guard !entries.isEmpty else { return false }
+
+        let firstCandidateName = entries[0].fileURL.lastPathComponent
+        guard !isDragging else {
+            Log.event(.export, "drag.image.busy", [
+                "name": firstCandidateName,
+                "count": "\(entries.count)",
+            ])
+            return false
+        }
+        guard view.window != nil else {
+            Log.error(.export, "drag.image.no_window", [
+                "name": firstCandidateName,
+                "count": "\(entries.count)",
+            ])
+            return false
+        }
+
+        let fileManager = FileManager.default
+        let validEntries = entries.filter { entry in
+            guard entry.fileURL.isFileURL, fileManager.fileExists(atPath: entry.fileURL.path) else {
+                Log.error(.export, "drag.image.missing_file", ["name": entry.fileURL.lastPathComponent])
+                return false
+            }
+            return true
+        }
+        guard !validEntries.isEmpty else { return false }
+
+        let aiTier = Self.activeAIOptimizationTier
+        let lastLazyIndex: Int? = aiTier == nil
+            ? nil
+            : validEntries.lastIndex { Self.isStaticImageExtension($0.fileURL.pathExtension) }
+        let sharedBatchDecision = DragTargetDecision()
+        var eagerStagedSet: Set<URL> = []
+        var providers: [LazyDragFileProvider] = []
+        var payload: [(writer: any NSPasteboardWriting, displayName: String, preview: NSImage)] = []
+        payload.reserveCapacity(validEntries.count)
+        var thirdPreview: NSImage?
+
+        for (idx, entry) in validEntries.enumerated() {
+            let preview: NSImage
+            if idx < 3 {
+                let rendered = Self.makePreview(
+                    image: entry.previewImage,
+                    fileURL: entry.fileURL,
+                    maxSide: previewMaxSide
+                )
+                if idx == 2 {
+                    thirdPreview = rendered
+                }
+                preview = rendered
+            } else {
+                preview = thirdPreview ?? Self.makePreview(
+                    image: entry.previewImage,
+                    fileURL: entry.fileURL,
+                    maxSide: previewMaxSide
+                )
+            }
+
+            let writer: any NSPasteboardWriting
+            let displayName: String
+            if let aiTier, Self.isStaticImageExtension(entry.fileURL.pathExtension) {
+                let provider = LazyDragFileProvider(
+                    source: .existingImageFile(entry.fileURL),
+                    tier: aiTier,
+                    decision: sharedBatchDecision,
+                    isLastInBatch: idx == lastLazyIndex
+                )
+                let item = NSPasteboardItem()
+                item.setDataProvider(provider, forTypes: [.fileURL])
+                providers.append(provider)
+                writer = item
+                displayName = entry.fileURL.lastPathComponent
+            } else {
+                let dragURL = Self.dragFileURL(for: entry.fileURL, prune: false)
+                if dragURL != entry.fileURL {
+                    eagerStagedSet.insert(dragURL)
+                    sharedBatchDecision.recordStaged(dragURL)
+                }
+                writer = dragURL as NSURL
+                displayName = dragURL.lastPathComponent
+            }
+            payload.append((writer: writer, displayName: displayName, preview: preview))
+        }
+
+        if !eagerStagedSet.isEmpty {
+            Self.pruneTemporaryFiles(keeping: eagerStagedSet)
+        }
+
         let started = beginDragSession(
-            fileURL: dragURL,
-            preview: preview,
+            items: payload,
+            providers: providers,
             from: view,
             event: event,
             onStart: onStart,
             onEnd: onEnd
         )
-        if !started, dragURL != fileURL {
-            // 未起拖：回收刚建的暂存副本（滚动清理之外再收一次，别留孤儿文件）
-            try? FileManager.default.removeItem(at: dragURL)
+        if !started {
+            // 未起拖：仅回收本次刚建的即时暂存副本（延迟 provider 未触发写盘）
+            Self.cleanupStagedCopies(eagerStagedSet)
         }
         return started
     }
@@ -130,48 +267,75 @@ final class ImageDragCoordinator: NSObject {
     // MARK: - 会话发起
 
     private func beginDragSession(
-        fileURL: URL,
-        preview: NSImage,
+        items payload: [(writer: any NSPasteboardWriting, displayName: String, preview: NSImage)],
+        providers: [LazyDragFileProvider],
         from view: NSView,
         event: NSEvent,
         onStart: (() -> Void)?,
         onEnd: ((Bool) -> Void)?
     ) -> Bool {
+        guard let first = payload.first else { return false }
         guard !isDragging else {
-            Log.event(.export, "drag.image.busy", ["name": fileURL.lastPathComponent])
+            Log.event(.export, "drag.image.busy", [
+                "name": first.displayName,
+                "count": "\(payload.count)",
+            ])
             return false
         }
-        guard fileURL.isFileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
-            Log.error(.export, "drag.image.missing_file", ["name": fileURL.lastPathComponent])
-            return false
+        for entry in payload {
+            if let nsURL = entry.writer as? NSURL, let fileURL = nsURL as URL? {
+                guard fileURL.isFileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
+                    Log.error(.export, "drag.image.missing_file", ["name": entry.displayName])
+                    return false
+                }
+            }
         }
         guard view.window != nil else {
-            Log.error(.export, "drag.image.no_window", ["name": fileURL.lastPathComponent])
+            Log.error(.export, "drag.image.no_window", [
+                "name": first.displayName,
+                "count": "\(payload.count)",
+            ])
             return false
         }
 
-        // 负载：NSURL file-URL ⇒ public.file-url（与 Finder 拖文件一致）
-        let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
         // ⚠️ AppKit 把起拖视图的 visibleRect 当作拖拽影像的裁剪框（NSView.h beginDraggingSession：
         // “The visible area of the view is used as the clip rect”）——从 20pt 圆钮起拖会把
         // 120pt 缩略图剪成纽扣。所以往上找一个容得下预览的祖先视图起拖（不越过窗口 contentView）。
-        let sourceView = dragSourceView(for: view, previewSize: preview.size)
+        let sourceView = dragSourceView(for: view, previewSize: first.preview.size)
         // 热点 = 按下点，缩略图以它为中心（AppKit 按起拖视图的坐标系换算，翻转视图同样成立）
         let location = sourceView.convert(event.locationInWindow, from: nil)
-        let size = preview.size
-        let frame = NSRect(
-            x: (location.x - size.width / 2).rounded(),
-            y: (location.y - size.height / 2).rounded(),
-            width: size.width,
-            height: size.height
-        )
-        item.setDraggingFrame(frame, contents: preview)
+        let isMulti = payload.count > 1
+        let yStep: CGFloat = sourceView.isFlipped ? 4 : -4
 
+        let draggingItems: [NSDraggingItem] = payload.enumerated().map { idx, entry in
+            // 负载：public.file-url（即时 NSURL 或按落点动态提供 URL 的 NSPasteboardItem）
+            let item = NSDraggingItem(pasteboardWriter: entry.writer)
+            let size = entry.preview.size
+            let stackIdx = isMulti ? min(idx, 2) : 0
+            let dx = CGFloat(stackIdx) * 5
+            let dy = CGFloat(stackIdx) * yStep
+            let frame = NSRect(
+                x: (location.x - size.width / 2 + dx).rounded(),
+                y: (location.y - size.height / 2 + dy).rounded(),
+                width: size.width,
+                height: size.height
+            )
+            item.setDraggingFrame(frame, contents: entry.preview)
+            return item
+        }
+
+        dragSessionGeneration &+= 1
+        activeDragProviders = providers
         onStartHandler = onStart
         onEndHandler = onEnd
-        activeFileName = fileURL.lastPathComponent
+        activeItemCount = payload.count
+        let firstName = first.displayName
+        activeFileName = isMulti ? "\(firstName) (+\(payload.count - 1))" : firstName
 
-        let session = sourceView.beginDraggingSession(with: [item], event: event, source: self)
+        let session = sourceView.beginDraggingSession(with: draggingItems, event: event, source: self)
+        if isMulti {
+            session.draggingFormation = .pile
+        }
         // 取消/失败时拖拽影像滑回起点（比原地消失自然）
         session.animatesToStartingPositionsOnCancelOrFail = true
         return true
@@ -209,6 +373,7 @@ extension ImageDragCoordinator: NSDraggingSource {
             isDragging = true
             Log.event(.export, "drag.image.begin", [
                 "name": activeFileName,
+                "count": "\(activeItemCount)",
                 "x": "\(Int(screenPoint.x.rounded()))",
                 "y": "\(Int(screenPoint.y.rounded()))",
             ])
@@ -226,14 +391,25 @@ extension ImageDragCoordinator: NSDraggingSource {
             let dropped = operation != []
             Log.event(.export, "drag.image.end", [
                 "name": activeFileName,
+                "count": "\(activeItemCount)",
                 "dropped": "\(dropped)",
                 "op": "\(operation.rawValue)",
             ])
             let endHandler = onEndHandler
+            let finishedGen = dragSessionGeneration
+            if !activeDragProviders.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, self.dragSessionGeneration == finishedGen else { return }
+                        self.activeDragProviders.removeAll()
+                    }
+                }
+            }
             // 先清状态再回调：回调里若再次发起拖拽（快速连拖）不会被 busy 闸门挡住
             onStartHandler = nil
             onEndHandler = nil
             activeFileName = "-"
+            activeItemCount = 0
             endHandler?(dropped)
         }
     }
@@ -247,9 +423,9 @@ private extension ImageDragCoordinator {
     static let unsafeNameCharacters = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
 
     /// 真正用于拖拽会话的文件 URL：名字安全就用原文件；不安全就在临时目录暂存一份安全名副本。
-    static func dragFileURL(for fileURL: URL) -> URL {
+    static func dragFileURL(for fileURL: URL, prune: Bool = true) -> URL {
         guard isUnsafeFileName(fileURL.lastPathComponent) else { return fileURL }
-        guard let staged = stageSafeNameCopy(of: fileURL) else {
+        guard let staged = stageSafeNameCopy(of: fileURL, prune: prune) else {
             // 暂存失败（磁盘满/权限/只读卷）：宁可拖原名也别让「拖出」整件事失败
             Log.error(.export, "drag.stage.fail", ["name": fileURL.lastPathComponent])
             return fileURL
@@ -288,7 +464,7 @@ private extension ImageDragCoordinator {
     /// 把现成文件「零重编码」暂存成安全文件名：
     /// 硬链接优先（APFS 同卷瞬时完成、不占额外空间），跨卷/不支持时回落字节级复制。
     /// 两种情况都不重新编码图像，耗时 <1ms。
-    static func stageSafeNameCopy(of fileURL: URL) -> URL? {
+    static func stageSafeNameCopy(of fileURL: URL, prune: Bool = true) -> URL? {
         let fileManager = FileManager.default
         let directory = temporaryDirectory
         do {
@@ -321,21 +497,178 @@ private extension ImageDragCoordinator {
                 return nil
             }
         }
-        pruneTemporaryFiles(keeping: staged)
+        if prune {
+            pruneTemporaryFiles(keeping: [staged])
+        }
         return staged
+    }
+
+    static func cleanupStagedCopies(_ urls: Set<URL>) {
+        guard !urls.isEmpty else { return }
+        let fileManager = FileManager.default
+        for url in urls {
+            try? fileManager.removeItem(at: url)
+        }
     }
 }
 
-// MARK: - 临时 PNG 落盘 + 滚动清理
+// MARK: - 临时 AI 优化出图 / PNG 落盘 + 滚动清理
 
 private extension ImageDragCoordinator {
+    static var activeAIOptimizationTier: AIImageQualityTier? {
+        guard let config = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig,
+              config.optimizeClipboardAndDrag else {
+            return nil
+        }
+        return config.defaultTier
+    }
+
+    static func isStaticImageExtension(_ ext: String) -> Bool {
+        switch ext.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "png", "jpg", "jpeg", "heic", "webp":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func decodeCGImage(at url: URL) -> CGImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+            return nil
+        }
+        let imageOptions: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: false]
+        return CGImageSourceCreateImageAtIndex(source, 0, imageOptions as CFDictionary)
+    }
+
+    static func suggestedBaseNameForFileDrag(_ url: URL) -> String {
+        let rawBase = url.deletingPathExtension().lastPathComponent
+        let cleaned = rawBase.replacingOccurrences(of: ":", with: "-")
+        return cleaned.isEmpty ? "Snapcut" : "Snapcut_\(cleaned)"
+    }
+
     static var temporaryDirectory: URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent(temporaryDirectoryName, isDirectory: true)
     }
 
+    /// 按 AI 单图策略缩放并编码临时 .jpg（铺白底）或 .png（窄条图），失败返回 nil 交由调用方无损回退
+    static func writeTemporaryAIOptimizedImage(
+        _ image: CGImage,
+        tier: AIImageQualityTier,
+        suggestedName: String?,
+        originalFileBytes: Int? = nil,
+        prune: Bool = true
+    ) -> URL? {
+        let spec = AIExportPolicy.resolveForSingleImageDelivery(
+            pixelWidth: image.width,
+            pixelHeight: image.height,
+            tier: tier
+        )
+        guard spec.needsDownscale || !spec.preferPNG else {
+            return nil
+        }
+
+        let fileManager = FileManager.default
+        let directory = temporaryDirectory
+        do {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            Log.error(.export, "drag.temp.mkdir_fail", ["err": "\(error.localizedDescription)"])
+            return nil
+        }
+
+        guard let outputImage = renderForTemporaryExport(
+            image,
+            targetWidth: spec.targetWidth,
+            targetHeight: spec.targetHeight,
+            opaqueWhiteBackground: !spec.preferPNG
+        ) else {
+            return nil
+        }
+
+        let ext = spec.preferPNG ? "png" : "jpg"
+        let utType: UTType = spec.preferPNG ? .png : .jpeg
+        let url = directory.appendingPathComponent(
+            temporaryFileName(for: suggestedName, in: directory, fileExtension: ext)
+        )
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            utType.identifier as CFString,
+            1,
+            nil
+        ) else {
+            Log.error(.export, "drag.temp.dest_fail", ["name": url.lastPathComponent])
+            return nil
+        }
+
+        let dpi = max(18.0, 144.0 * Double(outputImage.width) / Double(max(1, image.width)))
+        var properties: [CFString: Any] = [
+            kCGImagePropertyDPIWidth: dpi,
+            kCGImagePropertyDPIHeight: dpi,
+        ]
+        if !spec.preferPNG {
+            properties[kCGImageDestinationLossyCompressionQuality] = spec.jpegQuality
+        }
+        CGImageDestinationAddImage(destination, outputImage, properties as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            try? fileManager.removeItem(at: url)
+            Log.error(.export, "drag.temp.finalize_fail", ["name": url.lastPathComponent])
+            return nil
+        }
+
+        if !spec.needsDownscale,
+           let origBytes = originalFileBytes,
+           origBytes > 0,
+           let outBytes = fileSizeBytes(at: url),
+           outBytes >= origBytes {
+            try? fileManager.removeItem(at: url)
+            return nil
+        }
+
+        if prune {
+            pruneTemporaryFiles(keeping: [url])
+        }
+        return url
+    }
+
+    static func renderForTemporaryExport(
+        _ image: CGImage,
+        targetWidth: Int,
+        targetHeight: Int,
+        opaqueWhiteBackground: Bool
+    ) -> CGImage? {
+        let safeW = max(1, targetWidth)
+        let safeH = max(1, targetHeight)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: UInt32 = opaqueWhiteBackground
+            ? CGImageAlphaInfo.noneSkipLast.rawValue
+            : CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: safeW,
+            height: safeH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: srgb,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        let drawRect = CGRect(x: 0, y: 0, width: safeW, height: safeH)
+        if opaqueWhiteBackground {
+            let white = CGColor(colorSpace: srgb, components: [1, 1, 1, 1])
+                ?? CGColor(red: 1, green: 1, blue: 1, alpha: 1)
+            ctx.setFillColor(white)
+            ctx.fill(drawRect)
+        }
+        ctx.draw(image, in: drawRect)
+        return ctx.makeImage()
+    }
+
     /// 把 CGImage 写成 PNG 到临时目录；成功后清理最旧文件（保留 24 份）
-    static func writeTemporaryPNG(_ image: CGImage, suggestedName: String?) -> URL? {
+    static func writeTemporaryPNG(_ image: CGImage, suggestedName: String?, prune: Bool = true) -> URL? {
         let fileManager = FileManager.default
         let directory = temporaryDirectory
         do {
@@ -367,31 +700,40 @@ private extension ImageDragCoordinator {
             return nil
         }
 
-        pruneTemporaryFiles(keeping: url)
+        if prune {
+            pruneTemporaryFiles(keeping: [url])
+        }
         return url
     }
 
-    /// 文件名：清洗后的 suggestedName，否则 `Snapcut_yyyy-MM-dd_HH-mm-ss_xxxx.png`
-    static func temporaryFileName(for suggestedName: String?, in directory: URL) -> String {
+    /// 文件名：清洗后的 suggestedName，否则 `Snapcut_yyyy-MM-dd_HH-mm-ss_xxxx.<ext>`
+    static func temporaryFileName(
+        for suggestedName: String?,
+        in directory: URL,
+        fileExtension: String = "png"
+    ) -> String {
         if let base = sanitizedBaseName(suggestedName) {
-            var candidate = "\(base).png"
+            var candidate = "\(base).\(fileExtension)"
             if FileManager.default.fileExists(atPath: directory.appendingPathComponent(candidate).path) {
                 // 同名文件还在（1 秒内连拖同一张图）⇒ 加随机尾缀，避免覆盖正在被读取的文件
-                candidate = "\(base)_\(randomSuffix()).png"
+                candidate = "\(base)_\(randomSuffix()).\(fileExtension)"
             }
             return candidate
         }
         let stamp = timestampFormatter.string(from: Date())
-        return "Snapcut_\(stamp)_\(randomSuffix()).png"
+        return "Snapcut_\(stamp)_\(randomSuffix()).\(fileExtension)"
     }
 
     static func sanitizedBaseName(_ raw: String?) -> String? {
         guard var name = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
             return nil
         }
-        if name.lowercased().hasSuffix(".png") {
-            name = String(name.dropLast(4))
+        let lowered = name.lowercased()
+        for suffix in [".png", ".jpg", ".jpeg", ".heic", ".webp"] where lowered.hasSuffix(suffix) {
+            name = String(name.dropLast(suffix.count))
+            break
         }
+        name = name.replacingOccurrences(of: ":", with: "-")
         let illegal = CharacterSet(charactersIn: "/\\:*?\"<>|\n\r\t")
         name = name.components(separatedBy: illegal).joined(separator: "_")
         name = name.trimmingCharacters(in: CharacterSet(charactersIn: " ."))
@@ -402,21 +744,50 @@ private extension ImageDragCoordinator {
         return name.isEmpty ? nil : name
     }
 
+    static func fileSizeBytes(at url: URL) -> Int? {
+        guard let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size > 0 else {
+            return nil
+        }
+        return size
+    }
+
+    static func resolvedAgentHostName(bundleIdentifier: String?) -> String {
+        guard let bundleIdentifier else { return "Agent" }
+        if let running = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier?.caseInsensitiveCompare(bundleIdentifier) == .orderedSame
+        }),
+           let localizedName = running.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !localizedName.isEmpty {
+            return localizedName
+        }
+        if let config = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig {
+            let rules = AgentHostRegistry.mergedRules(userOverrides: config.hostOverrides)
+            if let ruleName = AgentHostRegistry.rule(for: bundleIdentifier, rules: rules)?.displayName
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !ruleName.isEmpty {
+                return ruleName
+            }
+        }
+        return "Agent"
+    }
+
     static func randomSuffix() -> String {
         String(format: "%04x", Int.random(in: 0..<0xFFFF))
     }
 
-    /// 滚动清理：按修改时间新 → 旧保留 24 份，其余删除（保证正在拖的那份永不删）
-    static func pruneTemporaryFiles(keeping current: URL) {
+    /// 滚动清理：按修改时间新 → 旧保留至少 24 份（或本批次数量 + 8），其余删除（保证本批正在拖的文件永不删）
+    static func pruneTemporaryFiles(keeping: Set<URL>) {
         let fileManager = FileManager.default
         let directory = temporaryDirectory
+        let keepLimit = max(maxTemporaryFiles, keeping.count + 8)
         guard let entries = try? fileManager.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.contentModificationDateKey],
             options: [.skipsHiddenFiles]
-        ), entries.count > maxTemporaryFiles else {
+        ), entries.count > keepLimit else {
             return
         }
+        let keepingStandardized = Set(keeping.map(\.standardizedFileURL))
         let sorted = entries.sorted { lhs, rhs in
             let left = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                 ?? .distantPast
@@ -425,8 +796,8 @@ private extension ImageDragCoordinator {
             return left > right
         }
         var removed = 0
-        for url in sorted.dropFirst(maxTemporaryFiles) {
-            if url.standardizedFileURL == current.standardizedFileURL { continue }
+        for url in sorted.dropFirst(keepLimit) {
+            if keepingStandardized.contains(url.standardizedFileURL) { continue }
             if (try? fileManager.removeItem(at: url)) != nil {
                 removed += 1
             }
@@ -524,5 +895,191 @@ private extension ImageDragCoordinator {
             return NSImage(cgImage: source, size: NSSize(width: drawW / scale, height: drawH / scale))
         }
         return NSImage(cgImage: output, size: NSSize(width: drawW / scale, height: drawH / scale))
+    }
+}
+
+// MARK: - 落点感知按需出图（Agent 压图 / 其他应用无损原图）
+
+@MainActor
+private final class DragTargetDecision {
+    private var cachedIsAgent: Bool?
+    private var cachedTargetBundleID: String?
+    private(set) var stagedURLs: Set<URL> = []
+
+    func resolveIfNeeded() -> (isAgent: Bool, targetBundleID: String?) {
+        if let cachedIsAgent {
+            return (cachedIsAgent, cachedTargetBundleID)
+        }
+        let selfBundle = Bundle.main.bundleIdentifier
+        let underMouse = WindowLocator.bundleIdentifier(
+            atGlobalPoint: NSEvent.mouseLocation,
+            excludingPID: getpid()
+        )
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let resolvedBundle: String? = {
+            if let underMouse, underMouse != selfBundle { return underMouse }
+            if let frontBundle, frontBundle != selfBundle { return frontBundle }
+            return nil
+        }()
+        let isAgent: Bool = {
+            guard let config = AppCoordinatorShared.coordinator?.settings.aiWorkflowConfig,
+                  config.optimizeClipboardAndDrag else { return false }
+            let rules = AgentHostRegistry.mergedRules(userOverrides: config.hostOverrides)
+            return AgentHostRegistry.isEnabledAgentHost(bundleIdentifier: resolvedBundle, rules: rules)
+        }()
+        cachedIsAgent = isAgent
+        cachedTargetBundleID = resolvedBundle
+        return (isAgent, resolvedBundle)
+    }
+
+    func recordStaged(_ url: URL) {
+        stagedURLs.insert(url)
+    }
+}
+
+@MainActor
+private final class LazyDragFileProvider: NSObject, NSPasteboardItemDataProvider {
+    enum Source {
+        case cgImage(CGImage, suggestedName: String?)
+        case existingImageFile(URL)
+    }
+
+    let source: Source
+    let tier: AIImageQualityTier
+    let decision: DragTargetDecision
+    let isLastInBatch: Bool
+    private var resolvedURL: URL?
+    private var hasRecordedAudit = false
+
+    init(
+        source: Source,
+        tier: AIImageQualityTier,
+        decision: DragTargetDecision,
+        isLastInBatch: Bool = true
+    ) {
+        self.source = source
+        self.tier = tier
+        self.decision = decision
+        self.isLastInBatch = isLastInBatch
+        super.init()
+    }
+
+    nonisolated func pasteboard(
+        _ pasteboard: NSPasteboard?,
+        item: NSPasteboardItem,
+        provideDataForType type: NSPasteboard.PasteboardType
+    ) {
+        guard type == .fileURL else { return }
+        let url: URL? = MainActor.assumeIsolated {
+            if let existing = resolvedURL {
+                return existing
+            }
+            let (isAgent, targetBundleID) = decision.resolveIfNeeded()
+            let providedURL: URL?
+            var didProduceAIOptimized = false
+            var sourceCGImageForAudit: CGImage?
+            var existingFileURLForAudit: URL?
+            var existingOriginalBytesForAudit: Int?
+
+            switch source {
+            case let .cgImage(cgImage, suggestedName):
+                if isAgent,
+                   let optimized = ImageDragCoordinator.writeTemporaryAIOptimizedImage(
+                       cgImage,
+                       tier: tier,
+                       suggestedName: suggestedName,
+                       originalFileBytes: nil,
+                       prune: false
+                   ) {
+                    providedURL = optimized
+                    didProduceAIOptimized = true
+                    sourceCGImageForAudit = cgImage
+                } else {
+                    providedURL = ImageDragCoordinator.writeTemporaryPNG(
+                        cgImage,
+                        suggestedName: suggestedName,
+                        prune: false
+                    )
+                }
+            case let .existingImageFile(fileURL):
+                let existingBytes = isAgent ? ImageDragCoordinator.fileSizeBytes(at: fileURL) : nil
+                if isAgent,
+                   let decoded = ImageDragCoordinator.decodeCGImage(at: fileURL),
+                   let optimized = ImageDragCoordinator.writeTemporaryAIOptimizedImage(
+                       decoded,
+                       tier: tier,
+                       suggestedName: ImageDragCoordinator.suggestedBaseNameForFileDrag(fileURL),
+                       originalFileBytes: existingBytes,
+                       prune: false
+                   ) {
+                    providedURL = optimized
+                    didProduceAIOptimized = true
+                    sourceCGImageForAudit = decoded
+                    existingFileURLForAudit = fileURL
+                    existingOriginalBytesForAudit = existingBytes
+                } else {
+                    providedURL = ImageDragCoordinator.dragFileURL(for: fileURL, prune: false)
+                }
+            }
+
+            if let providedURL {
+                resolvedURL = providedURL
+                if isAgent && !hasRecordedAudit && didProduceAIOptimized,
+                   let sourceImage = sourceCGImageForAudit {
+                    hasRecordedAudit = true
+                    let origW = max(1, sourceImage.width)
+                    let origH = max(1, sourceImage.height)
+                    let spec = AIExportPolicy.resolveForSingleImageDelivery(
+                        pixelWidth: origW,
+                        pixelHeight: origH,
+                        tier: tier
+                    )
+                    let optimizedBytes = ImageDragCoordinator.fileSizeBytes(at: providedURL) ?? 0
+                    let originalBytes = existingOriginalBytesForAudit
+                    if spec.needsDownscale || originalBytes.map({ optimizedBytes < $0 }) ?? true {
+                        let hostName = ImageDragCoordinator.resolvedAgentHostName(bundleIdentifier: targetBundleID)
+                        let record = AISavingsRecord(
+                            channel: .drag,
+                            targetHostName: hostName,
+                            targetBundleID: targetBundleID,
+                            tier: tier,
+                            originalWidth: origW,
+                            originalHeight: origH,
+                            optimizedWidth: spec.targetWidth,
+                            optimizedHeight: spec.targetHeight,
+                            originalBytes: originalBytes,
+                            optimizedBytes: optimizedBytes,
+                            originalTokens: AIExportPolicy.estimateTokens(width: origW, height: origH),
+                            optimizedTokens: spec.estimatedTokens
+                        )
+                        if existingFileURLForAudit != nil {
+                            AISavingsAuditStore.shared.record(record)
+                        } else {
+                            AISavingsAuditStore.shared.recordAndBackfillOriginalBytesIfNeeded(
+                                record,
+                                sourceImageForFallback: sourceImage,
+                                expectHistoryPNGMatch: false
+                            )
+                        }
+                    }
+                }
+                if providedURL.standardizedFileURL.deletingLastPathComponent()
+                    == ImageDragCoordinator.temporaryDirectory.standardizedFileURL
+                {
+                    decision.recordStaged(providedURL)
+                }
+                ImageDragCoordinator.pruneTemporaryFiles(keeping: decision.stagedURLs)
+                Log.event(.export, "drag.provide", [
+                    "target": targetBundleID ?? "none",
+                    "mode": isAgent ? "ai" : "lossless",
+                    "name": providedURL.lastPathComponent,
+                ])
+            }
+            return providedURL
+        }
+
+        if let url {
+            item.setString(url.absoluteString, forType: .fileURL)
+        }
     }
 }
