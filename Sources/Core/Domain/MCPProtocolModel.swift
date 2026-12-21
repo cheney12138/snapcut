@@ -5,10 +5,24 @@ import Foundation
 public enum MCPToolName: String, CaseIterable, Codable, Sendable {
     case listCaptures = "list_captures"
     case searchVisualMemory = "search_visual_memory"
+    case readCaptureText = "read_capture_text"
     case getCaptureImage = "get_capture_image"
     case cropCapture = "crop_capture"
     case getRecordingStoryboard = "get_recording_storyboard"
     case requestUserCapture = "request_user_capture"
+}
+
+/// 列表/搜索返回的 OCR 文本详略档位
+public enum MCPTextMode: String, CaseIterable, Codable, Sendable {
+    case none
+    case preview
+    case full
+}
+
+/// 列表/搜索 `before` 游标解析结果（时间戳或捕获 ID）
+public enum MCPBeforeCursor: Equatable, Sendable {
+    case timestamp(Date)
+    case recordID(id: String, date: Date?)
 }
 
 /// 独立 MCPHelper 与主 App 之间的捕获 IPC 请求载荷
@@ -328,12 +342,19 @@ public enum MCPProtocol {
     public static let supportedVersions: [String] = ["2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
     public static let serverName = "snapcut-mcp"
-    public static let serverVersion = "0.8.0"
+    public static let serverVersion = "0.8.3"
+
+    public static let serverInstructions: String = """
+    Snapcut local visual memory bridge (100% offline, read-only). Follow a 3-step funnel to save vision tokens:
+    1. Filter first (0 vision tokens): use list_captures(since_minutes, before, offset, has_text, has_annotations, starred_only, app, text_mode) or search_visual_memory(query, before, offset) to narrow down relevant captures; paginate with before/next_before on list_captures or offset/next_offset on search.
+    2. Read text first (0 vision tokens): prefer read_capture_text or list_captures(text_mode="full") whenever you only need OCR text, errors, logs, URLs, window_title, created_at_local, or annotation_text (user notes & boxed-region OCR).
+    3. Fetch pixels only for visual inspection (layout, styling, colors, icons, UI bugs): call get_capture_image or get_recording_storyboard. Omit id or pass id="latest" (with optional filters like app/has_text/has_annotations/since_minutes) to fetch the latest match in one call.
+    """
 
     public static let toolDefinitions: [MCPToolDefinition] = [
         MCPToolDefinition(
             name: .listCaptures,
-            description: "List recent screenshots and screen recordings stored in Snapcut visual memory.",
+            description: "Filter and list recent Snapcut screenshots and recordings without fetching image pixels (0 vision tokens). Supports time window (since_minutes), pagination (before/offset returning has_more, next_before, total), OCR text filter (has_text), user annotations filter (has_annotations), starred_only, app filter, and text_mode ('none' | 'preview' | 'full'). Each item includes annotation_text, window_title, and created_at_local. Combine has_text=true + text_mode='full' to inspect text across recent captures in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -343,6 +364,16 @@ public enum MCPProtocol {
                         "minimum": .int(1),
                         "maximum": .int(30),
                         "default": .int(10),
+                    ]),
+                    "before": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional pagination cursor from previous next_before, or capture ID / ISO-8601 timestamp upper bound."),
+                    ]),
+                    "offset": .object([
+                        "type": .string("integer"),
+                        "description": .string("Optional pagination offset (>= 0)."),
+                        "minimum": .int(0),
+                        "default": .int(0),
                     ]),
                     "kind": .object([
                         "type": .string("string"),
@@ -354,6 +385,29 @@ public enum MCPProtocol {
                         "type": .string("string"),
                         "description": .string("Optional source application name or bundle identifier filter."),
                     ]),
+                    "since_minutes": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional time window in minutes (e.g. 15 for captures from the last 15 minutes)."),
+                        "minimum": .double(0.0),
+                    ]),
+                    "has_text": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional OCR text filter: true returns only captures with recognized text, false returns captures without text."),
+                    ]),
+                    "has_annotations": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional annotation filter: true returns only captures with user annotations, false returns unannotated captures."),
+                    ]),
+                    "starred_only": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, restrict results to starred captures."),
+                    ]),
+                    "text_mode": .object([
+                        "type": .string("string"),
+                        "description": .string("Controls OCR text included per item: 'none' (metadata only), 'preview' (140-char snippet), or 'full' (full OCR text up to 12,000 chars)."),
+                        "enum": .array([.string("none"), .string("preview"), .string("full")]),
+                        "default": .string("preview"),
+                    ]),
                 ]),
                 "required": .array([]),
                 "additionalProperties": .bool(false),
@@ -361,13 +415,13 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .searchVisualMemory,
-            description: "Search Snapcut capture history by OCR text, title, or source app.",
+            description: "Search Snapcut capture history by OCR text, annotation_text, window_title, or source app (0 vision tokens). Supports optional upper bound (before) and offset pagination (has_more, next_offset, total), with created_at_local on returned items. Prefer this or list_captures before fetching image pixels.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "query": .object([
                         "type": .string("string"),
-                        "description": .string("Search query string matched against OCR text, title, and metadata."),
+                        "description": .string("Search query string matched against OCR text, annotation_text, window_title, and metadata."),
                     ]),
                     "app": .object([
                         "type": .string("string"),
@@ -384,20 +438,114 @@ public enum MCPProtocol {
                         "maximum": .int(30),
                         "default": .int(10),
                     ]),
+                    "before": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional capture ID or ISO-8601 timestamp upper bound."),
+                    ]),
+                    "offset": .object([
+                        "type": .string("integer"),
+                        "description": .string("Pagination offset (>= 0) for relevance-ranked results via next_offset."),
+                        "minimum": .int(0),
+                        "default": .int(0),
+                    ]),
+                    "since_minutes": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional time window in minutes."),
+                        "minimum": .double(0.0),
+                    ]),
+                    "has_annotations": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional annotation filter: true returns only captures with user annotations."),
+                    ]),
+                    "text_mode": .object([
+                        "type": .string("string"),
+                        "description": .string("Controls OCR text included per item: 'none', 'preview' (140-char snippet), or 'full' (up to 12,000 chars)."),
+                        "enum": .array([.string("none"), .string("preview"), .string("full")]),
+                        "default": .string("preview"),
+                    ]),
                 ]),
                 "required": .array([.string("query")]),
                 "additionalProperties": .bool(false),
             ])
         ),
         MCPToolDefinition(
-            name: .getCaptureImage,
-            description: "Retrieve a screenshot image from Snapcut by capture ID.",
+            name: .readCaptureText,
+            description: "Read full OCR text, user annotation manifest, and source window metadata of a screenshot with ZERO vision tokens. Prefer this over get_capture_image whenever you only need text, logs, errors, URLs, or annotations. Omit id or pass 'latest' (with optional app/has_text/has_annotations/since_minutes/starred_only filters) to read the most recent match in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "id": .object([
                         "type": .string("string"),
-                        "description": .string("Capture ID returned by list_captures or search_visual_memory."),
+                        "description": .string("Capture ID, or 'latest' (default when omitted) to read the most recent matching screenshot."),
+                        "default": .string("latest"),
+                    ]),
+                    "app": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional source application name or bundle identifier filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "has_text": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional OCR text presence filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "has_annotations": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional user annotation presence filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "starred_only": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, restrict 'latest' selection to starred captures."),
+                    ]),
+                    "since_minutes": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional time window in minutes (used when id is omitted or 'latest')."),
+                        "minimum": .double(0.0),
+                    ]),
+                    "include_annotations": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Whether to include the user annotation text manifest if present."),
+                        "default": .bool(true),
+                    ]),
+                    "refresh_ocr": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, re-run macOS Vision OCR directly on the clean base image instead of using the cached index."),
+                        "default": .bool(false),
+                    ]),
+                ]),
+                "required": .array([]),
+                "additionalProperties": .bool(false),
+            ])
+        ),
+        MCPToolDefinition(
+            name: .getCaptureImage,
+            description: "Fetch a compressed screenshot image for visual inspection (layout, styling, colors, icons, UI bugs). Prefer read_capture_text when you only need text. Omit id or pass 'latest' (optionally with app/has_text/has_annotations/starred_only/since_minutes) to fetch the most recent matching screenshot in one call.",
+            inputSchema: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "id": .object([
+                        "type": .string("string"),
+                        "description": .string("Capture ID returned by list_captures or search_visual_memory, or 'latest' (default when omitted) for the most recent matching screenshot."),
+                        "default": .string("latest"),
+                    ]),
+                    "app": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional source application name or bundle identifier filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "has_text": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional OCR text presence filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "has_annotations": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional user annotation presence filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "starred_only": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, restrict 'latest' selection to starred captures."),
+                    ]),
+                    "since_minutes": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional time window in minutes (used when id is omitted or 'latest')."),
+                        "minimum": .double(0.0),
                     ]),
                     "quality": .object([
                         "type": .string("string"),
@@ -411,19 +559,20 @@ public enum MCPProtocol {
                         "default": .bool(true),
                     ]),
                 ]),
-                "required": .array([.string("id")]),
+                "required": .array([]),
                 "additionalProperties": .bool(false),
             ])
         ),
         MCPToolDefinition(
             name: .cropCapture,
-            description: "Crop a normalized rectangular region (0.0 to 1.0) from an existing screenshot capture.",
+            description: "Crop a normalized rectangular region (0.0 to 1.0) from a screenshot for high-detail visual inspection. Omit id or pass 'latest' to crop the most recent screenshot.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "id": .object([
                         "type": .string("string"),
-                        "description": .string("Capture ID of the screenshot to crop."),
+                        "description": .string("Capture ID of the screenshot to crop, or 'latest' (default when omitted) for the most recent screenshot."),
+                        "default": .string("latest"),
                     ]),
                     "x": .object([
                         "type": .string("number"),
@@ -457,7 +606,6 @@ public enum MCPProtocol {
                     ]),
                 ]),
                 "required": .array([
-                    .string("id"),
                     .string("x"),
                     .string("y"),
                     .string("width"),
@@ -468,13 +616,27 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .getRecordingStoryboard,
-            description: "Generate a storyboard contact sheet and timeline summary for a screen recording.",
+            description: "Generate a storyboard contact sheet and click/hotkey timeline for a screen recording or GIF. Omit id or pass 'latest' (optionally with app/since_minutes/starred_only) to inspect the most recent recording in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "id": .object([
                         "type": .string("string"),
-                        "description": .string("Capture ID of the screen recording."),
+                        "description": .string("Capture ID of the screen recording, or 'latest' (default when omitted) for the most recent recording."),
+                        "default": .string("latest"),
+                    ]),
+                    "app": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional source application name or bundle identifier filter (used when id is omitted or 'latest')."),
+                    ]),
+                    "since_minutes": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional time window in minutes (used when id is omitted or 'latest')."),
+                        "minimum": .double(0.0),
+                    ]),
+                    "starred_only": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, restrict 'latest' selection to starred recordings."),
                     ]),
                     "start_sec": .object([
                         "type": .string("number"),
@@ -499,7 +661,7 @@ public enum MCPProtocol {
                         "default": .bool(true),
                     ]),
                 ]),
-                "required": .array([.string("id")]),
+                "required": .array([]),
                 "additionalProperties": .bool(false),
             ])
         ),
@@ -554,6 +716,7 @@ public enum MCPProtocol {
                 "name": .string(serverName),
                 "version": .string(serverVersion),
             ]),
+            "instructions": .string(serverInstructions),
         ])
     }
 
@@ -597,6 +760,148 @@ public enum MCPProtocol {
             ]),
             "isError": .bool(false),
         ])
+    }
+
+    /// 判定 capture ID 是否为 `latest` 选择器（nil、空串或忽略大小写等于 `"latest"`）
+    public static func isLatestSelector(_ rawID: String?) -> Bool {
+        guard let rawID else { return true }
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed.lowercased() == "latest"
+    }
+
+    /// 解析 `text_mode` 参数（缺失或 `.null` 返回默认值；合法值 `"none" | "preview" | "full"`）
+    public static func parseTextMode(
+        in params: [String: MCPJSONValue],
+        defaultValue: MCPTextMode = .preview
+    ) throws -> MCPTextMode {
+        guard let rawValue = params["text_mode"], rawValue != .null else {
+            return defaultValue
+        }
+        guard let rawString = rawValue.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              let mode = MCPTextMode(rawValue: rawString) else {
+            throw MCPParamError.invalidValue("text_mode", "must be one of: none, preview, full")
+        }
+        return mode
+    }
+
+    /// 解析可选非负有限数字参数（缺失或 `.null` 返回 `nil`）
+    public static func parseOptionalNonNegativeNumber(
+        _ key: String,
+        in params: [String: MCPJSONValue]
+    ) throws -> Double? {
+        guard let rawValue = params[key], rawValue != .null else {
+            return nil
+        }
+        guard let number = rawValue.doubleValue else {
+            throw MCPParamError.invalidValue(key, "must be a number")
+        }
+        guard number.isFinite else {
+            throw MCPParamError.invalidValue(key, "must be a finite number")
+        }
+        guard number >= 0 else {
+            throw MCPParamError.invalidValue(key, "must be >= 0")
+        }
+        return number
+    }
+
+    /// 解析可选布尔参数（缺失或 `.null` 返回 `nil`；非布尔值抛出 `invalidValue`）
+    public static func parseOptionalBool(_ key: String, in params: [String: MCPJSONValue]) throws -> Bool? {
+        guard let rawValue = params[key], rawValue != .null else {
+            return nil
+        }
+        guard let boolValue = rawValue.boolValue else {
+            throw MCPParamError.invalidValue(key, "must be a boolean")
+        }
+        return boolValue
+    }
+
+    /// 解析标准 ISO-8601 时间字符串（支持小数秒、UTC `Z` 及本地时区偏移如 `+08:00`）
+    public static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = fractional.date(from: trimmed) {
+            return date
+        }
+
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
+    }
+
+    /// 格式化为本地时区 ISO-8601 字符串（如 `2026-12-18T15:36:10+08:00`）
+    public static func formatLocalISO8601(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = timeZone
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    /// 解析可选 `before` 分页游标（支持 Snapcut ID、ISO-8601 时间戳或任意历史 ID）
+    public static func parseOptionalBeforeCursor(in params: [String: MCPJSONValue]) throws -> MCPBeforeCursor? {
+        guard let rawValue = params["before"], rawValue != .null else {
+            return nil
+        }
+        guard let rawString = rawValue.stringValue else {
+            throw MCPParamError.invalidValue("before", "must be a non-empty capture ID or ISO-8601 timestamp")
+        }
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw MCPParamError.invalidValue("before", "must be a non-empty capture ID or ISO-8601 timestamp")
+        }
+        if let dashIndex = trimmed.lastIndex(of: "-") {
+            let prefix = String(trimmed[..<dashIndex])
+            let suffix = trimmed[trimmed.index(after: dashIndex)...]
+            if suffix.count >= 4,
+               suffix.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+               let parsedDate = parseISO8601Date(prefix) {
+                return .recordID(id: trimmed, date: parsedDate)
+            }
+        }
+        if let timestamp = parseISO8601Date(trimmed) {
+            return .timestamp(timestamp)
+        }
+        return .recordID(id: trimmed, date: nil)
+    }
+
+    /// 解析可选 `offset` 分页偏移量（缺失或 `.null` 返回 `0`；非整数或 `< 0` 抛错）
+    public static func parseOptionalOffset(in params: [String: MCPJSONValue]) throws -> Int {
+        guard let rawValue = params["offset"], rawValue != .null else {
+            return 0
+        }
+        guard let offset = rawValue.intValue, offset >= 0 else {
+            throw MCPParamError.invalidValue("offset", "must be an integer >= 0")
+        }
+        return offset
+    }
+
+    /// 生成保留换行符、折叠行内水平空白并去空行的 OCR 预览文本
+    public static func makeOCRPreview(_ text: String, maxLength: Int = 140) -> String {
+        guard maxLength > 0 else { return "" }
+        let normalizedNewlines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalizedNewlines
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { line in
+                line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0.isWhitespace })
+                    .joined(separator: " ")
+            }
+            .filter { !$0.isEmpty }
+        let joined = lines.joined(separator: "\n")
+        guard joined.count > maxLength else {
+            return joined
+        }
+        guard maxLength > 1 else {
+            return String(joined.prefix(1))
+        }
+        let prefix = String(joined.prefix(maxLength - 1))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix + "…"
     }
 
     /// 提取必填非空字符串参数（去除首尾空白）

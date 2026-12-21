@@ -24,6 +24,9 @@ final class GroupBackdropPanel: NSPanel {
     var onDragMoved: (() -> Void)?
     var onDragEnd: (() -> Void)?
     var onCloseGroup: (() -> Void)?
+    var onQuickCopy: (() -> Void)?
+    var onSendToAI: (() -> Void)?
+    var onSendToAIContextMenu: ((NSView) -> Void)?
 
     private var backdropView: GroupBackdropView {
         contentView as! GroupBackdropView
@@ -64,11 +67,25 @@ final class GroupBackdropPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if PinWindowController.matchesSendToAIHotkey(event) {
+            onSendToAI?()
+            return true
+        }
+        if PinWindowController.matchesSendToAIMenuHotkey(event) {
+            onSendToAIContextMenu?(backdropView)
+            return true
+        }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let isW = Int(event.keyCode) == kVK_ANSI_W
             || event.charactersIgnoringModifiers?.lowercased() == "w"
         if (mods == .command || mods == [.command, .shift]), isW {
             onCloseGroup?()
+            return true
+        }
+        let isC = Int(event.keyCode) == kVK_ANSI_C
+            || event.charactersIgnoringModifiers?.lowercased() == "c"
+        if mods == .command, isC, let onQuickCopy {
+            onQuickCopy()
             return true
         }
         return super.performKeyEquivalent(with: event)
@@ -195,6 +212,10 @@ private final class GroupBackdropView: NSView {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
             panel?.onCloseGroup?()
+        } else if PinWindowController.matchesSendToAIHotkey(event) {
+            panel?.onSendToAI?()
+        } else if PinWindowController.matchesSendToAIMenuHotkey(event) {
+            panel?.onSendToAIContextMenu?(self)
         } else {
             super.keyDown(with: event)
         }
@@ -229,6 +250,10 @@ final class GroupBorderPanel: NSPanel {
 
     /// 「合并拼图」回调
     var onAssemble: (() -> Void)?
+    /// 「发给 AI」回调
+    var onSendToAI: (() -> Void)?
+    /// 「发给 AI」右键切宿主菜单回调
+    var onSendToAIContextMenu: ((NSView) -> Void)?
     /// 「直接复制拼图」回调
     var onQuickCopy: (() -> Void)?
     /// 「拆分」回调
@@ -270,6 +295,7 @@ final class GroupBorderPanel: NSPanel {
     }
 
     @objc func handleAssemble() { onAssemble?() }
+    @objc func handleSendToAI() { onSendToAI?() }
     @objc func handleQuickCopy() { onQuickCopy?() }
     @objc func handleUngroup() { onUngroup?() }
     @objc func handleCloseGroup() { onCloseGroup?() }
@@ -278,6 +304,7 @@ final class GroupBorderPanel: NSPanel {
     func refresh(count: Int, union: CGRect) {
         borderView.memberCount = count
         borderView.refreshStatusText()
+        borderView.refreshSendToAITooltip()
         let pillW = borderView.preferredPillWidth()
         let pillH = Self.pillHeight
         let m = Self.shadowMargin
@@ -315,6 +342,14 @@ final class GroupBorderPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if PinWindowController.matchesSendToAIHotkey(event) {
+            onSendToAI?()
+            return true
+        }
+        if PinWindowController.matchesSendToAIMenuHotkey(event) {
+            borderView.presentSendToAIMenu()
+            return true
+        }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let isW = Int(event.keyCode) == kVK_ANSI_W
             || event.charactersIgnoringModifiers?.lowercased() == "w"
@@ -347,6 +382,10 @@ final class GroupBorderPanel: NSPanel {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if event.keyCode == 53 {
             onCloseGroup?()
+        } else if PinWindowController.matchesSendToAIHotkey(event) {
+            onSendToAI?()
+        } else if PinWindowController.matchesSendToAIMenuHotkey(event) {
+            borderView.presentSendToAIMenu()
         } else if (event.keyCode == 36 || event.keyCode == 76), mods.isEmpty, triggerPrimaryAction() {
             return
         } else {
@@ -408,6 +447,7 @@ final class GroupBorderView: NSView {
     private let statusLabel = NSTextField(labelWithString: "")
     private let divider = GroupHairlineView()
     private let assembleButton = CollageActionButton(title: "合并拼图", symbol: "rectangle.stack", primary: true)
+    private let sendToAIButton = CollageSecondaryButton(title: "发给 AI", image: TBIcon.image(.sendToAI, pointSize: 10.5))
     private let quickCopyButton = CollageSecondaryButton(title: "复制", symbol: "doc.on.doc")
     private let ungroupButton = CollageSecondaryButton(title: "拆分")
     private let closeGroupButton = CollageIconCloseButton()
@@ -460,6 +500,10 @@ final class GroupBorderView: NSView {
         divider.widthAnchor.constraint(equalToConstant: 0.5).isActive = true
         divider.heightAnchor.constraint(equalToConstant: 14).isActive = true
 
+        sendToAIButton.dynamicTooltipProvider = {
+            AppCoordinatorShared.coordinator?.aiTargetTooltipText() ?? "发给 AI · ⌘↩（右键切目标）"
+        }
+        refreshSendToAITooltip()
         quickCopyButton.toolTip = "直接复制拼图"
         ungroupButton.toolTip = "拆分拼贴组"
         closeGroupButton.toolTip = "关闭整组 (Esc)"
@@ -471,6 +515,7 @@ final class GroupBorderView: NSView {
         pillStack.addArrangedSubview(dragCluster)
         pillStack.addArrangedSubview(divider)
         pillStack.addArrangedSubview(assembleButton)
+        pillStack.addArrangedSubview(sendToAIButton)
         pillStack.addArrangedSubview(quickCopyButton)
         pillStack.addArrangedSubview(ungroupButton)
         pillStack.addArrangedSubview(closeGroupButton)
@@ -483,12 +528,26 @@ final class GroupBorderView: NSView {
     func connectActions(to panel: GroupBorderPanel) {
         assembleButton.target = panel
         assembleButton.action = #selector(GroupBorderPanel.handleAssemble)
+        sendToAIButton.target = panel
+        sendToAIButton.action = #selector(GroupBorderPanel.handleSendToAI)
+        sendToAIButton.onRightClick = { [weak panel] anchor in
+            panel?.onSendToAIContextMenu?(anchor)
+        }
         quickCopyButton.target = panel
         quickCopyButton.action = #selector(GroupBorderPanel.handleQuickCopy)
         ungroupButton.target = panel
         ungroupButton.action = #selector(GroupBorderPanel.handleUngroup)
         closeGroupButton.target = panel
         closeGroupButton.action = #selector(GroupBorderPanel.handleCloseGroup)
+    }
+
+    func refreshSendToAITooltip() {
+        sendToAIButton.toolTip = AppCoordinatorShared.coordinator?.aiTargetTooltipText()
+            ?? "发给 AI · ⌘↩（右键切目标）"
+    }
+
+    func presentSendToAIMenu() {
+        panel?.onSendToAIContextMenu?(sendToAIButton)
     }
 
     func refreshStatusText() {
@@ -536,6 +595,7 @@ final class GroupBorderView: NSView {
         let local = convert(point, from: superview)
         if let hit = super.hitTest(point) {
             if hit === assembleButton || hit.isDescendant(of: assembleButton) { return assembleButton }
+            if hit === sendToAIButton || hit.isDescendant(of: sendToAIButton) { return sendToAIButton }
             if hit === quickCopyButton || hit.isDescendant(of: quickCopyButton) { return quickCopyButton }
             if hit === ungroupButton || hit.isDescendant(of: ungroupButton) { return ungroupButton }
             if hit === closeGroupButton || hit.isDescendant(of: closeGroupButton) { return closeGroupButton }
@@ -554,6 +614,10 @@ final class GroupBorderView: NSView {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if event.keyCode == 53 {
             panel?.onCloseGroup?()
+        } else if PinWindowController.matchesSendToAIHotkey(event) {
+            panel?.onSendToAI?()
+        } else if PinWindowController.matchesSendToAIMenuHotkey(event) {
+            presentSendToAIMenu()
         } else if (event.keyCode == 36 || event.keyCode == 76), mods.isEmpty,
                   panel?.triggerPrimaryAction() == true {
             return
@@ -710,24 +774,29 @@ private final class CollageActionButton: NSButton {
     }
 }
 
-/// 顶栏次级按钮（「复制」「拆分」：柔和悬停底 + 明确语义）
+/// 顶栏次级按钮（「发给 AI」「复制」「拆分」：柔和悬停底 + 明确语义）
 @MainActor
 private final class CollageSecondaryButton: NSButton {
     private var isHot = false
     private var trackingArea: NSTrackingArea?
     private let labelText: String
-    private let hasSymbol: Bool
+    private let hasIcon: Bool
+    var onRightClick: ((NSView) -> Void)?
+    var dynamicTooltipProvider: (() -> String)?
 
-    init(title: String, symbol: String? = nil) {
+    init(title: String, symbol: String? = nil, image: NSImage? = nil) {
         self.labelText = title
-        self.hasSymbol = symbol != nil
+        let resolvedImage = image ?? symbol.map {
+            TBIcon.symbolImage(named: $0, pointSize: 11, weight: .medium, hierarchical: true)
+        }
+        self.hasIcon = resolvedImage != nil
         super.init(frame: .zero)
         isBordered = false
         bezelStyle = .regularSquare
-        if let symbol {
+        if let resolvedImage {
             imagePosition = .imageLeading
             imageHugsTitle = true
-            self.image = TBIcon.symbolImage(named: symbol, pointSize: 11, weight: .medium, hierarchical: true)
+            self.image = resolvedImage
         }
         translatesAutoresizingMaskIntoConstraints = false
         wantsLayer = true
@@ -745,7 +814,8 @@ private final class CollageSecondaryButton: NSButton {
         let textW = (labelText as NSString).size(withAttributes: [
             .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
         ]).width
-        return NSSize(width: ceil(textW) + (hasSymbol ? 30 : 16), height: 22)
+        let iconPadding: CGFloat = hasIcon ? max(14, ceil(image?.size.width ?? 14)) + 16 : 16
+        return NSSize(width: ceil(textW) + iconPadding, height: 22)
     }
 
     override func updateTrackingAreas() {
@@ -767,6 +837,9 @@ private final class CollageSecondaryButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        if let tip = dynamicTooltipProvider?() {
+            toolTip = tip
+        }
         isHot = true
         applyStyle()
     }
@@ -774,6 +847,14 @@ private final class CollageSecondaryButton: NSButton {
     override func mouseExited(with event: NSEvent) {
         isHot = false
         applyStyle()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let onRightClick {
+            onRightClick(self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -787,7 +868,7 @@ private final class CollageSecondaryButton: NSButton {
             let fg = isHot ? DesignTokens.label1 : DesignTokens.label2
             layer?.backgroundColor = isHot ? DesignTokens.fillHover.cgColor : NSColor.clear.cgColor
             contentTintColor = fg
-            attributedTitle = NSAttributedString(string: hasSymbol ? " \(labelText)" : labelText, attributes: [
+            attributedTitle = NSAttributedString(string: hasIcon ? " \(labelText)" : labelText, attributes: [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
                 .foregroundColor: fg,
             ])

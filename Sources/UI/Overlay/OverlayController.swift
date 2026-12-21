@@ -25,10 +25,12 @@ final class OverlayController {
     }
 
     private var windows: [OverlayWindow] = []
-    /// 屏幕级 OverlayWindow 复用池（按 displayID 缓存；连续截图 0ms 复用，闲置 25s 自动驱逐释放 4K GPU 显存）
+    /// 屏幕级 OverlayWindow 复用池（按 displayID 缓存；连续截图 0ms 复用，25s 收缩 33MB 帧缓冲，180s 彻底销毁）
     private var windowPool: [CGDirectDisplayID: OverlayWindow] = [:]
     private var idleEvictTask: Task<Void, Never>?
-    private static let idlePoolEvictDelaySeconds: UInt64 = 25
+    private static let idleShrinkDelaySeconds: UInt64 = 25
+    private static let idlePoolEvictDelaySeconds: UInt64 = 180
+    nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
     private var completion: ((Result) -> Void)?
     private var selectionScreen: NSScreen?
     private var selectionRectGlobal: CGRect?
@@ -78,35 +80,25 @@ final class OverlayController {
     private var scrollHUD: ScrollCaptureHUDPanel?
     private var scrollBottomDetected = false
     private var scrollBottomWork: DispatchWorkItem?
-    /// 双向真实触底/触顶检测（通过全局 scrollWheel 监听区分「主动继续滚却撞墙不增长」与「中途停下来看屏」）：
-    /// 中途停顿无滚轮输入时绝不自动结束；无论是从上往下滚到底，还是从下往上滚到顶，只要撞墙即自动合成
+    /// 双向真实触底/触顶检测（因果一致的墙推 + 橡皮筋回弹双路状态机，纯 Core 域模型驱动）
     private var scrollWheelMonitor: Any?
     private var scrollWheelLocalMonitor: Any?
     private var scrollWheelEverReceived = false
-    private var scrollDownSign: CGFloat = -1
-    private var scrollDownSignCalibrated = false
-    private var lastScrollEventDeltaY: CGFloat = 0
-    private var lastDownScrollTime: CFAbsoluteTime = 0
-    private var lastUpScrollTime: CFAbsoluteTime = 0
-    private var scrollDownEventsSinceGrowth = 0
-    private var scrollUpEventsSinceGrowth = 0
-    private var boundaryWallStaticFrames = 0
-    private var boundaryWallStartTime: CFAbsoluteTime?
-    private var boundaryWallEdge: ScrollBoundaryEdge?
-    private var boundaryWallCheckWork: DispatchWorkItem?
-    /// 最近一次画布「真正增长」（.firstFrame / .appended / .prepended）的时刻。
-    /// 撞墙蓄力期间这个值必须保持不变，才能确认「用户确实在继续滚但画布零增长」。
-    private var lastScrollGrowthTime: CFAbsoluteTime = 0
-    /// 撞墙蓄力起点时的 lastScrollGrowthTime 快照（蓄力期间若画布又长高 = 误判，需重新蓄力）。
-    private var boundaryWallArmedGrowthTime: CFAbsoluteTime = 0
-    private var lastScrollStepOutcome: ScrollStitchPipeline.StepOutcome?
+    private var scrollBoundaryDetector = ScrollBoundaryDetector()
+    private var scrollBoundaryCheckWork: DispatchWorkItem?
+    private var scrollBoundaryCheckDeadline: CFAbsoluteTime = 0
+    private var scrollBoundaryArmedEdge: ScrollBoundaryEdge?
     private var scrollViewportHeightPx = 1
     private var scrollInContainedRegion = false
     /// 串行流式增量拼接管线（actor 隔离，保证严格按采集顺序处理）
     private var scrollPipeline: ScrollStitchPipeline?
     private var scrollFrameInFlight = false
+    private struct BufferedScrollFrame {
+        let image: CGImage
+        let capturedAt: CFAbsoluteTime
+    }
     /// 60fps 突发甩屏防丢帧队列（上限 24 帧，彻底避免高速惯性滚动丢掉中间重叠帧）
-    private var scrollFrameQueue: [CGImage] = []
+    private var scrollFrameQueue: [BufferedScrollFrame] = []
     private static let maxBufferedScrollFrames = 24
     private var scrollSessionToken = 0
     private var scrollAcceptedCount = 0
@@ -169,6 +161,24 @@ final class OverlayController {
 
     // MARK: - 会话
 
+    init() {
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task {
+                await SCKCapture.shared.invalidateDisplayCache()
+            }
+        }
+    }
+
+    deinit {
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     /// 启动后离屏静默预热（绝不抢前台焦点）：
     /// 仅轻量触发输入源元数据加载，避免冷启动即常驻分配 33–90 MB 4K 覆盖层 GPU 显存与工具栏面板。
     func warmup() {
@@ -181,23 +191,45 @@ final class OverlayController {
         idleEvictTask = nil
     }
 
+    private func isOverlayIdle(epoch: Int) -> Bool {
+        overlaySessionEpoch == epoch
+            && windows.isEmpty
+            && editorSession == nil
+            && scrollController == nil
+            && recordingPhase == nil
+            && recordingControlBar == nil
+    }
+
     private func scheduleIdleEviction(epoch: Int) {
         cancelIdleEviction()
         idleEvictTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: Self.idlePoolEvictDelaySeconds * 1_000_000_000)
-            guard !Task.isCancelled,
-                  let self,
-                  self.overlaySessionEpoch == epoch,
-                  self.windows.isEmpty,
-                  self.editorSession == nil,
-                  self.scrollController == nil,
-                  self.recordingPhase == nil,
-                  self.recordingControlBar == nil else {
+            try? await Task.sleep(nanoseconds: Self.idleShrinkDelaySeconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.isOverlayIdle(epoch: epoch) else {
+                return
+            }
+            self.shrinkIdleOverlayWindows()
+
+            let remainingSeconds = Self.idlePoolEvictDelaySeconds > Self.idleShrinkDelaySeconds
+                ? Self.idlePoolEvictDelaySeconds - Self.idleShrinkDelaySeconds
+                : 0
+            if remainingSeconds > 0 {
+                try? await Task.sleep(nanoseconds: remainingSeconds * 1_000_000_000)
+            }
+            guard !Task.isCancelled, self.isOverlayIdle(epoch: epoch) else {
                 return
             }
             self.idleEvictTask = nil
             self.evictIdleOverlayResources()
         }
+    }
+
+    private func shrinkIdleOverlayWindows() {
+        var shrunkCount = 0
+        for pooled in windowPool.values where !pooled.isVisible {
+            pooled.shrinkBackingStoreForIdle()
+            shrunkCount += 1
+        }
+        Log.event(.overlay, "overlay.pool.shrunk", ["windows": "\(shrunkCount)"])
     }
 
     private func evictIdleOverlayResources() {
@@ -548,7 +580,21 @@ final class OverlayController {
         Task { [weak self] in
             guard let self else { return }
             let start = DispatchTime.now()
-            if let screen = targetScreen {
+            let primaryFreeze: Task<CGImage?, Never>? = targetScreen.flatMap { screen in
+                self.startFrozenImageTask(for: screen, epoch: epoch)
+            }
+            // 与 SCK 异步抓帧并行预建或还原隐藏空壳窗口（不 orderFront、不显示，绝不会入镜）
+            if let screen = targetScreen,
+               let targetID = DisplayRegistry.displayID(of: screen) {
+                if let pooled = self.windowPool[targetID] {
+                    if !pooled.isVisible, pooled.frame != screen.frame {
+                        pooled.syncScreenGeometry(screen)
+                    }
+                } else {
+                    self.windowPool[targetID] = OverlayWindow(screen: screen, controller: self)
+                }
+            }
+            if let screen = targetScreen, primaryFreeze != nil {
                 _ = await self.ensureFrozenImage(for: screen, epoch: epoch)
             }
             // 若用户在冻结几十毫秒内已按 Esc 取消，直接丢弃，绝不迟到弹窗
@@ -591,18 +637,19 @@ final class OverlayController {
             onShown?()
 
             guard followMouseAcrossScreens else { return }
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else {
+                return
+            }
             let presentID = presentScreen.flatMap { DisplayRegistry.displayID(of: $0) }
             for sibling in NSScreen.screens {
-                guard epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else { break }
+                guard !Task.isCancelled, epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else {
+                    break
+                }
                 guard let siblingID = DisplayRegistry.displayID(of: sibling), siblingID != presentID else {
                     continue
                 }
-                guard let frozen = await self.ensureFrozenImage(for: sibling, epoch: epoch) else {
-                    continue
-                }
-                guard epoch == self.overlaySessionEpoch, self.canFollowCursorAcrossScreens else { break }
-                let warmWin = self.sessionOverlayWindow(for: sibling)
-                warmWin.installFrozenImage(frozen)
+                _ = await self.ensureFrozenImage(for: sibling, epoch: epoch)
             }
         }
     }
@@ -638,6 +685,36 @@ final class OverlayController {
         Log.event(.overlay, "overlay.refocus")
     }
 
+    /// 按显示器启动去重冻结帧采集任务（在 @MainActor 上直接算出物理像素尺寸，立即在后台并发抓帧）
+    private func startFrozenImageTask(for screen: NSScreen, epoch: Int) -> Task<CGImage?, Never>? {
+        guard epoch == overlaySessionEpoch,
+              let displayID = DisplayRegistry.displayID(of: screen) else {
+            return nil
+        }
+        if let cached = frozenImages[displayID] {
+            return Task.detached(priority: .userInitiated) { () -> CGImage? in cached }
+        }
+        if let inflight = displayCaptureTasks[displayID] {
+            return inflight
+        }
+        let pixelSize = CGSize(
+            width: screen.frame.width * screen.backingScaleFactor,
+            height: screen.frame.height * screen.backingScaleFactor
+        )
+        let task = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            do {
+                return try await SCKCapture.shared.captureDisplay(displayID: displayID, pixelSize: pixelSize)
+            } catch {
+                Log.error(.capture, "freeze.fail", [
+                    "display": "\(displayID)", "err": "\(error)",
+                ])
+                return nil
+            }
+        }
+        displayCaptureTasks[displayID] = task
+        return task
+    }
+
     /// 按显示器去重采集冻结帧（防快速甩鼠重复屏捕）
     private func ensureFrozenImage(for screen: NSScreen, epoch: Int) async -> CGImage? {
         guard epoch == overlaySessionEpoch,
@@ -647,20 +724,8 @@ final class OverlayController {
         if let cached = frozenImages[displayID] {
             return cached
         }
-        if let inflight = displayCaptureTasks[displayID] {
-            return await inflight.value
-        }
-        let task = Task<CGImage?, Never> {
-            do {
-                return try await SCKCapture.shared.captureDisplay(displayID: displayID)
-            } catch {
-                Log.error(.capture, "freeze.fail", [
-                    "display": "\(displayID)", "err": "\(error)",
-                ])
-                return nil
-            }
-        }
-        displayCaptureTasks[displayID] = task
+        let task = displayCaptureTasks[displayID] ?? startFrozenImageTask(for: screen, epoch: epoch)
+        guard let task else { return nil }
         let image = await task.value
         if epoch == overlaySessionEpoch {
             displayCaptureTasks[displayID] = nil
@@ -815,7 +880,17 @@ final class OverlayController {
         windows = [newWin]
 
         if let frozen = frozenForVision {
-            startSmartVisionDetectionIfNeeded(frozen: frozen, screen: targetScreen, window: newWin)
+            let epoch = overlaySessionEpoch
+            DispatchQueue.main.async { [weak self, weak newWin] in
+                MainActor.assumeIsolated {
+                    guard let self, let newWin, self.overlaySessionEpoch == epoch else { return }
+                    self.startSmartVisionDetectionIfNeeded(
+                        frozen: frozen,
+                        screen: newWin.owningScreen,
+                        window: newWin
+                    )
+                }
+            }
         }
     }
 
@@ -879,10 +954,12 @@ final class OverlayController {
                 Log.event(.overlay, "overlay.smart.textLines", ["count": "\(textLines.count)"])
             }
 
-            // Lane 4：1x 正交灰度图 → 快速表格 → 文本行精修表格
-            let tablesLane = Task { @MainActor [weak self, weak window] in
-                let gray = await detector.makeOrthogonalGrayImage(in: frozen, screenFrame: screenFrame)
+            // Lane 4：1x 正交灰度图 → 快速表格 → 文本行精修表格（让路 70ms + .utility 优先级，避免抢占首帧与轻量视觉探测）
+            let tablesLane = Task(priority: .utility) { @MainActor [weak self, weak window] in
+                try? await Task.sleep(nanoseconds: 70_000_000)
                 guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
+                let gray = await detector.makeOrthogonalGrayImage(in: frozen, screenFrame: screenFrame)
+                guard !Task.isCancelled, self.overlaySessionEpoch == epoch else { return }
                 window?.updateSmartOrthogonalGray(gray)
 
                 var fastTables: [DetectedVisualTable] = []
@@ -1087,8 +1164,11 @@ final class OverlayController {
         scrollFrameInFlight = false
         scrollFrameQueue.removeAll()
         scrollPipeline = nil
-        lastScrollStepOutcome = nil
-        resetBoundaryWall()
+        scrollBoundaryCheckWork?.cancel()
+        scrollBoundaryCheckWork = nil
+        scrollBoundaryCheckDeadline = 0
+        scrollBoundaryArmedEdge = nil
+        scrollBoundaryDetector.reset()
         unregisterScrollHotKeys()
         removeScrollWheelMonitor()
         scrollBottomWork?.cancel()
@@ -1105,15 +1185,6 @@ final class OverlayController {
         scrollInitialSelection = nil
         scrollBottomDetected = false
         scrollWheelEverReceived = false
-        scrollDownSign = -1
-        scrollDownSignCalibrated = false
-        lastScrollEventDeltaY = 0
-        lastDownScrollTime = 0
-        lastUpScrollTime = 0
-        scrollDownEventsSinceGrowth = 0
-        scrollUpEventsSinceGrowth = 0
-        lastScrollGrowthTime = 0
-        boundaryWallArmedGrowthTime = 0
         scrollInContainedRegion = false
         scrollEverScrolled = false
         // 焦点屏语义：滚动态只可能挂在 scrollScreen 上，其余屏窗口不换态
@@ -1135,17 +1206,39 @@ final class OverlayController {
     private func installScrollWheelMonitor() {
         removeScrollWheelMonitor()
         scrollWheelMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            let deltaY = event.scrollingDeltaY
-            guard abs(deltaY) >= 0.25 else { return }
+            let deltaY = Double(event.scrollingDeltaY)
+            let isMomentum = !event.momentumPhase.isEmpty
+            let isDiscreteMouse = !event.hasPreciseScrollingDeltas
+            let isGestureEnd = event.phase == .ended
+                || event.phase == .cancelled
+                || event.momentumPhase == .ended
+                || event.momentumPhase == .cancelled
+            guard abs(deltaY) >= 0.15 || isGestureEnd else { return }
             MainActor.assumeIsolated {
-                self?.handleGlobalScrollWheel(deltaY: deltaY)
+                self?.handleGlobalScrollWheel(
+                    deltaY: deltaY,
+                    isMomentum: isMomentum,
+                    isDiscreteMouse: isDiscreteMouse,
+                    isGestureEnd: isGestureEnd
+                )
             }
         }
         scrollWheelLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            let deltaY = event.scrollingDeltaY
-            if abs(deltaY) >= 0.25 {
+            let deltaY = Double(event.scrollingDeltaY)
+            let isMomentum = !event.momentumPhase.isEmpty
+            let isDiscreteMouse = !event.hasPreciseScrollingDeltas
+            let isGestureEnd = event.phase == .ended
+                || event.phase == .cancelled
+                || event.momentumPhase == .ended
+                || event.momentumPhase == .cancelled
+            if abs(deltaY) >= 0.15 || isGestureEnd {
                 MainActor.assumeIsolated {
-                    self?.handleGlobalScrollWheel(deltaY: deltaY)
+                    self?.handleGlobalScrollWheel(
+                        deltaY: deltaY,
+                        isMomentum: isMomentum,
+                        isDiscreteMouse: isDiscreteMouse,
+                        isGestureEnd: isGestureEnd
+                    )
                 }
             }
             return event
@@ -1165,31 +1258,27 @@ final class OverlayController {
 
     /// 监听全局滚轮/触控板手势（支持双向：从上往下滑触底 & 从下往上滑触顶）：
     /// 中途停下来看屏（无滚轮输入）绝不误判到底，随时允许按 Enter 结束。
-    private func handleGlobalScrollWheel(deltaY: CGFloat) {
+    private func handleGlobalScrollWheel(
+        deltaY: Double,
+        isMomentum: Bool,
+        isDiscreteMouse: Bool,
+        isGestureEnd: Bool
+    ) {
         guard scrollController != nil else { return }
-        if !scrollWheelEverReceived {
+        if !scrollWheelEverReceived, abs(deltaY) >= 0.15 {
             scrollWheelEverReceived = true
             Log.event(.scroll, "scroll.wheel.first", ["deltaY": String(format: "%.2f", deltaY)])
         }
-        lastScrollEventDeltaY = deltaY
-        let now = CFAbsoluteTimeGetCurrent()
-        let orientedDown = deltaY * scrollDownSign
-        if orientedDown > 0 {
-            lastDownScrollTime = now
-            scrollDownEventsSinceGrowth += 1
-            scrollUpEventsSinceGrowth = 0
-        } else if orientedDown < 0 {
-            lastUpScrollTime = now
-            scrollUpEventsSinceGrowth += 1
-            scrollDownEventsSinceGrowth = 0
-        }
-        // SCStream 在画面静止时 0 推帧：若停在底缘/顶缘且无滚动条/橡皮筋动画，仍由滚轮输入兜底触发撞墙检测
-        if !scrollBottomDetected,
-           scrollEverScrolled,
-           let outcome = lastScrollStepOutcome,
-           let edge = activeBoundaryWallEdge(outcome) {
-            armBoundaryWall(edge: edge, fromFrame: false)
-        }
+        let sample = ScrollWheelSample(
+            timestamp: CFAbsoluteTimeGetCurrent(),
+            rawDeltaY: deltaY,
+            isMomentum: isMomentum,
+            isDiscreteMouse: isDiscreteMouse,
+            isGestureEnd: isGestureEnd
+        )
+        let queueDrained = !scrollFrameInFlight && scrollFrameQueue.isEmpty
+        let decision = scrollBoundaryDetector.recordWheel(sample, queueDrained: queueDrained)
+        applyScrollBoundaryDecision(decision)
     }
 
     private func unregisterScrollHotKeys() {
@@ -1812,11 +1901,25 @@ final class OverlayController {
 
     // MARK: - OCR / 贴图（端口驱动）
 
-    private func makeHistoryMetadata(for session: EditorSession) -> HistoryCaptureMetadata {
-        HistoryCaptureMetadata(
-            sourceApp: previousApp?.localizedName,
-            sourceBundleID: previousApp?.bundleIdentifier,
-            windowTitle: nil,
+    private func resolveCaptureContext(
+        forGlobalRect rect: CGRect,
+        fallbackApp: NSRunningApplication? = nil
+    ) -> (sourceApp: String?, sourceBundleID: String?, windowTitle: String?) {
+        WindowLocator.captureContext(
+            forGlobalRect: rect,
+            fallbackApp: fallbackApp ?? previousApp
+        )
+    }
+
+    private func makeHistoryMetadata(
+        for session: EditorSession,
+        context: (sourceApp: String?, sourceBundleID: String?, windowTitle: String?)? = nil
+    ) -> HistoryCaptureMetadata {
+        let ctx = context ?? resolveCaptureContext(forGlobalRect: session.selectionGlobal)
+        return HistoryCaptureMetadata(
+            sourceApp: ctx.sourceApp,
+            sourceBundleID: ctx.sourceBundleID,
+            windowTitle: ctx.windowTitle,
             baseImage: session.baseImage,
             canvasSize: session.selectionGlobal.size,
             annotations: session.store.annotations,
@@ -1943,10 +2046,11 @@ final class OverlayController {
 
     /// 直达动作的历史元数据：没有编辑会话、也没有标注层，只留原图与来源 App
     private func makeSmartDirectHistoryMetadata(for image: CGImage, rect: CGRect) -> HistoryCaptureMetadata {
-        HistoryCaptureMetadata(
-            sourceApp: previousApp?.localizedName,
-            sourceBundleID: previousApp?.bundleIdentifier,
-            windowTitle: nil,
+        let ctx = resolveCaptureContext(forGlobalRect: rect)
+        return HistoryCaptureMetadata(
+            sourceApp: ctx.sourceApp,
+            sourceBundleID: ctx.sourceBundleID,
+            windowTitle: ctx.windowTitle,
             baseImage: image,
             canvasSize: rect.size,
             annotations: [],
@@ -2007,12 +2111,11 @@ final class OverlayController {
     }
 
     private func finishSmartDirectSendToAI(image: CGImage, rect: CGRect) {
+        let metadata = makeSmartDirectHistoryMetadata(for: image, rect: rect)
         let completion = self.completion
         end(restorePreviousApp: false, restoreSettingsFocus: false)
         CaptureSoundPlayer.play()
-        AppCoordinatorShared.deps?.history.record(
-            image, metadata: makeSmartDirectHistoryMetadata(for: image, rect: rect)
-        )
+        AppCoordinatorShared.deps?.history.record(image, metadata: metadata)
         Log.event(.overlay, "overlay.smart.directSendToAI.wire", [
             "pxW": "\(image.width)", "pxH": "\(image.height)",
         ])
@@ -2047,15 +2150,14 @@ final class OverlayController {
     }
 
     private func finishSmartDirectPin(image: CGImage, rect: CGRect, on screen: NSScreen) {
+        let metadata = makeSmartDirectHistoryMetadata(for: image, rect: rect)
         PinWindowController.recordExternalFrontmostApp(previousApp)
         let completion = self.completion
         // 先裁图已完成，这里放心收遮罩；焦点暂不切走（贴图要立刻上屏，且避免闪切）
         end(restorePreviousApp: false)
         let pinned = PinWindowController.pin(image, atGlobalRect: rect, on: screen)
         CaptureSoundPlayer.play()
-        AppCoordinatorShared.deps?.history.record(
-            image, metadata: makeSmartDirectHistoryMetadata(for: image, rect: rect)
-        )
+        AppCoordinatorShared.deps?.history.record(image, metadata: metadata)
         Log.event(.pin, "pin.wire", [
             "pxW": "\(image.width)", "pxH": "\(image.height)", "src": "smart.direct",
         ])
@@ -2092,12 +2194,11 @@ final class OverlayController {
     }
 
     private func finishSmartDirectOCR(image: CGImage, rect: CGRect, on screen: NSScreen) {
+        let metadata = makeSmartDirectHistoryMetadata(for: image, rect: rect)
         let completion = self.completion
         // 先裁图已完成，这里放心收遮罩（浮层不需要遮罩与工具栏）
         end(restorePreviousApp: false)
-        AppCoordinatorShared.deps?.history.record(
-            image, metadata: makeSmartDirectHistoryMetadata(for: image, rect: rect)
-        )
+        AppCoordinatorShared.deps?.history.record(image, metadata: metadata)
         Log.event(.ocr, "ocr.start", [
             "pxW": "\(image.width)", "pxH": "\(image.height)", "src": "smart.direct",
         ])
@@ -2193,17 +2294,11 @@ final class OverlayController {
         scrollScreen = screen
         scrollBottomDetected = false
         scrollWheelEverReceived = false
-        scrollDownSign = -1
-        scrollDownSignCalibrated = false
-        lastScrollEventDeltaY = 0
-        lastDownScrollTime = 0
-        lastUpScrollTime = 0
-        scrollDownEventsSinceGrowth = 0
-        scrollUpEventsSinceGrowth = 0
-        lastScrollGrowthTime = 0
-        boundaryWallArmedGrowthTime = 0
-        lastScrollStepOutcome = nil
-        resetBoundaryWall()
+        scrollBoundaryCheckWork?.cancel()
+        scrollBoundaryCheckWork = nil
+        scrollBoundaryCheckDeadline = 0
+        scrollBoundaryArmedEdge = nil
+        scrollBoundaryDetector.reset()
         scrollInContainedRegion = false
         scrollEverScrolled = false
 
@@ -2340,6 +2435,12 @@ final class OverlayController {
     /// 采样帧串行入口：确保同一时刻仅有一帧进入拼接管线，同时用有界 FIFO 缓冲（上限 24 帧）
     /// 承接 60fps 高速甩屏突发帧，绝不随意覆盖中间重叠帧。
     private func handleScrollFrame(_ frame: CGImage) {
+        handleBufferedScrollFrame(
+            BufferedScrollFrame(image: frame, capturedAt: CFAbsoluteTimeGetCurrent())
+        )
+    }
+
+    private func handleBufferedScrollFrame(_ buffered: BufferedScrollFrame) {
         guard scrollController != nil, let pipeline = scrollPipeline else {
             Log.event(.scroll, "scroll.frame.dropAfterStop")
             return
@@ -2348,11 +2449,13 @@ final class OverlayController {
             if scrollFrameQueue.count >= Self.maxBufferedScrollFrames {
                 scrollFrameQueue.removeFirst()
             }
-            scrollFrameQueue.append(frame)
+            scrollFrameQueue.append(buffered)
             return
         }
         scrollFrameInFlight = true
         let token = scrollSessionToken
+        let frame = buffered.image
+        let capturedAt = buffered.capturedAt
         Task.detached(priority: .userInitiated) { [weak self] in
             let outcome = await pipeline.push(frame)
             await MainActor.run {
@@ -2362,10 +2465,10 @@ final class OverlayController {
                     self.scrollFrameQueue.removeAll()
                     return
                 }
-                self.applyScrollStepOutcome(outcome)
+                self.applyScrollStepOutcome(outcome, capturedAt: capturedAt)
                 if !self.scrollFrameQueue.isEmpty {
                     let next = self.scrollFrameQueue.removeFirst()
-                    self.handleScrollFrame(next)
+                    self.handleBufferedScrollFrame(next)
                 }
             }
         }
@@ -2380,141 +2483,70 @@ final class OverlayController {
         return .capturing(screens: screens, heightPx: scrollStitchedHeightPx)
     }
 
-    private enum ScrollBoundaryEdge {
-        case bottom
-        case top
+    private func applyScrollBoundaryDecision(_ decision: ScrollBoundaryDecision) {
+        switch decision {
+        case .none:
+            scrollBoundaryCheckWork?.cancel()
+            scrollBoundaryCheckWork = nil
+            scrollBoundaryCheckDeadline = 0
+            scrollBoundaryArmedEdge = nil
+
+        case .pending(let edge, let nextCheckIn):
+            if scrollBoundaryArmedEdge != edge {
+                scrollBoundaryArmedEdge = edge
+                var fields = scrollBoundaryDetector.diagnosticFields(at: CFAbsoluteTimeGetCurrent())
+                fields["edge"] = edge.rawValue
+                Log.event(.scroll, "scroll.bottom.wallArm", fields)
+            }
+            scheduleScrollBoundaryCheck(after: nextCheckIn)
+
+        case .reached(let edge, let reason):
+            scrollBoundaryCheckWork?.cancel()
+            scrollBoundaryCheckWork = nil
+            scrollBoundaryCheckDeadline = 0
+            scrollBoundaryArmedEdge = nil
+            detectScrollBottom(isTop: edge == .top, reason: reason.rawValue)
+
+        case .revoke:
+            scrollBoundaryCheckWork?.cancel()
+            scrollBoundaryCheckWork = nil
+            scrollBoundaryCheckDeadline = 0
+            scrollBoundaryArmedEdge = nil
+            revokeBottomIfNeeded()
+        }
     }
 
-    /// 双向边界撞墙检测：
-    /// - 向下滑到底：位于画布最底缘 + 最近 1.25s 内有向下滚动输入；
-    /// - 从下往上滑到顶：位于画布最顶缘（posY ≤ edgeTolerance）+ 最近 1.25s 内有向上滚动输入；
-    /// 中途停下来看屏无滚动输入时恒返 nil，绝不误触发自动结束。
-    private func activeBoundaryWallEdge(_ outcome: ScrollStitchPipeline.StepOutcome) -> ScrollBoundaryEdge? {
-        guard scrollEverScrolled else { return nil }
+    private func scheduleScrollBoundaryCheck(after delay: TimeInterval) {
+        let clampedDelay = max(0.02, delay)
         let now = CFAbsoluteTimeGetCurrent()
-        let edgeTolerance = boundaryEdgeTolerance(outcome)
-        let atBottomEdge = outcome.viewportPosition >= outcome.maxViewportPosition - edgeTolerance
-        if atBottomEdge && (now - lastDownScrollTime) <= 1.25 && scrollDownEventsSinceGrowth >= 1 {
-            return .bottom
-        }
-        let atTopEdge = outcome.viewportPosition <= edgeTolerance
-        if atTopEdge && (now - lastUpScrollTime) <= 1.25 && scrollUpEventsSinceGrowth >= 1 {
-            return .top
-        }
-        return nil
-    }
-
-    /// 边界容差：原实现 maxViewportPosition / 4 在 4K Retina 下只有约 20pt，
-    /// macOS 浏览器触底橡皮筋回弹轻易移动 50–160px，立刻被顶出「atEdge」判定 ⇒ 放宽到 64–220pt。
-    private func boundaryEdgeTolerance(_ outcome: ScrollStitchPipeline.StepOutcome) -> Int {
-        min(220, max(64, outcome.maxViewportPosition / 5))
-    }
-
-    private func resetBoundaryWall() {
-        boundaryWallCheckWork?.cancel()
-        boundaryWallCheckWork = nil
-        boundaryWallStaticFrames = 0
-        boundaryWallStartTime = nil
-        boundaryWallEdge = nil
-    }
-
-    private func armBoundaryWall(edge: ScrollBoundaryEdge, fromFrame: Bool) {
-        let now = CFAbsoluteTimeGetCurrent()
-        if boundaryWallEdge != edge || boundaryWallStartTime == nil {
-            boundaryWallCheckWork?.cancel()
-            boundaryWallCheckWork = nil
-            boundaryWallEdge = edge
-            boundaryWallStartTime = now
-            boundaryWallStaticFrames = 0
-            // 记录蓄力起点的画布增长时刻：排空期间只要这个值不变，就说明用户在撞墙而非真在滚
-            boundaryWallArmedGrowthTime = lastScrollGrowthTime
-            Log.event(.scroll, "scroll.bottom.wallArm", [
-                "edge": edge == .top ? "top" : "bottom",
-                "posY": "\(lastScrollStepOutcome?.viewportPosition ?? -1)",
-                "maxPosY": "\(lastScrollStepOutcome?.maxViewportPosition ?? -1)",
-                "downEvts": "\(scrollDownEventsSinceGrowth)",
-                "upEvts": "\(scrollUpEventsSinceGrowth)",
-            ])
-        }
-        if fromFrame {
-            boundaryWallStaticFrames += 1
-        }
-        let start = boundaryWallStartTime ?? now
-        let elapsed = now - start
-        let queueDrained = !scrollFrameInFlight && scrollFrameQueue.isEmpty
-        // 关键修复（2026-11-26 4K 60fps 实机病例）：
-        // 4K 下 SCStream 即使画面完全静止也持续 57fps 推帧（17.5ms/帧），而单帧解码耗时 17~20ms，
-        // 导致 scrollFrameInFlight/scrollFrameQueue 永远非空——此前硬要求 queueDrained 导致触底永远不触发！
-        // 现改为：只要蓄力 ≥ 0.36s 且画布零增长，并且满足「已连续处理 ≥ 3 帧无增长（确认队列里没有滞后的滚动帧）」
-        // 或「队列已排空（静止 0 推帧场景）」，即可立刻确认触底/触顶。
-        let confirmedStalled = boundaryWallStaticFrames >= 2 || (queueDrained && elapsed >= 0.26)
-        if elapsed >= 0.22,
-           lastScrollGrowthTime == boundaryWallArmedGrowthTime,
-           confirmedStalled {
-            resetBoundaryWall()
-            detectScrollBottom(isTop: edge == .top)
+        let desiredDeadline = now + clampedDelay
+        if scrollBoundaryCheckWork != nil, desiredDeadline >= scrollBoundaryCheckDeadline - 0.01 {
             return
         }
-        guard boundaryWallCheckWork == nil else { return }
-        scheduleBoundaryWallCheck(expectedEdge: edge, delay: max(0.04, 0.22 - elapsed))
-    }
-
-    private func scheduleBoundaryWallCheck(expectedEdge: ScrollBoundaryEdge, delay: TimeInterval) {
-        boundaryWallCheckWork?.cancel()
+        scrollBoundaryCheckWork?.cancel()
+        scrollBoundaryCheckDeadline = desiredDeadline
         let token = scrollSessionToken
         let work = DispatchWorkItem { [weak self] in
             guard let self,
                   self.scrollSessionToken == token,
-                  self.scrollController != nil,
-                  !self.scrollBottomDetected,
-                  self.scrollEverScrolled
+                  self.scrollController != nil
             else {
                 return
             }
-            self.boundaryWallCheckWork = nil
-            guard let outcome = self.lastScrollStepOutcome else { return }
-            let now = CFAbsoluteTimeGetCurrent()
-            // 蓄力期间画布又长高了 ⇒ 用户在正常滚动而非撞墙，作废本次蓄力
-            guard self.lastScrollGrowthTime == self.boundaryWallArmedGrowthTime else {
-                self.resetBoundaryWall()
-                return
-            }
+            self.scrollBoundaryCheckWork = nil
+            self.scrollBoundaryCheckDeadline = 0
             let queueDrained = !self.scrollFrameInFlight && self.scrollFrameQueue.isEmpty
-            let elapsed = self.boundaryWallStartTime.map { now - $0 } ?? 0
-            // 若尚未观测到足够多的静止确认帧且队列仍在处理中，继续每 60ms 复核（上限等待队列排空或 ≥2 静止帧）
-            if self.boundaryWallStaticFrames < 2 && !queueDrained {
-                if elapsed < 1.8 {
-                    self.scheduleBoundaryWallCheck(expectedEdge: expectedEdge, delay: 0.06)
-                } else {
-                    self.resetBoundaryWall()
-                }
-                return
-            }
-            let tolerance = self.boundaryEdgeTolerance(outcome)
-            let atExpectedEdge = expectedEdge == .bottom
-                ? outcome.viewportPosition >= outcome.maxViewportPosition - tolerance
-                : outcome.viewportPosition <= tolerance
-            let relevantScrollTime = expectedEdge == .bottom ? self.lastDownScrollTime : self.lastUpScrollTime
-            let relevantEvents = expectedEdge == .bottom
-                ? self.scrollDownEventsSinceGrowth
-                : self.scrollUpEventsSinceGrowth
-            // 主路径：仍满足完整边界条件；兼容路径：队列消化耗时吃掉了 1.25s 窗口，
-            // 但用户确实在蓄力期间向该方向滚过且当前仍在边上 ⇒ 同样认。
-            let matched = self.activeBoundaryWallEdge(outcome) == expectedEdge
-                || (atExpectedEdge && (now - relevantScrollTime) <= 2.2 && relevantEvents >= 1)
-            guard matched else {
-                self.resetBoundaryWall()
-                return
-            }
-            self.resetBoundaryWall()
-            self.detectScrollBottom(isTop: expectedEdge == .top)
+            let decision = self.scrollBoundaryDetector.evaluate(
+                at: CFAbsoluteTimeGetCurrent(),
+                queueDrained: queueDrained
+            )
+            self.applyScrollBoundaryDecision(decision)
         }
-        boundaryWallCheckWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        scrollBoundaryCheckWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + clampedDelay, execute: work)
     }
 
-    private func applyScrollStepOutcome(_ outcome: ScrollStitchPipeline.StepOutcome) {
-        lastScrollStepOutcome = outcome
+    private func applyScrollStepOutcome(_ outcome: ScrollStitchPipeline.StepOutcome, capturedAt: CFAbsoluteTime) {
         scrollAcceptedCount = outcome.frameCount
         scrollStitchedHeightPx = outcome.canvasHeight
         if outcome.viewportHeight > 0 {
@@ -2522,10 +2554,43 @@ final class OverlayController {
         }
         scrollEverScrolled = outcome.hasScrolled
 
+        let frameKind: ScrollFrameKind
         switch outcome.status {
         case .firstFrame:
-            lastScrollGrowthTime = CFAbsoluteTimeGetCurrent()
-            resetBoundaryWall()
+            frameKind = .firstFrame
+        case .appended(let growthRows, _):
+            frameKind = .appended(growthRows: growthRows)
+        case .prepended(let growthRows, _):
+            frameKind = .prepended(growthRows: growthRows)
+        case .staticFrame:
+            frameKind = .staticFrame
+        case .contained(let positionY, _):
+            frameKind = .contained(positionY: positionY)
+        case .skipped:
+            frameKind = .skipped
+        }
+
+        let observation = ScrollFrameObservation(
+            capturedAt: capturedAt,
+            processedAt: CFAbsoluteTimeGetCurrent(),
+            kind: frameKind,
+            viewportPosition: outcome.viewportPosition,
+            maxViewportPosition: outcome.maxViewportPosition,
+            viewportHeight: outcome.viewportHeight,
+            hasScrolled: outcome.hasScrolled,
+            queueDrained: !scrollFrameInFlight && scrollFrameQueue.isEmpty
+        )
+        let wasCalibrated = scrollBoundaryDetector.downSignCalibrated
+        let decision = scrollBoundaryDetector.recordFrame(observation)
+        if !wasCalibrated && scrollBoundaryDetector.downSignCalibrated {
+            Log.event(.scroll, "scroll.wheel.calibrated", [
+                "downSign": "\(Int(scrollBoundaryDetector.downSign))",
+                "via": scrollBoundaryDetector.lastCalibrationVia ?? "?",
+            ])
+        }
+
+        switch outcome.status {
+        case .firstFrame:
             scrollInContainedRegion = false
             Log.event(.scroll, "scroll.frame.n", [
                 "n": "1", "pxH": "\(outcome.canvasHeight)", "prepMs": "\(outcome.prepMs)",
@@ -2533,19 +2598,9 @@ final class OverlayController {
             scrollHUD?.update(state: .waiting)
 
         case .staticFrame:
-            // 仅当用户在底缘继续下滚或顶缘继续上滚撞墙不增长时累计（持续 ≥ 0.32s；若画面静止不再推帧则由定时器接力确认）
-            if let edge = activeBoundaryWallEdge(outcome) {
-                armBoundaryWall(edge: edge, fromFrame: true)
-            } else {
-                resetBoundaryWall()
-            }
+            break
 
         case .skipped:
-            // 触底橡皮筋/滚动条淡出会偶发一帧 skip：只要仍在底缘/顶缘撞墙就保留已蓄力的计时，
-            // 否则会反复把已经蓄了一半的触底计时器清零，用户永远等不到自动合成。
-            if activeBoundaryWallEdge(outcome) == nil {
-                resetBoundaryWall()
-            }
             var fields: [String: String] = [
                 "afterN": "\(outcome.frameCount)",
                 "prepMs": "\(outcome.prepMs)",
@@ -2569,18 +2624,7 @@ final class OverlayController {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
 
         case .appended(let growthRows, let totalHeight):
-            // 首次向下扩展时自动校准向下滚轮方向符号（兼容自然滚动/反向滚动/第三方鼠标工具）
-            if !scrollDownSignCalibrated && abs(lastScrollEventDeltaY) >= 0.5 {
-                scrollDownSign = lastScrollEventDeltaY > 0 ? 1 : -1
-                scrollDownSignCalibrated = true
-                Log.event(.scroll, "scroll.wheel.calibrated", ["downSign": "\(Int(scrollDownSign))", "via": "down"])
-            }
-            scrollDownEventsSinceGrowth = 0
-            scrollUpEventsSinceGrowth = 0
-            lastScrollGrowthTime = CFAbsoluteTimeGetCurrent()
-            resetBoundaryWall()
             scrollInContainedRegion = false
-            revokeBottomIfNeeded()
             Log.event(.scroll, "scroll.frame.n", [
                 "n": "\(outcome.frameCount)",
                 "pxH": "\(totalHeight)",
@@ -2594,18 +2638,7 @@ final class OverlayController {
             scrollHUD?.pulseOnGrowth()
 
         case .prepended(let growthRows, let totalHeight):
-            // 首次向上扩展（从下往上滑）时自动校准向下符号 = 当前滚轮符号取反
-            if !scrollDownSignCalibrated && abs(lastScrollEventDeltaY) >= 0.5 {
-                scrollDownSign = lastScrollEventDeltaY > 0 ? -1 : 1
-                scrollDownSignCalibrated = true
-                Log.event(.scroll, "scroll.wheel.calibrated", ["downSign": "\(Int(scrollDownSign))", "via": "up"])
-            }
-            scrollDownEventsSinceGrowth = 0
-            scrollUpEventsSinceGrowth = 0
-            lastScrollGrowthTime = CFAbsoluteTimeGetCurrent()
-            resetBoundaryWall()
             scrollInContainedRegion = false
-            revokeBottomIfNeeded()
             Log.event(.scroll, "scroll.frame.n", [
                 "n": "\(outcome.frameCount)",
                 "pxH": "\(totalHeight)",
@@ -2618,23 +2651,20 @@ final class OverlayController {
             scrollHUD?.pulseOnGrowth()
 
         case .contained(let positionY, let totalHeight):
-            // 若是在画布底缘继续下滚或顶缘继续上滚（例如 macOS 边界橡皮筋回弹），视作触底/触顶而非回滚
-            if let edge = activeBoundaryWallEdge(outcome) {
-                armBoundaryWall(edge: edge, fromFrame: true)
-                return
+            if !scrollBoundaryDetector.isSuppressingContainedHUD {
+                scrollInContainedRegion = true
+                Log.event(.scroll, "scroll.frame.contained", [
+                    "posY": "\(positionY)",
+                    "maxPosY": "\(outcome.maxViewportPosition)",
+                    "pxH": "\(totalHeight)",
+                    "prepMs": "\(outcome.prepMs)",
+                    "estMs": "\(outcome.estMs)",
+                ])
+                scrollHUD?.update(state: currentHUDState())
             }
-            resetBoundaryWall()
-            scrollInContainedRegion = true
-            revokeBottomIfNeeded()
-            Log.event(.scroll, "scroll.frame.contained", [
-                "posY": "\(positionY)",
-                "maxPosY": "\(outcome.maxViewportPosition)",
-                "pxH": "\(totalHeight)",
-                "prepMs": "\(outcome.prepMs)",
-                "estMs": "\(outcome.estMs)",
-            ])
-            scrollHUD?.update(state: currentHUDState())
         }
+
+        applyScrollBoundaryDecision(decision)
     }
 
     private func revokeBottomIfNeeded() {
@@ -2651,7 +2681,7 @@ final class OverlayController {
     }
 
     /// 到底/到顶：底缘 2pt 绿条 + HUD 切确认态 + 0.6s 后自动合成（无需用户动作）。
-    private func detectScrollBottom(isTop: Bool = false) {
+    private func detectScrollBottom(isTop: Bool = false, reason: String = "wallPush") {
         guard !scrollBottomDetected else { return }
         guard scrollEverScrolled else {
             Log.event(.scroll, "scroll.bottom.skipNoScroll")
@@ -2660,6 +2690,7 @@ final class OverlayController {
         scrollBottomDetected = true
         Log.event(.scroll, "scroll.bottom.detected", [
             "edge": isTop ? "top" : "bottom",
+            "reason": reason,
             "frames": "\(scrollAcceptedCount)",
             "pxH": "\(scrollStitchedHeightPx)",
         ])
@@ -2704,14 +2735,17 @@ final class OverlayController {
         guard let controller = scrollController, let pipeline = scrollPipeline else { return }
         scrollBottomWork?.cancel()
         scrollBottomWork = nil
-        lastScrollStepOutcome = nil
-        resetBoundaryWall()
+        scrollBoundaryCheckWork?.cancel()
+        scrollBoundaryCheckWork = nil
+        scrollBoundaryCheckDeadline = 0
+        scrollBoundaryArmedEdge = nil
+        scrollBoundaryDetector.reset()
         scrollDroppedHintWork?.cancel()
         scrollDroppedHintWork = nil
         removeScrollWheelMonitor()
         scrollSessionToken += 1
 
-        let trailingFrames = scrollFrameQueue
+        let trailingFrames = scrollFrameQueue.map(\.image)
         scrollFrameQueue.removeAll()
         scrollFrameInFlight = false
 
@@ -2830,21 +2864,13 @@ final class OverlayController {
                 return
             }
 
-            let externalPrevApp: NSRunningApplication? = {
-                guard let prev = savedPrevApp,
-                      prev.processIdentifier != NSRunningApplication.current.processIdentifier,
-                      prev.bundleIdentifier != Bundle.main.bundleIdentifier else {
-                    return nil
-                }
-                return prev
-            }()
-            let sourceAppName = externalPrevApp?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let sourceBundleID = externalPrevApp?.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ctx = WindowLocator.captureContext(forGlobalRect: pinRect, fallbackApp: savedPrevApp)
             let sourceMeta: HistoryCaptureMetadata? =
-                ((sourceAppName?.isEmpty == false) || (sourceBundleID?.isEmpty == false))
+                (ctx.sourceApp != nil || ctx.sourceBundleID != nil || ctx.windowTitle != nil)
                 ? HistoryCaptureMetadata(
-                    sourceApp: (sourceAppName?.isEmpty == false) ? sourceAppName : nil,
-                    sourceBundleID: (sourceBundleID?.isEmpty == false) ? sourceBundleID : nil
+                    sourceApp: ctx.sourceApp,
+                    sourceBundleID: ctx.sourceBundleID,
+                    windowTitle: ctx.windowTitle
                 )
                 : nil
             AppCoordinatorShared.deps?.history.record(finalImage, metadata: sourceMeta)
@@ -2861,7 +2887,7 @@ final class OverlayController {
                     image: finalImage,
                     scale: scrollScale ?? 2.0,
                     viewportHeightPx: savedViewportHeightPx,
-                    sourceApp: (sourceAppName?.isEmpty == false) ? sourceAppName : nil,
+                    sourceApp: ctx.sourceApp,
                     previousApp: savedPrevApp,
                     pinRect: pinRect,
                     preferredScreen: screen,
@@ -2973,8 +2999,7 @@ final class OverlayController {
                 lastSelectionGlobal = rect
                 lastExportScale = max(1, screen.backingScaleFactor)
                 lastExportScreen = screen
-                let sourceAppName = previousApp?.localizedName
-                let sourceBundleID = previousApp?.bundleIdentifier
+                let ctx = resolveCaptureContext(forGlobalRect: rect)
                 if isPinAfterCopy {
                     PinWindowController.recordExternalFrontmostApp(previousApp)
                 }
@@ -2987,9 +3012,9 @@ final class OverlayController {
                         AppCoordinatorShared.deps?.history.record(
                             image,
                             metadata: HistoryCaptureMetadata(
-                                sourceApp: sourceAppName,
-                                sourceBundleID: sourceBundleID,
-                                windowTitle: nil,
+                                sourceApp: ctx.sourceApp,
+                                sourceBundleID: ctx.sourceBundleID,
+                                windowTitle: ctx.windowTitle,
                                 baseImage: image,
                                 canvasSize: rect.size,
                                 annotations: [],
@@ -3014,9 +3039,10 @@ final class OverlayController {
             let sourceScale = honorsAfterCapture
                 ? session.scale
                 : max(1, session.screen.backingScaleFactor)
+            let ctx = resolveCaptureContext(forGlobalRect: session.selectionGlobal)
             lastExportSnapshot = session.makeExportSnapshot(
-                sourceApp: previousApp?.localizedName,
-                windowTitle: nil
+                sourceApp: ctx.sourceApp,
+                windowTitle: ctx.windowTitle
             )
             lastExportScale = sourceScale
             lastSelectionGlobal = toolbarAnchorRectGlobal(for: session)
@@ -3032,7 +3058,10 @@ final class OverlayController {
                 "pxW": "\(finalImage.width)",
                 "pxH": "\(finalImage.height)",
             ])
-            AppCoordinatorShared.deps?.history.record(finalImage, metadata: makeHistoryMetadata(for: session))   // 任何导出都写历史
+            AppCoordinatorShared.deps?.history.record(
+                finalImage,
+                metadata: makeHistoryMetadata(for: session, context: ctx)
+            )   // 任何导出都写历史
             if case .quickSave = action {
                 let completion = self.completion
                 end(restorePreviousApp: shouldRestorePreviousApp)

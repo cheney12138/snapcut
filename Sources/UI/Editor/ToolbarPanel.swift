@@ -1018,35 +1018,21 @@ final class ToolbarPanel: NSPanel {
             pillHeight: SmartToolAttributePillPanel.pillHeight,
             gap: SmartToolAttributePillPanel.gapFromBar
         )
-        if styleMode,
-           let annotGlobal = selectedAnnotationGlobalRect,
-           !annotGlobal.isNull,
-           !annotGlobal.isEmpty {
-            pill.showNearAnnotation(
-                rectGlobal: annotGlobal,
-                barRect: barGlobal,
-                visible: visible,
-                preferBelow: preferBelow,
-                animated: animated
-            )
+        // 始终稳稳贴在主工具栏外侧，绝不飞到标注旁边遮挡画布：
+        // 当前有激活工具时锚定在对应工具按钮（画完松手位置纹丝不动），纯选择态锚在主工具栏水平中心
+        let anchorGlobal: CGRect
+        if let anchorBtn, session.currentTool != .none {
+            anchorGlobal = convertToScreen(anchorBtn.convert(anchorBtn.bounds, to: nil))
         } else {
-            // 样式模式无具体坐标时兜底锚在工具栏水平中心；绘制态锚在当前工具按钮
-            let anchorGlobal: CGRect
-            if styleMode {
-                anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
-            } else if let anchorBtn {
-                anchorGlobal = convertToScreen(anchorBtn.convert(anchorBtn.bounds, to: nil))
-            } else {
-                anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
-            }
-            pill.show(
-                anchoredTo: anchorGlobal,
-                barRect: barGlobal,
-                visible: visible,
-                preferBelow: preferBelow,
-                animated: animated
-            )
+            anchorGlobal = CGRect(x: barGlobal.midX, y: barGlobal.maxY, width: 1, height: 1)
         }
+        pill.show(
+            anchoredTo: anchorGlobal,
+            barRect: barGlobal,
+            visible: visible,
+            preferBelow: preferBelow,
+            animated: animated
+        )
     }
 
     /// 仅在 `backdropStyle.enabled == true` 且工具栏可见时，在主工具栏外侧（避让 SmartToolAttributePillPanel）展开微调胶囊

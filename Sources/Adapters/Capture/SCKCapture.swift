@@ -27,12 +27,25 @@ enum CaptureError: LocalizedError, Equatable {
 actor SCKCapture {
     static let shared = SCKCapture()
 
+    private var cachedDisplayFilters: [CGDirectDisplayID: SCContentFilter] = [:]
+
+    func invalidateDisplayCache() {
+        cachedDisplayFilters.removeAll()
+    }
+
     /// 启动后静默预热 SCShareableContent + SCScreenshotManager 首帧 GPU/Metal 管线：
     /// 拍一张 64×64 微缩帧即可提前完成 WindowServer 握手与着色器编译，把重启后首次 F1 从 ~1s 压到 ~35ms
     func warmup() async {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-              let display = content.displays.first else { return }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else {
+            return
+        }
+        var filters: [CGDirectDisplayID: SCContentFilter] = [:]
+        for display in content.displays {
+            filters[display.displayID] = SCContentFilter(display: display, excludingWindows: [])
+        }
+        cachedDisplayFilters = filters
+        guard let display = content.displays.first,
+              let filter = filters[display.displayID] else { return }
         let config = SCStreamConfiguration()
         config.width = 64
         config.height = 64
@@ -41,12 +54,7 @@ actor SCKCapture {
         _ = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
     }
 
-    func captureDisplay(displayID: CGDirectDisplayID) async throws -> CGImage {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw CaptureError.displayNotFound
-        }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+    func captureDisplay(displayID: CGDirectDisplayID, pixelSize: CGSize? = nil) async throws -> CGImage {
         let config = SCStreamConfiguration()
         // ⚠️ 默认 .nominal 会返回降采样图（逻辑分辨率），坐标按物理像素裁剪就会越界
         // （病例：屏幕下方选区 pxH=80 而非 500）。.exact = 显示器原生像素。
@@ -54,14 +62,65 @@ actor SCKCapture {
         // ⚠️ SCStreamConfiguration 默认输出 1920×1080（宽高以像素计，头文件实锤）——
         // 这就是「截图变模糊」的根因。CGDisplayPixelsWide 在缩放模式下返回的是
         // 当前模式像素（1728）而非面板物理像素（3456）——必须用 frame × backingScale。
-        let physical = NSScreen.screens.first {
-            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+        let targetW: Int
+        let targetH: Int
+        if let pixelSize, pixelSize.width > 0, pixelSize.height > 0 {
+            targetW = Int(pixelSize.width)
+            targetH = Int(pixelSize.height)
+        } else {
+            let physical = NSScreen.screens.first {
+                ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) == displayID
+            }
+            targetW = Int((physical?.frame.width ?? 1728) * (physical?.backingScaleFactor ?? 2))
+            targetH = Int((physical?.frame.height ?? 1117) * (physical?.backingScaleFactor ?? 2))
         }
-        config.width = Int((physical?.frame.width ?? 1728) * (physical?.backingScaleFactor ?? 2))
-        config.height = Int((physical?.frame.height ?? 1117) * (physical?.backingScaleFactor ?? 2))
+        config.width = targetW
+        config.height = targetH
         config.showsCursor = false
         config.scalesToFit = false
+
+        if let cachedFilter = cachedDisplayFilters[displayID] {
+            let shotStart = DispatchTime.now()
+            do {
+                let image = try await SCScreenshotManager.captureImage(contentFilter: cachedFilter, configuration: config)
+                let shotMs = Int(
+                    Double(DispatchTime.now().uptimeNanoseconds - shotStart.uptimeNanoseconds) / 1_000_000
+                )
+                Log.event(.capture, "capture.freeze.ok", [
+                    "cache": "hit",
+                    "display": "\(displayID)",
+                    "shotMs": "\(shotMs)",
+                ])
+                return image
+            } catch {
+                cachedDisplayFilters.removeAll()
+            }
+        }
+
+        let contentStart = DispatchTime.now()
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let contentMs = Int(
+            Double(DispatchTime.now().uptimeNanoseconds - contentStart.uptimeNanoseconds) / 1_000_000
+        )
+        var refreshedFilters: [CGDirectDisplayID: SCContentFilter] = [:]
+        for display in content.displays {
+            refreshedFilters[display.displayID] = SCContentFilter(display: display, excludingWindows: [])
+        }
+        cachedDisplayFilters = refreshedFilters
+        guard let filter = refreshedFilters[displayID] else {
+            throw CaptureError.displayNotFound
+        }
+        let shotStart = DispatchTime.now()
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let shotMs = Int(
+            Double(DispatchTime.now().uptimeNanoseconds - shotStart.uptimeNanoseconds) / 1_000_000
+        )
+        Log.event(.capture, "capture.freeze.ok", [
+            "cache": "miss",
+            "display": "\(displayID)",
+            "contentMs": "\(contentMs)",
+            "shotMs": "\(shotMs)",
+        ])
         return image
     }
 

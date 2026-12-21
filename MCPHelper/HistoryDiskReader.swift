@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 
 /// 经 AI 导出策略瘦身并编码后的 MCP 图像负载
 struct EncodedMCPImage: Equatable, Sendable {
@@ -153,6 +154,95 @@ struct HistoryDiskReader: Sendable {
     /// 解码记录主图：截图读 `<id>.png`（`includeAnnotations == false` 时优先 `<id>.base.png`），录屏/GIF 读 `<id>.jpg` 缩略图（缺失时兜底 `<id>.png`）
     func loadCGImage(for record: HistoryRecord, includeAnnotations: Bool = true) -> CGImage? {
         loadCGImageWithOrigin(for: record, includeAnnotations: includeAnnotations)?.image
+    }
+
+    /// 使用 macOS Vision 对给定图像执行实时高精度 OCR（失败安全返回 `""`）
+    func recognizeTextLive(from image: CGImage) -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return ""
+        }
+
+        guard let observations = request.results, !observations.isEmpty else {
+            return ""
+        }
+
+        let lines = observations.compactMap { observation -> String? in
+            guard let text = observation.topCandidates(1).first?.string
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                return nil
+            }
+            return text
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// 获取矢量标注框选区域（矩形/椭圆/聚光灯/高亮）的文本：
+    /// - 若 sidecar 已缓存 `regionOCRTexts` 且非 `forceRefresh`，0ms 直接返回；
+    /// - 否则按需裁切底图（存在马赛克脱敏时改用最终成品图，严防泄露已打码内容）执行 Vision OCR（上限 8 个区域）。
+    func recognizeAnnotationRegions(
+        for record: HistoryRecord,
+        payload: EditableSessionPayload,
+        forceRefresh: Bool = false,
+        maxRegions: Int = 8
+    ) -> [Int: String] {
+        if !forceRefresh {
+            let cached = payload.regionOCRByIndex
+            if !cached.isEmpty {
+                return cached
+            }
+        }
+
+        let hasOCRableAnnotation = payload.annotations.contains { annotation in
+            switch annotation.shape {
+            case .rect, .ellipse, .spotlight, .highlight:
+                return true
+            case .mosaic, .text, .sequence, .arrow, .ruler:
+                return false
+            }
+        }
+        guard hasOCRableAnnotation, maxRegions > 0 else {
+            return [:]
+        }
+
+        let hasMosaic = AnnotationManifestFormatter.hasMosaicRedaction(in: payload.annotations)
+        guard let loaded = loadCGImageWithOrigin(for: record, includeAnnotations: hasMosaic) else {
+            return [:]
+        }
+
+        var results: [Int: String] = [:]
+        var processedRegions = 0
+        for (idx, annotation) in payload.annotations.enumerated() {
+            if processedRegions >= maxRegions {
+                break
+            }
+            guard let cropRect = AnnotationManifestFormatter.ocrCropRectInPixels(
+                for: annotation,
+                canvasSize: payload.canvasSize,
+                imageWidth: loaded.image.width,
+                imageHeight: loaded.image.height
+            ) else {
+                continue
+            }
+            processedRegions += 1
+            guard let cropped = loaded.image.cropping(to: cropRect) else {
+                continue
+            }
+            let text = recognizeTextLive(from: cropped)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                results[idx] = text
+            }
+        }
+        return results
     }
 
     /// 读取历史记录对应磁盘图像文件的字节数（0 额外编码）
@@ -357,6 +447,7 @@ private struct DiskHistoryIndexEntry: Decodable, Sendable {
     let mediaFilePath: String?
     let mediaDuration: TimeInterval?
     let mediaFileSizeBytes: Int64?
+    let annotationText: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -373,6 +464,7 @@ private struct DiskHistoryIndexEntry: Decodable, Sendable {
         case mediaFilePath
         case mediaDuration
         case mediaFileSizeBytes
+        case annotationText
     }
 
     init(from decoder: Decoder) throws {
@@ -391,6 +483,7 @@ private struct DiskHistoryIndexEntry: Decodable, Sendable {
         mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
         mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
         mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
+        annotationText = try container.decodeIfPresent(String.self, forKey: .annotationText)
     }
 
     var historyRecord: HistoryRecord {
@@ -408,7 +501,8 @@ private struct DiskHistoryIndexEntry: Decodable, Sendable {
             mediaKind: mediaKind,
             mediaFilePath: mediaFilePath,
             mediaDuration: mediaDuration,
-            mediaFileSizeBytes: mediaFileSizeBytes
+            mediaFileSizeBytes: mediaFileSizeBytes,
+            annotationText: annotationText
         )
     }
 }

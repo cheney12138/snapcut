@@ -584,8 +584,8 @@ final class PinContentView: NSView {
             return
         }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        if matchesSendToAIHotkey(keyCode: keyCode, mods: mods) {
-            controller?.sendToAI()
+        if PinWindowController.matchesSendToAIHotkey(event) {
+            controller?.sendToAI(preferGroup: true)
             return
         }
         let isL = keyCode == kVK_ANSI_L || event.charactersIgnoringModifiers?.lowercased() == "l"
@@ -635,25 +635,6 @@ final class PinContentView: NSView {
         super.keyDown(with: event)
     }
 
-    private func resolvedSendToAIHotkey() -> (raw: String, spec: HotkeySpec?) {
-        let raw = (AppCoordinatorShared.coordinator?.settings.editorHotkey(for: "sendToAI") ?? "cmd+return")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let spec = raw.isEmpty ? nil : HotkeySpec.parse(raw, allowBare: false)
-        return (raw, spec)
-    }
-
-    private func matchesSendToAIHotkey(keyCode: Int, mods: NSEvent.ModifierFlags) -> Bool {
-        let (raw, spec) = resolvedSendToAIHotkey()
-        guard !raw.isEmpty else { return false }
-        if let spec {
-            let targetMods = EditorKeyRouter.nsEventFlags(spec.modifiers)
-            guard mods == targetMods else { return false }
-            return UInt32(keyCode) == spec.keyCode
-                || (Int(spec.keyCode) == kVK_Return && keyCode == kVK_ANSI_KeypadEnter)
-        }
-        return mods == .command && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
-    }
-
     private func buildContextMenu() -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -672,23 +653,33 @@ final class PinContentView: NSView {
         liveTextItem.state = isLiveTextActive ? .on : .off
         liveTextItem.isEnabled = hasLiveText || isLiveTextActive
         let aiHostSuffix = AppCoordinatorShared.coordinator?.preferredAIHostLabel().map { "（\($0)）" } ?? ""
-        let (rawSendHotkey, sendSpec) = resolvedSendToAIHotkey()
+        let (rawSendHotkey, sendSpec) = PinWindowController.resolvedSendToAIHotkey()
         let isDefaultSendHotkey = sendSpec?.modifiers == .command && sendSpec.map { Int($0.keyCode) == kVK_Return } == true
         let sendHotkeyTitleSuffix: String = {
             guard !rawSendHotkey.isEmpty, !isDefaultSendHotkey else { return "" }
             let compact = HotkeySpec.compactDisplay(rawSendHotkey)
             return compact.isEmpty ? "" : " (\(compact))"
         }()
+        let isGrouped = controller?.inGroup == true
         let sendItem = NSMenuItem(
-            title: "发给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)",
+            title: isGrouped
+                ? "发整组拼图给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)"
+                : "发给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)",
             action: #selector(menuSendToAI),
             keyEquivalent: isDefaultSendHotkey ? "\r" : ""
         )
         if isDefaultSendHotkey {
             sendItem.keyEquivalentModifierMask = [.command]
         }
-        var items: [NSMenuItem] = [
-            sendItem,
+        var items: [NSMenuItem] = [sendItem]
+        if isGrouped {
+            items.append(NSMenuItem(
+                title: "仅发当前贴图给 AI\(aiHostSuffix)",
+                action: #selector(menuSendSingleToAI),
+                keyEquivalent: ""
+            ))
+        }
+        items.append(contentsOf: [
             NSMenuItem(title: "复制图像", action: #selector(menuCopyImage), keyEquivalent: ""),
             NSMenuItem(title: "标注 / 编辑贴图 (E)", action: #selector(menuEditPin), keyEquivalent: ""),
             liveTextItem,
@@ -697,7 +688,7 @@ final class PinContentView: NSView {
             NSMenuItem(title: "缩放 100%", action: #selector(menuResetZoom), keyEquivalent: ""),
             compareItem,
             buildOpacityMenuItem(),
-        ]
+        ])
         if controller?.inGroup == true {
             items.append(NSMenuItem.separator())
             items.append(NSMenuItem(title: "拆分拼贴组", action: #selector(menuUngroup), keyEquivalent: ""))
@@ -754,7 +745,8 @@ final class PinContentView: NSView {
         controller?.setOpacityLevel(CGFloat(level), label: PinWindowController.opacityHUDText(CGFloat(level)))
     }
     @objc private func menuCopyImage() { controller?.copyImageToPasteboard() }
-    @objc private func menuSendToAI() { controller?.sendToAI() }
+    @objc private func menuSendToAI() { controller?.sendToAI(preferGroup: true) }
+    @objc private func menuSendSingleToAI() { controller?.sendToAI(preferGroup: false) }
     @objc private func menuToggleLiveText() { controller?.toggleLiveText() }
     @objc private func menuStructuredOCR() { controller?.openStructuredOCRPanel() }
     @objc private func menuOfflineTranslate() { controller?.openStructuredOCRPanel(autoTranslate: true) }

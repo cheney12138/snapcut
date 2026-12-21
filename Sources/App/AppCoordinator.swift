@@ -379,6 +379,26 @@ final class AppCoordinator {
             pinKeyLocalMonitor = nil
         }
         pinKeyLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if PinWindowController.matchesSendToAIHotkey(event) {
+                let handled = MainActor.assumeIsolated { () -> Bool in
+                    guard let self,
+                          NSApp.isActive,
+                          !OCRResultPanel.isPresented,
+                          self.state == .idle,
+                          !(NSApp.keyWindow?.windowController is CollageEditorWindowController)
+                    else { return false }
+                    if let key = NSApp.keyWindow,
+                       key.isVisible,
+                       key.canBecomeKey,
+                       !(key is PinWindow),
+                       !(key is GroupBorderPanel),
+                       !(key is GroupBackdropPanel) {
+                        return false
+                    }
+                    return PinWindowController.handleActiveSendToAIShortcut()
+                }
+                return handled ? nil : event
+            }
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
             guard mods == .command || mods == [.command, .shift] else { return event }
             let isW = Int(event.keyCode) == kVK_ANSI_W

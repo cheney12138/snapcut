@@ -8,20 +8,104 @@ import Foundation
 public enum AnnotationManifestFormatter {
     public static let maxCharacters = 480
 
+    /// 计算可进行局部 OCR 的区域在原图上的像素裁剪框（仅支持 `.rect` / `.ellipse` / `.spotlight` / `.highlight`；
+    /// `.mosaic` 绝不识别以防脱敏内容泄露；过小或非法尺寸返回 nil）。
+    public static func ocrCropRectInPixels(
+        for annotation: AnnotationModel,
+        canvasSize: CGSize,
+        imageWidth: Int,
+        imageHeight: Int,
+        paddingPx: CGFloat = 4
+    ) -> CGRect? {
+        guard canvasSize.width.isFinite, canvasSize.height.isFinite,
+              canvasSize.width > 0, canvasSize.height > 0,
+              imageWidth > 0, imageHeight > 0 else {
+            return nil
+        }
+
+        let canvasRect: CGRect
+        switch annotation.shape {
+        case .rect(let r), .spotlight(let r):
+            canvasRect = normalized(r)
+        case .ellipse(let center, let radiusX, let radiusY):
+            let rx = abs(radiusX)
+            let ry = abs(radiusY)
+            canvasRect = CGRect(
+                x: center.x - rx,
+                y: center.y - ry,
+                width: rx * 2,
+                height: ry * 2
+            )
+        case .highlight(let from, let to):
+            let base = CGRect(
+                x: min(from.x, to.x),
+                y: min(from.y, to.y),
+                width: abs(to.x - from.x),
+                height: abs(to.y - from.y)
+            )
+            let stroke = annotation.strokeWidth.isFinite ? annotation.strokeWidth : 2
+            let expand = max(stroke * 3, 14)
+            canvasRect = base.insetBy(dx: -expand, dy: -expand)
+        case .mosaic, .text, .sequence, .arrow, .ruler:
+            return nil
+        }
+
+        guard canvasRect.origin.x.isFinite, canvasRect.origin.y.isFinite,
+              canvasRect.size.width.isFinite, canvasRect.size.height.isFinite else {
+            return nil
+        }
+
+        let safePadding = paddingPx.isFinite ? max(0, paddingPx) : 4
+        let scaleX = CGFloat(imageWidth) / canvasSize.width
+        let scaleY = CGFloat(imageHeight) / canvasSize.height
+        let pixelRect = CGRect(
+            x: canvasRect.origin.x * scaleX,
+            y: canvasRect.origin.y * scaleY,
+            width: canvasRect.size.width * scaleX,
+            height: canvasRect.size.height * scaleY
+        )
+        .insetBy(dx: -safePadding, dy: -safePadding)
+        .integral
+
+        let imageBounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+        let clamped = pixelRect.intersection(imageBounds)
+        guard !clamped.isNull, clamped.width >= 8, clamped.height >= 8 else {
+            return nil
+        }
+        return clamped
+    }
+
+    /// 是否包含马赛克/模糊打码标注
+    public static func hasMosaicRedaction(in annotations: [AnnotationModel]) -> Bool {
+        annotations.contains {
+            if case .mosaic = $0.shape { return true }
+            return false
+        }
+    }
+
     /// 将画布上的矢量标注（序号/矩形/椭圆/箭头/文字/标尺/聚光灯/马赛克）整理为极简纯文本语义清单。
     /// - 无有效标注返回 nil；
     /// - 自动按欧氏距离将邻近的 `.sequence` 序号与 `.rect`/`.ellipse`/`.arrow`/`.text`/`.ruler` 聚类合并；
-    /// - 总长度严格控在 `<= maxCharacters`（480 字符内，超出优雅收尾 `… 另有 N 处标注`）。
+    /// - 总长度严格控在 `<= maxCharacters`（默认 480 字符，超出优雅收尾 `… 另有 N 处标注`）。
     public static func format(
         annotations: [AnnotationModel],
         canvasSize: CGSize,
         sourceApp: String? = nil,
         windowTitle: String? = nil,
-        scale: CGFloat = 1.0
+        scale: CGFloat = 1.0,
+        regionOCRByIndex: [Int: String] = [:],
+        maxCharacters: Int = AnnotationManifestFormatter.maxCharacters
     ) -> String? {
         guard !annotations.isEmpty else { return nil }
 
-        let clusters = buildEntries(annotations: annotations, canvasSize: canvasSize, scale: scale)
+        let textMaxLength = maxCharacters > Self.maxCharacters ? 200 : 72
+        let clusters = buildEntries(
+            annotations: annotations,
+            canvasSize: canvasSize,
+            scale: scale,
+            regionOCRByIndex: regionOCRByIndex,
+            textMaxLength: textMaxLength
+        )
         guard !clusters.isEmpty else { return nil }
 
         let header = formatHeader(
@@ -29,7 +113,56 @@ public enum AnnotationManifestFormatter {
             sourceApp: sourceApp,
             windowTitle: windowTitle
         )
-        return assembleManifest(header: header, entries: clusters)
+        return assembleManifest(header: header, entries: clusters, maxCharacters: maxCharacters)
+    }
+
+    /// 从标注（文字标注与框选区 OCR）中提取干净、面向 Agent 检索与阅读的纯文本摘要
+    public static func extractAnnotationText(
+        annotations: [AnnotationModel],
+        canvasSize: CGSize,
+        regionOCRByIndex: [Int: String] = [:],
+        maxCharacters: Int = 600
+    ) -> String? {
+        guard !annotations.isEmpty, maxCharacters > 0 else { return nil }
+
+        let clusters = buildSequenceClusters(from: annotations)
+        let threshold = clusterThreshold(for: canvasSize)
+
+        var rawLines: [String] = []
+        for (idx, annotation) in annotations.enumerated() {
+            let lineContent: String
+            switch annotation.shape {
+            case .text:
+                guard let text = sanitizedText(annotation.text) else { continue }
+                lineContent = text
+            case .rect, .ellipse, .spotlight, .highlight:
+                guard let ocr = sanitizedText(regionOCRByIndex[idx]),
+                      let label = regionShapeLabel(for: annotation.shape) else {
+                    continue
+                }
+                lineContent = "\(label) \(ocr)"
+            case .sequence, .mosaic, .arrow, .ruler:
+                continue
+            }
+
+            if let clusterIndex = nearestClusterIndex(for: annotation, in: clusters, threshold: threshold) {
+                rawLines.append("#\(clusters[clusterIndex].number) \(lineContent)")
+            } else {
+                rawLines.append(lineContent)
+            }
+        }
+
+        var seen: Set<String> = []
+        var uniqueLines: [String] = []
+        for line in rawLines {
+            if seen.insert(line).inserted {
+                uniqueLines.append(line)
+            }
+        }
+        guard !uniqueLines.isEmpty else { return nil }
+
+        let joined = uniqueLines.joined(separator: "\n")
+        return truncated(joined, maxLength: maxCharacters)
     }
 
     // MARK: - 空间聚类与条目生成
@@ -41,20 +174,55 @@ public enum AnnotationManifestFormatter {
         var texts: [String] = []
     }
 
+    private static func buildSequenceClusters(from annotations: [AnnotationModel]) -> [SequenceCluster] {
+        var sequenceItems: [(number: Int, order: Int, anchor: CGPoint)] = []
+        for (idx, item) in annotations.enumerated() {
+            if case .sequence(let anchor) = item.shape {
+                let number = item.index ?? (sequenceItems.count + 1)
+                sequenceItems.append((number: number, order: idx, anchor: anchor))
+            }
+        }
+        let sortedSequences = sequenceItems.sorted { lhs, rhs in
+            if lhs.number != rhs.number { return lhs.number < rhs.number }
+            return lhs.order < rhs.order
+        }
+        return sortedSequences.map {
+            SequenceCluster(number: $0.number, anchor: $0.anchor)
+        }
+    }
+
+    private static func clusterThreshold(for canvasSize: CGSize) -> CGFloat {
+        let minExtent = min(
+            canvasSize.width.isFinite ? max(0, canvasSize.width) : 0,
+            canvasSize.height.isFinite ? max(0, canvasSize.height) : 0
+        )
+        return max(CGFloat(90), minExtent * 0.14)
+    }
+
+    private static func regionShapeLabel(for shape: AnnotationModel.Shape) -> String? {
+        switch shape {
+        case .rect: return "[矩形]"
+        case .ellipse: return "[椭圆]"
+        case .spotlight: return "[聚光灯]"
+        case .highlight: return "[高亮]"
+        default: return nil
+        }
+    }
+
     private static func buildEntries(
         annotations: [AnnotationModel],
         canvasSize: CGSize,
-        scale: CGFloat
+        scale: CGFloat,
+        regionOCRByIndex: [Int: String],
+        textMaxLength: Int
     ) -> [String] {
-        var sequenceItems: [(number: Int, order: Int, anchor: CGPoint)] = []
         var otherItems: [(order: Int, annotation: AnnotationModel)] = []
         var mosaicCount = 0
 
         for (idx, item) in annotations.enumerated() {
             switch item.shape {
-            case .sequence(let anchor):
-                let number = item.index ?? (sequenceItems.count + 1)
-                sequenceItems.append((number: number, order: idx, anchor: anchor))
+            case .sequence:
+                break
             case .mosaic:
                 mosaicCount += 1
             case .text:
@@ -66,30 +234,26 @@ public enum AnnotationManifestFormatter {
             }
         }
 
+        var clusters = buildSequenceClusters(from: annotations)
+
         // 若画布仅有空白文字标注，视为无有效标注
-        if sequenceItems.isEmpty && otherItems.isEmpty && mosaicCount == 0 {
+        if clusters.isEmpty && otherItems.isEmpty && mosaicCount == 0 {
             return []
         }
 
-        // 按 `index ?? 顺序` 升序排列序号锚点
-        let sortedSequences = sequenceItems.sorted { lhs, rhs in
-            if lhs.number != rhs.number { return lhs.number < rhs.number }
-            return lhs.order < rhs.order
-        }
-
-        var clusters = sortedSequences.map {
-            SequenceCluster(number: $0.number, anchor: $0.anchor)
-        }
-
-        let minExtent = min(
-            canvasSize.width.isFinite ? max(0, canvasSize.width) : 0,
-            canvasSize.height.isFinite ? max(0, canvasSize.height) : 0
-        )
-        let threshold = max(CGFloat(90), minExtent * 0.14)
+        let threshold = clusterThreshold(for: canvasSize)
 
         var standaloneEntries: [String] = []
         for entry in otherItems {
             let annotation = entry.annotation
+            let regionOCRText: String?
+            switch annotation.shape {
+            case .rect, .ellipse, .spotlight, .highlight:
+                regionOCRText = sanitizedText(regionOCRByIndex[entry.order])
+            default:
+                regionOCRText = nil
+            }
+
             if let clusterIndex = nearestClusterIndex(
                 for: annotation,
                 in: clusters,
@@ -104,13 +268,23 @@ public enum AnnotationManifestFormatter {
                     clusters[clusterIndex].shapeTags.append(
                         shapeTag(for: annotation, scale: scale)
                     )
+                    if let ocrText = regionOCRText, !clusters[clusterIndex].texts.contains(ocrText) {
+                        clusters[clusterIndex].texts.append(ocrText)
+                    }
                 }
             } else {
-                standaloneEntries.append(standaloneLine(for: annotation, scale: scale))
+                standaloneEntries.append(
+                    standaloneLine(
+                        for: annotation,
+                        scale: scale,
+                        regionOCRText: regionOCRText,
+                        textMaxLength: textMaxLength
+                    )
+                )
             }
         }
 
-        var lines: [String] = clusters.map(clusterLine(for:))
+        var lines: [String] = clusters.map { clusterLine(for: $0, textMaxLength: textMaxLength) }
         lines.append(contentsOf: standaloneEntries)
         if mosaicCount > 0 {
             lines.append("- [已打码脱敏 \(mosaicCount) 处]")
@@ -193,7 +367,7 @@ public enum AnnotationManifestFormatter {
         return "[来源: \(parts.joined(separator: " · "))]"
     }
 
-    private static func clusterLine(for cluster: SequenceCluster) -> String {
+    private static func clusterLine(for cluster: SequenceCluster, textMaxLength: Int) -> String {
         let tag: String
         if cluster.shapeTags.isEmpty {
             tag = "序号 (\(roundedInt(cluster.anchor.x)),\(roundedInt(cluster.anchor.y)))"
@@ -203,11 +377,16 @@ public enum AnnotationManifestFormatter {
         if cluster.texts.isEmpty {
             return "- #\(cluster.number) [\(tag)]"
         }
-        let mergedText = truncated(cluster.texts.joined(separator: "；"), maxLength: 72)
+        let mergedText = truncated(cluster.texts.joined(separator: "；"), maxLength: textMaxLength)
         return "- #\(cluster.number) [\(tag)]：\"\(mergedText)\""
     }
 
-    private static func standaloneLine(for annotation: AnnotationModel, scale: CGFloat) -> String {
+    private static func standaloneLine(
+        for annotation: AnnotationModel,
+        scale: CGFloat,
+        regionOCRText: String?,
+        textMaxLength: Int
+    ) -> String {
         switch annotation.shape {
         case .ruler(let from, let to):
             let label = AnnotationModel.formattedRulerLabel(
@@ -218,10 +397,14 @@ public enum AnnotationManifestFormatter {
             )
             return "- [标尺 \(label)]：(\(roundedInt(from.x)),\(roundedInt(from.y)) → \(roundedInt(to.x)),\(roundedInt(to.y)))"
         case .text(let anchor):
-            let content = truncated(sanitizedText(annotation.text) ?? "", maxLength: 72)
+            let content = truncated(sanitizedText(annotation.text) ?? "", maxLength: textMaxLength)
             return "- [文字 (\(roundedInt(anchor.x)),\(roundedInt(anchor.y)))]：\"\(content)\""
         default:
-            return "- [\(shapeTag(for: annotation, scale: scale))]"
+            let tag = shapeTag(for: annotation, scale: scale)
+            if let regionOCRText {
+                return "- [\(tag)]：\"\(truncated(regionOCRText, maxLength: textMaxLength))\""
+            }
+            return "- [\(tag)]"
         }
     }
 
@@ -263,14 +446,15 @@ public enum AnnotationManifestFormatter {
 
     // MARK: - 长度控制（<= maxCharacters）
 
-    private static func assembleManifest(header: String?, entries: [String]) -> String {
+    private static func assembleManifest(header: String?, entries: [String], maxCharacters: Int) -> String {
+        let budget = max(32, maxCharacters)
         let fullLines = (header.map { [$0] } ?? []) + entries
         let fullText = fullLines.joined(separator: "\n")
-        if fullText.count <= maxCharacters {
+        if fullText.count <= budget {
             return fullText
         }
 
-        // 从最多可容纳的条目数开始向下试探，确保附带收尾提示后仍 <= maxCharacters
+        // 从最多可容纳的条目数开始向下试探，确保附带收尾提示后仍 <= budget
         for count in stride(from: entries.count - 1, through: 0, by: -1) {
             let omitted = entries.count - count
             let suffix = "… 另有 \(omitted) 处标注"
@@ -279,13 +463,13 @@ public enum AnnotationManifestFormatter {
             if count > 0 { lines.append(contentsOf: entries.prefix(count)) }
             lines.append(suffix)
             let candidate = lines.joined(separator: "\n")
-            if candidate.count <= maxCharacters {
+            if candidate.count <= budget {
                 return candidate
             }
         }
 
         // 兜底硬裁剪（仅当 header 极长时触发）
-        return String(fullText.prefix(maxCharacters))
+        return String(fullText.prefix(budget))
     }
 
     // MARK: - 辅助工具
@@ -319,7 +503,8 @@ public enum AnnotationManifestFormatter {
     }
 
     private static func truncated(_ text: String, maxLength: Int) -> String {
-        guard maxLength > 1, text.count > maxLength else { return text }
+        guard maxLength > 0, text.count > maxLength else { return text }
+        if maxLength == 1 { return String(text.prefix(1)) }
         return String(text.prefix(maxLength - 1)) + "…"
     }
 }

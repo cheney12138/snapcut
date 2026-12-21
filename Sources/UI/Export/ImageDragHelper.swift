@@ -41,6 +41,14 @@ final class ImageDragCoordinator: NSObject {
     /// 延迟出图 provider 保活（拖放结束后延迟释放，兼容 Electron/Chromium 异步读取 URL）
     private var activeDragProviders: [LazyDragFileProvider] = []
     private var dragSessionGeneration: UInt64 = 0
+    /// 当前活跃拖拽会话身份（值类型 Sendable，用于识别并丢弃系统迟到的旧会话回调，避免误伤新拖拽）
+    private var activeSessionID: ObjectIdentifier?
+    /// 发起当前拖拽的鼠标事件序号（同一手势重入才算 busy，新点击手势说明旧会话已被系统 CoreDrag 丢弃）
+    private var activeDragEventNumber: Int?
+    /// 拖拽活性看门狗：macOS CoreDrag 偶发 -1850 丢弃 endedAt 回调时，左键松开持续超过宽限期即自动自愈
+    private var mouseReleasedSince: CFAbsoluteTime?
+    private var dragWatchdogTimer: Timer?
+    private static let staleMouseUpGraceSeconds: TimeInterval = 1.8
 
     private static let timestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -163,11 +171,7 @@ final class ImageDragCoordinator: NSObject {
         guard !entries.isEmpty else { return false }
 
         let firstCandidateName = entries[0].fileURL.lastPathComponent
-        guard !isDragging else {
-            Log.event(.export, "drag.image.busy", [
-                "name": firstCandidateName,
-                "count": "\(entries.count)",
-            ])
+        guard ensureReadyForNewDrag(event: event, displayName: firstCandidateName, count: entries.count) else {
             return false
         }
         guard view.window != nil else {
@@ -275,11 +279,7 @@ final class ImageDragCoordinator: NSObject {
         onEnd: ((Bool) -> Void)?
     ) -> Bool {
         guard let first = payload.first else { return false }
-        guard !isDragging else {
-            Log.event(.export, "drag.image.busy", [
-                "name": first.displayName,
-                "count": "\(payload.count)",
-            ])
+        guard ensureReadyForNewDrag(event: event, displayName: first.displayName, count: payload.count) else {
             return false
         }
         for entry in payload {
@@ -325,6 +325,9 @@ final class ImageDragCoordinator: NSObject {
         }
 
         dragSessionGeneration &+= 1
+        let expectedGen = dragSessionGeneration
+        activeSessionID = nil
+        activeDragEventNumber = event.eventNumber
         activeDragProviders = providers
         onStartHandler = onStart
         onEndHandler = onEnd
@@ -333,12 +336,100 @@ final class ImageDragCoordinator: NSObject {
         activeFileName = isMulti ? "\(firstName) (+\(payload.count - 1))" : firstName
 
         let session = sourceView.beginDraggingSession(with: draggingItems, event: event, source: self)
+        if dragSessionGeneration == expectedGen && activeSessionID == nil {
+            activeSessionID = ObjectIdentifier(session)
+        }
         if isMulti {
             session.draggingFormation = .pile
         }
         // 取消/失败时拖拽影像滑回起点（比原地消失自然）
         session.animatesToStartingPositionsOnCancelOrFail = true
         return true
+    }
+
+    /// 检查拖拽锁活性：同一鼠标手势重入返回 false；若是全新的点击拖拽手势，说明上一次会话
+    /// 的 `endedAt` 回调被 macOS CoreDrag 丢弃（如 -1850），立即强制回收僵尸锁并放行新拖拽。
+    private func ensureReadyForNewDrag(event: NSEvent, displayName: String, count: Int) -> Bool {
+        guard isDragging else { return true }
+        if let activeEventNum = activeDragEventNumber, activeEventNum == event.eventNumber {
+            Log.event(.export, "drag.image.busy", [
+                "name": displayName,
+                "count": "\(count)",
+            ])
+            return false
+        }
+        forceRecoverStaleDragSession(reason: "new_gesture")
+        return true
+    }
+
+    private func startDragWatchdog() {
+        stopDragWatchdog()
+        mouseReleasedSince = nil
+        let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pollDragLiveness()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dragWatchdogTimer = timer
+    }
+
+    private func stopDragWatchdog() {
+        dragWatchdogTimer?.invalidate()
+        dragWatchdogTimer = nil
+        mouseReleasedSince = nil
+    }
+
+    private func pollDragLiveness() {
+        guard isDragging else {
+            stopDragWatchdog()
+            return
+        }
+        // 左键仍按住说明用户正在拖（哪怕跨屏停顿几十秒也绝不打断）
+        if (NSEvent.pressedMouseButtons & 1) != 0 {
+            mouseReleasedSince = nil
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if let releasedAt = mouseReleasedSince {
+            if now - releasedAt >= Self.staleMouseUpGraceSeconds {
+                forceRecoverStaleDragSession(reason: "mouse_up_watchdog")
+            }
+        } else {
+            mouseReleasedSince = now
+        }
+    }
+
+    private func forceRecoverStaleDragSession(reason: String) {
+        stopDragWatchdog()
+        let staleName = activeFileName
+        let staleCount = activeItemCount
+        let endHandler = onEndHandler
+        let finishedGen = dragSessionGeneration
+
+        isDragging = false
+        activeSessionID = nil
+        activeDragEventNumber = nil
+        onStartHandler = nil
+        onEndHandler = nil
+        activeFileName = "-"
+        activeItemCount = 0
+
+        if !activeDragProviders.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.dragSessionGeneration == finishedGen else { return }
+                    self.activeDragProviders.removeAll()
+                }
+            }
+        }
+
+        Log.event(.export, "drag.image.recover", [
+            "reason": reason,
+            "name": staleName,
+            "count": "\(staleCount)",
+        ])
+        endHandler?(false)
     }
 
     /// 找一个容得下预览图的起拖视图（避免拖拽影像被小视图的 visibleRect 剪掉）
@@ -369,8 +460,14 @@ extension ImageDragCoordinator: NSDraggingSource {
         _ session: NSDraggingSession,
         willBeginAt screenPoint: NSPoint
     ) {
+        let sessionID = ObjectIdentifier(session)
         MainActor.assumeIsolated {
+            if let current = activeSessionID, current != sessionID {
+                return
+            }
+            activeSessionID = sessionID
             isDragging = true
+            startDragWatchdog()
             Log.event(.export, "drag.image.begin", [
                 "name": activeFileName,
                 "count": "\(activeItemCount)",
@@ -386,8 +483,21 @@ extension ImageDragCoordinator: NSDraggingSource {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
+        let sessionID = ObjectIdentifier(session)
         MainActor.assumeIsolated {
+            if let current = activeSessionID, current != sessionID {
+                Log.event(.export, "drag.image.end.stale", ["op": "\(operation.rawValue)"])
+                return
+            }
+            // 已被看门狗或新拖拽回收过的僵尸会话迟到回调，不再重复清状态或触发新会话回调
+            guard isDragging || activeSessionID == sessionID else {
+                Log.event(.export, "drag.image.end.stale", ["op": "\(operation.rawValue)"])
+                return
+            }
+            stopDragWatchdog()
             isDragging = false
+            activeSessionID = nil
+            activeDragEventNumber = nil
             let dropped = operation != []
             Log.event(.export, "drag.image.end", [
                 "name": activeFileName,

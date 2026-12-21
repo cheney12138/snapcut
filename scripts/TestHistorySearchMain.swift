@@ -33,6 +33,7 @@ struct TestHistorySearchMain {
             try test14ExpiredRecordIDsByDays()
             try test15AutoCleanDaysConfigCompat()
             try test16SourceBundleIDCompatAndFilter()
+            try test17AnnotationTextAndRegionOCRCodabilityAndSearch()
             print("[TestHistorySearch] ALL PASS ✅")
         } catch {
             print("[TestHistorySearch] FAILED ❌: \(error)")
@@ -673,6 +674,84 @@ struct TestHistorySearchMain {
 
         let atAppleDt = self.ids(HistorySearch.filter(records, query: "@apple.dt"))
         try expectEqual(atAppleDt, ["xcode-rec", "xcode-beta"], "@apple.dt 命中所有匹配 bundle ID 的条目")
+    }
+
+    // MARK: - 场景 17：EditableSessionPayload.regionOCRTexts 与 HistoryRecord.annotationText
+
+    static func test17AnnotationTextAndRegionOCRCodabilityAndSearch() throws {
+        print("[TestHistorySearch] 场景17: regionOCRTexts / annotationText 向后兼容与高权检索")
+
+        // 1) EditableSessionPayload.regionOCRTexts 向后兼容与 regionOCRByIndex 清洗
+        let payload = EditableSessionPayload(
+            canvasSize: CGSize(width: 800, height: 600),
+            annotations: [AnnotationModel(shape: .rect(CGRect(x: 10, y: 10, width: 100, height: 40)), colorIndex: 0, strokeWidth: 2)],
+            strokeWidth: 2,
+            regionOCRTexts: ["0": "  确认类加载器  ", "1": "   ", "bad": "ignored"]
+        )
+        let payloadData = try JSONEncoder().encode(payload)
+        let decodedPayload = try JSONDecoder().decode(EditableSessionPayload.self, from: payloadData)
+        try expectEqual(decodedPayload.regionOCRByIndex, [0: "确认类加载器"], "regionOCRByIndex 过滤非数字键与空白并保留有效下标")
+
+        guard var payloadObj = try JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+            throw Failure.message("EditableSessionPayload 编码不是对象")
+        }
+        payloadObj.removeValue(forKey: "regionOCRTexts")
+        let legacyPayloadData = try JSONSerialization.data(withJSONObject: payloadObj)
+        let decodedLegacyPayload = try JSONDecoder().decode(EditableSessionPayload.self, from: legacyPayloadData)
+        try expectTrue(decodedLegacyPayload.regionOCRTexts == nil, "旧版 sidecar 缺 regionOCRTexts 解码为 nil")
+        try expectEqual(decodedLegacyPayload.regionOCRByIndex, [:], "旧版 sidecar regionOCRByIndex 为空字典")
+
+        // 2) HistoryRecord.annotationText Codable 向后兼容
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let annotated = HistoryRecord(
+            id: "ann-1",
+            createdAt: base.addingTimeInterval(10),
+            width: 1200,
+            height: 800,
+            sourceApp: "Xcode",
+            windowTitle: "Build Log",
+            ocrText: "regular ocr output",
+            hasEditableAnnotations: true,
+            annotationText: "确认是否由类加载器卸载引起"
+        )
+        let recData = try JSONEncoder().encode(annotated)
+        let decodedRec = try JSONDecoder().decode(HistoryRecord.self, from: recData)
+        try expectEqual(decodedRec.annotationText, "确认是否由类加载器卸载引起", "annotationText 往返保留")
+
+        guard var recObj = try JSONSerialization.jsonObject(with: recData) as? [String: Any] else {
+            throw Failure.message("HistoryRecord 编码不是对象")
+        }
+        recObj.removeValue(forKey: "annotationText")
+        let legacyRecData = try JSONSerialization.data(withJSONObject: recObj)
+        let decodedLegacyRec = try JSONDecoder().decode(HistoryRecord.self, from: legacyRecData)
+        try expectTrue(decodedLegacyRec.annotationText == nil, "旧版 index.json 缺 annotationText 解码为 nil")
+
+        // 3) HistorySearch.filter 命中 annotationText 并获得高权重加分与优先摘要
+        let ocrOnly = HistoryRecord(
+            id: "ocr-only",
+            createdAt: base.addingTimeInterval(100),
+            width: 1200,
+            height: 800,
+            sourceApp: "Xcode",
+            windowTitle: "Console",
+            ocrText: "错误日志：类加载器 卸载异常"
+        )
+        let annMatch = HistoryRecord(
+            id: "ann-match",
+            createdAt: base,
+            width: 1200,
+            height: 800,
+            sourceApp: "Xcode",
+            windowTitle: "Console",
+            ocrText: "无关正文",
+            hasEditableAnnotations: true,
+            annotationText: "排查类加载器问题"
+        )
+
+        let matches = HistorySearch.filter([ocrOnly, annMatch], query: "类加载器")
+        try expectEqual(self.ids(matches), ["ann-match", "ocr-only"], "annotationText 命中得分高于仅 OCR 命中（+45/+90 vs +20/+50）")
+        try expectTrue(matches[0].score > matches[1].score, "annotationText 命中分数更高")
+        try expectEqual(matches[0].matchedSnippet, "排查类加载器问题", "命中 annotationText 时优先提取 annotationText 摘要")
     }
 
     // MARK: - 构造与断言工具

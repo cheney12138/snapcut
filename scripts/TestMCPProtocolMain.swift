@@ -13,6 +13,8 @@ struct TestMCPProtocolMain {
             try test4ToolsListSchemaCompleteness()
             try test5ParseNormalizedCropRectAndRequireString()
             try test6ParseLimitClampTimeoutAndIPCRoundTrip()
+            try test7LatestSelectorTextModeAndOptionalFilterParsers()
+            try test8PaginationCursorsLocalISOAndOCRPreview()
             print("[TestMCPProtocol] ALL PASS ✅")
         } catch {
             print("[TestMCPProtocol] FAILED ❌: \(error)")
@@ -161,18 +163,25 @@ struct TestMCPProtocolMain {
         try expectOptionalEqual(obj["protocolVersion"]?.stringValue, "2025-03-26", "negotiated protocolVersion")
         let serverInfo = try unwrap(obj["serverInfo"]?.objectValue, "serverInfo")
         try expectOptionalEqual(serverInfo["name"]?.stringValue, "snapcut-mcp", "serverInfo.name")
-        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.0", "serverInfo.version")
+        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.3", "serverInfo.version")
         try expectTrue(obj["capabilities"]?.objectValue?["tools"] != nil, "capabilities.tools 存在")
+
+        let instructions = try unwrap(obj["instructions"]?.stringValue, "initialize.instructions")
+        try expectTrue(instructions.contains("0 vision tokens"), "instructions 包含 0 vision tokens 漏斗原则")
+        try expectTrue(instructions.contains("list_captures"), "instructions 引导先用 list_captures 过滤")
+        try expectTrue(instructions.contains("read_capture_text"), "instructions 引导优先 read_capture_text")
+        try expectTrue(instructions.contains("get_capture_image"), "instructions 说明仅视觉排查用 get_capture_image")
+        try expectTrue(instructions.contains("latest"), "instructions 说明 latest 一步直达")
     }
 
-    // MARK: - 场景 4：tools/list 包含全部 6 个工具与必填项 Schema
+    // MARK: - 场景 4：tools/list 包含全部 7 个工具与必填项 Schema
 
     static func test4ToolsListSchemaCompleteness() throws {
-        print("[TestMCPProtocol] 场景4: tools/list 6 个工具与 Schema 校验")
+        print("[TestMCPProtocol] 场景4: tools/list 7 个工具与 Schema 校验")
 
         let listResult = MCPProtocol.makeToolsListResult()
         let toolsArray = try unwrap(listResult.objectValue?["tools"]?.arrayValue, "tools 数组")
-        try expectEqual(toolsArray.count, 6, "tools 数量应为 6")
+        try expectEqual(toolsArray.count, 7, "tools 数量应为 7")
 
         var byName: [String: [String: MCPJSONValue]] = [:]
         for item in toolsArray {
@@ -195,14 +204,48 @@ struct TestMCPProtocolMain {
 
         try expectEqual(try requiredKeys(for: .listCaptures), [], "list_captures 无必填项")
         try expectEqual(try requiredKeys(for: .searchVisualMemory), ["query"], "search_visual_memory 必填 query")
-        try expectEqual(try requiredKeys(for: .getCaptureImage), ["id"], "get_capture_image 必填 id")
+        try expectEqual(try requiredKeys(for: .readCaptureText), [], "read_capture_text 无必填项")
+        try expectEqual(try requiredKeys(for: .getCaptureImage), [], "get_capture_image 无必填项（支持 latest）")
         try expectEqual(
             try requiredKeys(for: .cropCapture),
-            ["id", "x", "y", "width", "height"],
-            "crop_capture 必填 id,x,y,width,height"
+            ["x", "y", "width", "height"],
+            "crop_capture 必填 x,y,width,height（id 可选支持 latest）"
         )
-        try expectEqual(try requiredKeys(for: .getRecordingStoryboard), ["id"], "get_recording_storyboard 必填 id")
+        try expectEqual(try requiredKeys(for: .getRecordingStoryboard), [], "get_recording_storyboard 无必填项（支持 latest）")
         try expectEqual(try requiredKeys(for: .requestUserCapture), [], "request_user_capture 无必填项")
+
+        // list_captures 新增多维筛子与 text_mode Schema 校验
+        let listProps = try unwrap(
+            byName[MCPToolName.listCaptures.rawValue]?["inputSchema"]?.objectValue?["properties"]?.objectValue,
+            "list_captures properties"
+        )
+        try expectOptionalEqual(listProps["since_minutes"]?.objectValue?["type"]?.stringValue, "number", "list_captures.since_minutes type")
+        try expectOptionalEqual(listProps["since_minutes"]?.objectValue?["minimum"]?.doubleValue, 0.0, "list_captures.since_minutes minimum")
+        try expectOptionalEqual(listProps["has_text"]?.objectValue?["type"]?.stringValue, "boolean", "list_captures.has_text type")
+        try expectOptionalEqual(listProps["has_annotations"]?.objectValue?["type"]?.stringValue, "boolean", "list_captures.has_annotations type")
+        try expectOptionalEqual(listProps["starred_only"]?.objectValue?["type"]?.stringValue, "boolean", "list_captures.starred_only type")
+        let listTextMode = try unwrap(listProps["text_mode"]?.objectValue, "list_captures.text_mode")
+        try expectOptionalEqual(listTextMode["type"]?.stringValue, "string", "list_captures.text_mode type")
+        try expectEqual(
+            listTextMode["enum"]?.arrayValue?.compactMap(\.stringValue) ?? [],
+            ["none", "preview", "full"],
+            "list_captures.text_mode enum"
+        )
+        try expectOptionalEqual(listTextMode["default"]?.stringValue, "preview", "list_captures.text_mode default")
+
+        // read_capture_text Schema 完整性校验
+        let readTextSchema = try unwrap(
+            byName[MCPToolName.readCaptureText.rawValue]?["inputSchema"]?.objectValue,
+            "read_capture_text inputSchema"
+        )
+        try expectOptionalEqual(readTextSchema["additionalProperties"]?.boolValue, false, "read_capture_text additionalProperties")
+        let readTextProps = try unwrap(readTextSchema["properties"]?.objectValue, "read_capture_text properties")
+        for expectedKey in ["id", "app", "has_text", "has_annotations", "starred_only", "since_minutes", "include_annotations", "refresh_ocr"] {
+            try expectTrue(readTextProps[expectedKey] != nil, "read_capture_text 应包含参数 \(expectedKey)")
+        }
+        try expectOptionalEqual(readTextProps["id"]?.objectValue?["default"]?.stringValue, "latest", "read_capture_text.id default")
+        try expectOptionalEqual(readTextProps["include_annotations"]?.objectValue?["default"]?.boolValue, true, "read_capture_text.include_annotations default")
+        try expectOptionalEqual(readTextProps["refresh_ocr"]?.objectValue?["default"]?.boolValue, false, "read_capture_text.refresh_ocr default")
 
         // crop_capture 可选 quality Schema 校验
         let cropProps = try unwrap(
@@ -386,6 +429,180 @@ struct TestMCPProtocolMain {
             let data = try MCPProtocol.encodeLine(resp)
             let decoded = try JSONDecoder().decode(MCPCaptureIPCResponse.self, from: data)
             try expectEqual(decoded, resp, "MCPCaptureIPCResponse (\(resp.status)) 往返一致")
+        }
+    }
+
+    // MARK: - 场景 7：isLatestSelector、parseTextMode 与可选筛子解析
+
+    static func test7LatestSelectorTextModeAndOptionalFilterParsers() throws {
+        print("[TestMCPProtocol] 场景7: isLatestSelector、parseTextMode 与可选筛子解析")
+
+        // isLatestSelector
+        try expectTrue(MCPProtocol.isLatestSelector(nil), "nil 视为 latest")
+        try expectTrue(MCPProtocol.isLatestSelector(""), "空串视为 latest")
+        try expectTrue(MCPProtocol.isLatestSelector("   \n "), "纯空白视为 latest")
+        try expectTrue(MCPProtocol.isLatestSelector("latest"), "latest 命中")
+        try expectTrue(MCPProtocol.isLatestSelector("  LaTeSt "), "忽略大小写与空白的 latest 命中")
+        try expectTrue(!MCPProtocol.isLatestSelector("cap-001"), "具体 ID 不视为 latest")
+
+        // parseTextMode
+        try expectEqual(try MCPProtocol.parseTextMode(in: [:]), .preview, "缺省返回 preview")
+        try expectEqual(try MCPProtocol.parseTextMode(in: ["text_mode": .null], defaultValue: .none), .none, "null 返回自定义默认值")
+        try expectEqual(try MCPProtocol.parseTextMode(in: ["text_mode": .string("NONE")]), .none, "忽略大小写 none")
+        try expectEqual(try MCPProtocol.parseTextMode(in: ["text_mode": .string("  Preview ")]), .preview, "忽略空白与大小写 preview")
+        try expectEqual(try MCPProtocol.parseTextMode(in: ["text_mode": .string("full")]), .full, "full 命中")
+        try expectThrows(MCPParamError.invalidValue("text_mode", "must be one of: none, preview, full"), "非法字符串拒绝") {
+            _ = try MCPProtocol.parseTextMode(in: ["text_mode": .string("summary")])
+        }
+        try expectThrows(MCPParamError.invalidValue("text_mode", "must be one of: none, preview, full"), "空字符串拒绝") {
+            _ = try MCPProtocol.parseTextMode(in: ["text_mode": .string("  ")])
+        }
+        try expectThrows(MCPParamError.invalidValue("text_mode", "must be one of: none, preview, full"), "非字符串拒绝") {
+            _ = try MCPProtocol.parseTextMode(in: ["text_mode": .int(1)])
+        }
+
+        // parseOptionalNonNegativeNumber
+        try expectOptionalEqual(try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: [:]), nil, "缺键返回 nil")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .null]), nil, "null 返回 nil")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .int(0)]), 0.0, "0 允许")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .double(12.5)]), 12.5, "正小数允许")
+        try expectThrows(MCPParamError.invalidValue("since_minutes", "must be >= 0"), "负数拒绝") {
+            _ = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .double(-0.1)])
+        }
+        try expectThrows(MCPParamError.invalidValue("since_minutes", "must be a finite number"), "NaN 拒绝") {
+            _ = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .double(.nan)])
+        }
+        try expectThrows(MCPParamError.invalidValue("since_minutes", "must be a finite number"), "Infinity 拒绝") {
+            _ = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .double(.infinity)])
+        }
+        try expectThrows(MCPParamError.invalidValue("since_minutes", "must be a number"), "非数字拒绝") {
+            _ = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: ["since_minutes": .string("10")])
+        }
+
+        // parseOptionalBool
+        try expectOptionalEqual(try MCPProtocol.parseOptionalBool("has_text", in: [:]), nil, "缺键返回 nil")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalBool("has_text", in: ["has_text": .null]), nil, "null 返回 nil")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalBool("has_text", in: ["has_text": .bool(true)]), true, "bool true")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalBool("has_text", in: ["has_text": .bool(false)]), false, "bool false")
+        try expectThrows(MCPParamError.invalidValue("has_text", "must be a boolean"), "int 1 拒绝") {
+            _ = try MCPProtocol.parseOptionalBool("has_text", in: ["has_text": .int(1)])
+        }
+        try expectThrows(MCPParamError.invalidValue("has_text", "must be a boolean"), "string 拒绝") {
+            _ = try MCPProtocol.parseOptionalBool("has_text", in: ["has_text": .string("true")])
+        }
+    }
+
+    // MARK: - 场景 8：分页游标、本地 ISO8601、OCR 多行预览与 Schema 更新
+
+    static func test8PaginationCursorsLocalISOAndOCRPreview() throws {
+        print("[TestMCPProtocol] 场景8: before/offset 分页、formatLocalISO8601、makeOCRPreview 与 Schema 更新")
+
+        // 1. parseISO8601Date & formatLocalISO8601
+        let utcDate = try unwrap(MCPProtocol.parseISO8601Date("2026-12-18T07:36:10Z"), "UTC ISO8601 解析")
+        let fracDate = try unwrap(MCPProtocol.parseISO8601Date("2026-12-18T07:36:10.500Z"), "小数秒 ISO8601 解析")
+        let offsetDate = try unwrap(MCPProtocol.parseISO8601Date("2026-12-18T15:36:10+08:00"), "+08:00 ISO8601 解析")
+        try expectEqual(utcDate, offsetDate, "UTC 与 +08:00 等价时间点一致")
+        try expectApprox(fracDate.timeIntervalSince(utcDate), 0.5, "小数秒精度保留")
+        try expectTrue(MCPProtocol.parseISO8601Date("not-a-date") == nil, "非法日期返回 nil")
+
+        let shanghaiTZ = try unwrap(TimeZone(secondsFromGMT: 8 * 3600), "Asia/Shanghai 时区")
+        try expectEqual(
+            MCPProtocol.formatLocalISO8601(utcDate, timeZone: shanghaiTZ),
+            "2026-12-18T15:36:10+08:00",
+            "formatLocalISO8601 输出本地偏移"
+        )
+
+        // 2. parseOptionalBeforeCursor
+        try expectOptionalEqual(try MCPProtocol.parseOptionalBeforeCursor(in: [:]), nil, "before 缺省返回 nil")
+        try expectOptionalEqual(try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .null]), nil, "before null 返回 nil")
+
+        let snapcutID = "2026-12-18T07:36:10Z-a1b2c3d4"
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .string(snapcutID)]),
+            .recordID(id: snapcutID, date: utcDate),
+            "Snapcut ID 解析为 recordID + date"
+        )
+        let localSnapcutID = "2026-12-18T15:36:10+08:00-1f2e"
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .string("  \(localSnapcutID) ")]),
+            .recordID(id: localSnapcutID, date: offsetDate),
+            "带 +08:00 的 Snapcut ID 解析为 recordID + date"
+        )
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .string("2026-12-18T07:36:10Z")]),
+            .timestamp(utcDate),
+            "UTC 时间戳解析为 .timestamp"
+        )
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .string("2026-12-18T15:36:10+08:00")]),
+            .timestamp(offsetDate),
+            "+08:00 时间戳解析为 .timestamp"
+        )
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .string("custom-cap-001")]),
+            .recordID(id: "custom-cap-001", date: nil),
+            "任意 ID 解析为 recordID(date: nil)"
+        )
+        try expectThrows(
+            MCPParamError.invalidValue("before", "must be a non-empty capture ID or ISO-8601 timestamp"),
+            "before 空白拒绝"
+        ) {
+            _ = try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .string("   ")])
+        }
+        try expectThrows(
+            MCPParamError.invalidValue("before", "must be a non-empty capture ID or ISO-8601 timestamp"),
+            "before 非字符串拒绝"
+        ) {
+            _ = try MCPProtocol.parseOptionalBeforeCursor(in: ["before": .int(123)])
+        }
+
+        // 3. parseOptionalOffset
+        try expectEqual(try MCPProtocol.parseOptionalOffset(in: [:]), 0, "offset 缺省为 0")
+        try expectEqual(try MCPProtocol.parseOptionalOffset(in: ["offset": .null]), 0, "offset null 为 0")
+        try expectEqual(try MCPProtocol.parseOptionalOffset(in: ["offset": .int(0)]), 0, "offset 0 合法")
+        try expectEqual(try MCPProtocol.parseOptionalOffset(in: ["offset": .int(25)]), 25, "offset 25 合法")
+        try expectEqual(try MCPProtocol.parseOptionalOffset(in: ["offset": .double(10.0)]), 10, "整数 double 兼容")
+        try expectThrows(MCPParamError.invalidValue("offset", "must be an integer >= 0"), "offset 负数拒绝") {
+            _ = try MCPProtocol.parseOptionalOffset(in: ["offset": .int(-1)])
+        }
+        try expectThrows(MCPParamError.invalidValue("offset", "must be an integer >= 0"), "offset 非整数拒绝") {
+            _ = try MCPProtocol.parseOptionalOffset(in: ["offset": .double(1.5)])
+        }
+        try expectThrows(MCPParamError.invalidValue("offset", "must be an integer >= 0"), "offset 字符串拒绝") {
+            _ = try MCPProtocol.parseOptionalOffset(in: ["offset": .string("5")])
+        }
+
+        // 4. makeOCRPreview 保留换行 + 行内折叠空白 + 去空行 + 截断
+        let rawOCR = "  line   one\t\there  \r\n\r\n   \t  \r  line\t\ttwo  \n\nline three "
+        let preview = MCPProtocol.makeOCRPreview(rawOCR)
+        try expectEqual(preview, "line one here\nline two\nline three", "makeOCRPreview 保留换行并折叠行内空白")
+
+        let truncatedPreview = MCPProtocol.makeOCRPreview("first   line\nsecond   line\nthird line", maxLength: 18)
+        try expectTrue(truncatedPreview.hasSuffix("…"), "超长 preview 带省略号")
+        try expectTrue(truncatedPreview.count <= 18, "超长 preview 不超过 maxLength")
+        try expectTrue(truncatedPreview.contains("\n"), "截断后仍保留首行换行")
+
+        // 5. list_captures / search_visual_memory 新增 Schema 属性与 serverInstructions 检查
+        let tools = try unwrap(MCPProtocol.makeToolsListResult().objectValue?["tools"]?.arrayValue, "tools")
+        let byName = Dictionary(uniqueKeysWithValues: tools.compactMap { item -> (String, [String: MCPJSONValue])? in
+            guard let obj = item.objectValue, let name = obj["name"]?.stringValue else { return nil }
+            return (name, obj)
+        })
+
+        for toolName in [MCPToolName.listCaptures.rawValue, MCPToolName.searchVisualMemory.rawValue] {
+            let props = try unwrap(
+                byName[toolName]?["inputSchema"]?.objectValue?["properties"]?.objectValue,
+                "\(toolName) properties"
+            )
+            try expectOptionalEqual(props["before"]?.objectValue?["type"]?.stringValue, "string", "\(toolName).before type")
+            try expectOptionalEqual(props["offset"]?.objectValue?["type"]?.stringValue, "integer", "\(toolName).offset type")
+            try expectOptionalEqual(props["offset"]?.objectValue?["minimum"]?.intValue, 0, "\(toolName).offset minimum")
+            try expectOptionalEqual(props["offset"]?.objectValue?["default"]?.intValue, 0, "\(toolName).offset default")
+        }
+
+        let instructions = MCPProtocol.serverInstructions
+        for keyword in ["before", "next_before", "offset", "next_offset", "annotation_text", "window_title", "created_at_local"] {
+            try expectTrue(instructions.contains(keyword), "serverInstructions 包含 \(keyword)")
         }
     }
 

@@ -10,6 +10,51 @@ final class DragSourceCoordinator: NSObject {
     var isDragging = false
     /// 拖放结束回调（浮窗据此切换「已添加，重启生效」提示；主线程）
     var onDragEnd: (() -> Void)?
+
+    private var activeSessionID: ObjectIdentifier?
+    private var mouseReleasedSince: CFAbsoluteTime?
+    private var dragWatchdogTimer: Timer?
+    private static let staleMouseUpGraceSeconds: TimeInterval = 1.8
+
+    private func startDragWatchdog() {
+        stopDragWatchdog()
+        mouseReleasedSince = nil
+        let timer = Timer(timeInterval: 0.45, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.pollDragLiveness()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        dragWatchdogTimer = timer
+    }
+
+    private func stopDragWatchdog() {
+        dragWatchdogTimer?.invalidate()
+        dragWatchdogTimer = nil
+        mouseReleasedSince = nil
+    }
+
+    private func pollDragLiveness() {
+        guard isDragging else {
+            stopDragWatchdog()
+            return
+        }
+        if (NSEvent.pressedMouseButtons & 1) != 0 {
+            mouseReleasedSince = nil
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        if let releasedAt = mouseReleasedSince {
+            if now - releasedAt >= Self.staleMouseUpGraceSeconds {
+                stopDragWatchdog()
+                isDragging = false
+                activeSessionID = nil
+                Log.event(.permission, "drag.recover", ["reason": "mouse_up_watchdog"])
+            }
+        } else {
+            mouseReleasedSince = now
+        }
+    }
 }
 
 // NSDraggingSource 的一致性实现：回调都在主线程，用 assumeIsolated 桥接
@@ -25,8 +70,11 @@ extension DragSourceCoordinator: NSDraggingSource {
         _ session: NSDraggingSession,
         willBeginAt screenPoint: NSPoint
     ) {
+        let sessionID = ObjectIdentifier(session)
         MainActor.assumeIsolated {
+            activeSessionID = sessionID
             isDragging = true
+            startDragWatchdog()
             Log.event(.permission, "drag.begin")
         }
     }
@@ -36,8 +84,14 @@ extension DragSourceCoordinator: NSDraggingSource {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
+        let sessionID = ObjectIdentifier(session)
         MainActor.assumeIsolated {
+            if let current = activeSessionID, current != sessionID {
+                return
+            }
+            stopDragWatchdog()
             isDragging = false
+            activeSessionID = nil
             Log.event(.permission, "drag.end", ["op": "\(operation.rawValue)"])
             if operation != [] {
                 onDragEnd?()

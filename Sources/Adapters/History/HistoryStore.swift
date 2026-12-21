@@ -68,6 +68,8 @@ private struct HistoryIndexEntry: Codable, Sendable {
     var mediaFilePath: String?
     var mediaDuration: TimeInterval?
     var mediaFileSizeBytes: Int64?
+    var annotationText: String?
+    var annotationIndexed: Bool
 
     init(
         id: String,
@@ -84,7 +86,9 @@ private struct HistoryIndexEntry: Codable, Sendable {
         mediaKind: HistoryMediaKind = .image,
         mediaFilePath: String? = nil,
         mediaDuration: TimeInterval? = nil,
-        mediaFileSizeBytes: Int64? = nil
+        mediaFileSizeBytes: Int64? = nil,
+        annotationText: String? = nil,
+        annotationIndexed: Bool = true
     ) {
         self.id = id
         self.date = date
@@ -101,6 +105,8 @@ private struct HistoryIndexEntry: Codable, Sendable {
         self.mediaFilePath = mediaFilePath
         self.mediaDuration = mediaDuration
         self.mediaFileSizeBytes = mediaFileSizeBytes
+        self.annotationText = annotationText
+        self.annotationIndexed = annotationIndexed
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -119,6 +125,8 @@ private struct HistoryIndexEntry: Codable, Sendable {
         case mediaFilePath
         case mediaDuration
         case mediaFileSizeBytes
+        case annotationText
+        case annotationIndexed
     }
 
     init(from decoder: Decoder) throws {
@@ -142,6 +150,10 @@ private struct HistoryIndexEntry: Codable, Sendable {
         mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
         mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
         mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
+        let decodedAnnotationText = try container.decodeIfPresent(String.self, forKey: .annotationText)
+        annotationText = decodedAnnotationText
+        annotationIndexed = try container.decodeIfPresent(Bool.self, forKey: .annotationIndexed)
+            ?? (!hasEditableAnnotations || decodedAnnotationText != nil)
     }
 
     var pixelSize: CGSize { CGSize(width: width, height: height) }
@@ -181,6 +193,8 @@ final class HistoryStore {
         var mediaFilePath: String? = nil
         var mediaDuration: TimeInterval? = nil
         var mediaFileSizeBytes: Int64? = nil
+        var annotationText: String? = nil
+        var annotationIndexed: Bool = true
 
         var record: HistoryRecord {
             HistoryRecord(
@@ -197,7 +211,8 @@ final class HistoryStore {
                 mediaKind: mediaKind,
                 mediaFilePath: mediaFilePath,
                 mediaDuration: mediaDuration,
-                mediaFileSizeBytes: mediaFileSizeBytes
+                mediaFileSizeBytes: mediaFileSizeBytes,
+                annotationText: annotationText
             )
         }
     }
@@ -275,6 +290,7 @@ final class HistoryStore {
                 var item = Self.item(from: entry)
                 if item.hasEditableAnnotations && !Self.hasEditableSidecar(id: item.id) {
                     item.hasEditableAnnotations = false
+                    item.annotationIndexed = true
                     needsPersist = true
                 }
                 return item
@@ -358,6 +374,26 @@ final class HistoryStore {
                 )
             }
 
+            let initialAnnotationText: String?
+            let needsRegionOCR: Bool
+            if !annotations.isEmpty, let canvasSize, canvasSize.width > 0, canvasSize.height > 0 {
+                initialAnnotationText = AnnotationManifestFormatter.extractAnnotationText(
+                    annotations: annotations,
+                    canvasSize: canvasSize
+                )
+                needsRegionOCR = annotations.contains {
+                    AnnotationManifestFormatter.ocrCropRectInPixels(
+                        for: $0,
+                        canvasSize: canvasSize,
+                        imageWidth: width,
+                        imageHeight: height
+                    ) != nil
+                }
+            } else {
+                initialAnnotationText = nil
+                needsRegionOCR = false
+            }
+
             await self?.commit(
                 id: id,
                 date: date,
@@ -368,7 +404,13 @@ final class HistoryStore {
                 sourceBundleID: sourceBundleID,
                 windowTitle: windowTitle,
                 hasEditableAnnotations: hasEditableAnnotations,
-                imageForOCR: image
+                annotationText: initialAnnotationText,
+                annotationIndexed: !hasEditableAnnotations || !needsRegionOCR,
+                imageForOCR: image,
+                baseImageForOCR: baseImage,
+                canvasSize: canvasSize,
+                annotations: annotations,
+                strokeWidth: strokeWidth
             )
         }
     }
@@ -922,16 +964,18 @@ final class HistoryStore {
         if !Task.isCancelled { prewarmTask = nil }
     }
 
-    /// 启动后低优先级懒补齐尚未有 OCR 文本的存量记录（逐条串行、间隔 150ms、可中途取消；跳过录屏/GIF）
+    /// 启动后低优先级懒补齐尚未有 OCR 文本或标注区 OCR 的存量记录（逐条串行、间隔 150ms、可中途取消；跳过录屏/GIF）
     func backfillMissingOCRIfNeeded() {
         guard autoIndexOCREnabled, let recognizer = textRecognizer else { return }
         guard backfillTask == nil else { return }
 
         let candidateIDs = itemsCache
             .filter {
-                $0.mediaKind == .image
-                    && !$0.ocrCompleted
+                guard $0.mediaKind == .image else { return false }
+                let needsFullOCR = !$0.ocrCompleted
                     && $0.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let needsAnnotationIndex = $0.hasEditableAnnotations && !$0.annotationIndexed
+                return needsFullOCR || needsAnnotationIndex
             }
             .map(\.id)
         guard !candidateIDs.isEmpty else { return }
@@ -961,27 +1005,102 @@ final class HistoryStore {
                     if Task.isCancelled { break }
                 }
 
-                let stillNeedsOCR = await MainActor.run {
+                let work = await MainActor.run { () -> (needsFullOCR: Bool, needsAnnotationIndex: Bool)? in
                     guard self.autoIndexOCREnabled,
                           let item = self.itemsCache.first(where: { $0.id == id }),
-                          item.mediaKind == .image,
-                          !item.ocrCompleted else {
-                        return false
+                          item.mediaKind == .image else {
+                        return nil
                     }
-                    return item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let needsFullOCR = !item.ocrCompleted
+                        && item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let needsAnnotationIndex = item.hasEditableAnnotations && !item.annotationIndexed
+                    guard needsFullOCR || needsAnnotationIndex else { return nil }
+                    return (needsFullOCR, needsAnnotationIndex)
                 }
-                guard stillNeedsOCR else { continue }
+                guard let work else { continue }
 
-                guard let image = Self.decodeCGImage(at: HistoryPaths.imageURL(for: id)) else {
-                    continue
+                var decodedMainImage: CGImage?
+                var fullOCRResult: String?
+                if work.needsFullOCR {
+                    if let image = Self.decodeCGImage(at: HistoryPaths.imageURL(for: id)) {
+                        decodedMainImage = image
+                        do {
+                            let raw = try await recognizer.recognize(image)
+                            fullOCRResult = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                        } catch {
+                            Log.error(.history, "history.ocr.fail", ["id": id, "err": error.localizedDescription])
+                        }
+                    }
                 }
 
-                do {
-                    let raw = try await recognizer.recognize(image)
-                    let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                    await self.applyBackfillOCRResult(id: id, text: normalized)
-                } catch {
-                    Log.error(.history, "history.ocr.fail", ["id": id, "err": error.localizedDescription])
+                if Task.isCancelled { break }
+
+                var resolvedAnnotationText: String?
+                var updateAnnotationText = false
+                var markAnnotationIndexed = false
+                if work.needsAnnotationIndex {
+                    if let payload = Self.readEditablePayload(id: id) {
+                        let existingRegionOCR = payload.regionOCRByIndex
+                        let regionOCR: [Int: String]
+                        if !existingRegionOCR.isEmpty {
+                            regionOCR = existingRegionOCR
+                        } else {
+                            let hasMosaic = AnnotationManifestFormatter.hasMosaicRedaction(in: payload.annotations)
+                            let cropSource: CGImage?
+                            if hasMosaic {
+                                cropSource = decodedMainImage ?? Self.decodeCGImage(at: HistoryPaths.imageURL(for: id))
+                            } else {
+                                cropSource = Self.decodeCGImage(at: HistoryPaths.baseImageURL(for: id))
+                                    ?? decodedMainImage
+                                    ?? Self.decodeCGImage(at: HistoryPaths.imageURL(for: id))
+                            }
+                            if let cropSource {
+                                regionOCR = await Self.recognizeAnnotationRegions(
+                                    annotations: payload.annotations,
+                                    canvasSize: payload.canvasSize,
+                                    sourceImage: cropSource,
+                                    using: recognizer
+                                )
+                            } else {
+                                regionOCR = [:]
+                            }
+                        }
+
+                        resolvedAnnotationText = AnnotationManifestFormatter.extractAnnotationText(
+                            annotations: payload.annotations,
+                            canvasSize: payload.canvasSize,
+                            regionOCRByIndex: regionOCR
+                        )
+                        if !regionOCR.isEmpty && (payload.regionOCRTexts == nil || existingRegionOCR.isEmpty) {
+                            let stillExists = await MainActor.run {
+                                self.itemsCache.contains { $0.id == id }
+                            }
+                            if stillExists {
+                                Self.updateEditableAnnotationsSidecarIfExists(
+                                    id: id,
+                                    canvasSize: payload.canvasSize,
+                                    annotations: payload.annotations,
+                                    strokeWidth: payload.strokeWidth,
+                                    regionOCRByIndex: regionOCR
+                                )
+                            }
+                        }
+                        updateAnnotationText = true
+                        markAnnotationIndexed = true
+                    } else {
+                        markAnnotationIndexed = true
+                    }
+                }
+
+                if Task.isCancelled { break }
+                if fullOCRResult != nil || markAnnotationIndexed {
+                    await self.applyBackfillResult(
+                        id: id,
+                        ocrText: fullOCRResult,
+                        annotationText: resolvedAnnotationText,
+                        updateAnnotationText: updateAnnotationText,
+                        markAnnotationIndexed: markAnnotationIndexed
+                    )
                 }
             }
 
@@ -1028,6 +1147,7 @@ final class HistoryStore {
             itemsCache[idx].mediaDuration = mediaDuration
             itemsCache[idx].mediaFileSizeBytes = mediaFileSizeBytes
             itemsCache[idx].ocrCompleted = true
+            itemsCache[idx].annotationIndexed = true
             if let sourceApp {
                 itemsCache[idx].sourceApp = sourceApp
             }
@@ -1055,7 +1175,9 @@ final class HistoryStore {
                 mediaKind: mediaKind,
                 mediaFilePath: mediaFilePath,
                 mediaDuration: mediaDuration,
-                mediaFileSizeBytes: mediaFileSizeBytes
+                mediaFileSizeBytes: mediaFileSizeBytes,
+                annotationText: nil,
+                annotationIndexed: true
             )
             itemsCache.insert(item, at: 0)
             itemsCache.sort { $0.date > $1.date }
@@ -1119,7 +1241,13 @@ final class HistoryStore {
         sourceBundleID: String?,
         windowTitle: String?,
         hasEditableAnnotations: Bool,
-        imageForOCR: CGImage
+        annotationText: String?,
+        annotationIndexed: Bool,
+        imageForOCR: CGImage,
+        baseImageForOCR: CGImage?,
+        canvasSize: CGSize?,
+        annotations: [AnnotationModel],
+        strokeWidth: CGFloat
     ) {
         let item = Item(
             id: id,
@@ -1131,7 +1259,9 @@ final class HistoryStore {
             windowTitle: windowTitle,
             ocrText: "",
             ocrCompleted: false,
-            hasEditableAnnotations: hasEditableAnnotations
+            hasEditableAnnotations: hasEditableAnnotations,
+            annotationText: annotationText,
+            annotationIndexed: annotationIndexed
         )
         itemsCache.insert(item, at: 0)
         itemsCache.sort { $0.date > $1.date }
@@ -1153,13 +1283,29 @@ final class HistoryStore {
         deleteFiles(evicted + evictedSidecars)
         persistIndex()
         onItemsChanged?()
-        enqueueOCRIfNeeded(id: id, image: imageForOCR)
+        enqueueOCRIfNeeded(
+            id: id,
+            image: imageForOCR,
+            baseImage: baseImageForOCR,
+            canvasSize: canvasSize,
+            annotations: annotations,
+            strokeWidth: strokeWidth,
+            hasEditableAnnotations: hasEditableAnnotations
+        )
         // 新截图落盘后顺带按时间清理一次（高频入口 ⇒ 老条目不会被无限期留着）
         pruneExpiredIfNeeded()
     }
 
-    /// 为新落盘的条目排队执行低优先级串行 OCR 索引
-    private func enqueueOCRIfNeeded(id: String, image: CGImage) {
+    /// 为新落盘的条目排队执行低优先级串行 OCR 索引（全图 + 框选区标注 OCR）
+    private func enqueueOCRIfNeeded(
+        id: String,
+        image: CGImage,
+        baseImage: CGImage?,
+        canvasSize: CGSize?,
+        annotations: [AnnotationModel],
+        strokeWidth: CGFloat,
+        hasEditableAnnotations: Bool
+    ) {
         guard autoIndexOCREnabled, let recognizer = textRecognizer else { return }
         let previous = ocrQueueTask
         ocrQueueTask = Task.detached(priority: .utility) { [weak self] in
@@ -1170,35 +1316,121 @@ final class HistoryStore {
             }
             guard shouldRun else { return }
 
+            var normalizedFullText: String?
             do {
                 let raw = try await recognizer.recognize(image)
-                let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                await self.applyOCRResult(id: id, text: normalized)
+                normalizedFullText = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             } catch {
                 Log.error(.history, "history.ocr.fail", ["id": id, "err": error.localizedDescription])
+            }
+
+            if Task.isCancelled { return }
+
+            var resolvedAnnotationText: String?
+            var didIndexAnnotations = false
+            if !annotations.isEmpty, let canvasSize, canvasSize.width > 0, canvasSize.height > 0 {
+                let cropSource = AnnotationManifestFormatter.hasMosaicRedaction(in: annotations)
+                    ? image
+                    : (baseImage ?? image)
+                let regionOCR = await Self.recognizeAnnotationRegions(
+                    annotations: annotations,
+                    canvasSize: canvasSize,
+                    sourceImage: cropSource,
+                    using: recognizer
+                )
+                resolvedAnnotationText = AnnotationManifestFormatter.extractAnnotationText(
+                    annotations: annotations,
+                    canvasSize: canvasSize,
+                    regionOCRByIndex: regionOCR
+                )
+                if hasEditableAnnotations && !regionOCR.isEmpty {
+                    let stillExists = await MainActor.run {
+                        self.itemsCache.contains { $0.id == id }
+                    }
+                    if stillExists {
+                        Self.updateEditableAnnotationsSidecarIfExists(
+                            id: id,
+                            canvasSize: canvasSize,
+                            annotations: annotations,
+                            strokeWidth: strokeWidth,
+                            regionOCRByIndex: regionOCR
+                        )
+                    }
+                }
+                didIndexAnnotations = true
+            }
+
+            if Task.isCancelled { return }
+            if normalizedFullText != nil || didIndexAnnotations {
+                await self.applyOCRResult(
+                    id: id,
+                    ocrText: normalizedFullText,
+                    annotationText: resolvedAnnotationText,
+                    markAnnotationIndexed: didIndexAnnotations
+                )
             }
         }
     }
 
     /// 增量 OCR 完成后回填内存索引并通知 UI
-    private func applyOCRResult(id: String, text: String) {
+    private func applyOCRResult(
+        id: String,
+        ocrText: String?,
+        annotationText: String?,
+        markAnnotationIndexed: Bool
+    ) {
         guard let idx = itemsCache.firstIndex(where: { $0.id == id }) else { return }
-        itemsCache[idx].ocrText = text
-        itemsCache[idx].ocrCompleted = true
-        Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "\(text.count)"])
+        if let ocrText {
+            itemsCache[idx].ocrText = ocrText
+            itemsCache[idx].ocrCompleted = true
+            Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "\(ocrText.count)"])
+        }
+        if markAnnotationIndexed {
+            itemsCache[idx].annotationText = annotationText
+            itemsCache[idx].annotationIndexed = true
+            Log.event(.history, "history.annotation_ocr.indexed", [
+                "id": id,
+                "chars": "\(annotationText?.count ?? 0)",
+            ])
+        }
         persistIndex()
         onItemsChanged?()
     }
 
-    /// 存量补齐 OCR 结果回填（无论是否有文字都标记 ocrCompleted 并落盘，仅在非空时通知 UI 避免无效重绘）
-    private func applyBackfillOCRResult(id: String, text: String) {
+    /// 存量补齐 OCR 结果回填（无论是否有文字都标记已完成并落盘，仅在文本变更或非空时通知 UI 避免无效重绘）
+    private func applyBackfillResult(
+        id: String,
+        ocrText: String?,
+        annotationText: String?,
+        updateAnnotationText: Bool,
+        markAnnotationIndexed: Bool
+    ) {
         guard autoIndexOCREnabled else { return }
         guard let idx = itemsCache.firstIndex(where: { $0.id == id }) else { return }
-        itemsCache[idx].ocrText = text
-        itemsCache[idx].ocrCompleted = true
-        Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "\(text.count)"])
+        var hasVisibleTextChange = false
+        if let ocrText {
+            itemsCache[idx].ocrText = ocrText
+            itemsCache[idx].ocrCompleted = true
+            Log.event(.history, "history.ocr.indexed", ["id": id, "chars": "\(ocrText.count)"])
+            if !ocrText.isEmpty {
+                hasVisibleTextChange = true
+            }
+        }
+        if updateAnnotationText {
+            if itemsCache[idx].annotationText != annotationText {
+                hasVisibleTextChange = true
+            }
+            itemsCache[idx].annotationText = annotationText
+        }
+        if markAnnotationIndexed {
+            itemsCache[idx].annotationIndexed = true
+            Log.event(.history, "history.annotation_ocr.indexed", [
+                "id": id,
+                "chars": "\(itemsCache[idx].annotationText?.count ?? 0)",
+            ])
+        }
         persistIndex()
-        if !text.isEmpty {
+        if hasVisibleTextChange {
             onItemsChanged?()
         }
     }
@@ -1308,7 +1540,9 @@ final class HistoryStore {
                 mediaKind: $0.mediaKind,
                 mediaFilePath: $0.mediaFilePath,
                 mediaDuration: $0.mediaDuration,
-                mediaFileSizeBytes: $0.mediaFileSizeBytes
+                mediaFileSizeBytes: $0.mediaFileSizeBytes,
+                annotationText: $0.annotationText,
+                annotationIndexed: $0.annotationIndexed
             )
         }
         let previous = indexWriteTask
@@ -1351,7 +1585,9 @@ final class HistoryStore {
             mediaKind: entry.mediaKind,
             mediaFilePath: entry.mediaFilePath,
             mediaDuration: entry.mediaDuration,
-            mediaFileSizeBytes: entry.mediaFileSizeBytes
+            mediaFileSizeBytes: entry.mediaFileSizeBytes,
+            annotationText: entry.annotationText,
+            annotationIndexed: entry.mediaKind != .image || entry.annotationIndexed
         )
     }
 
@@ -1369,6 +1605,87 @@ final class HistoryStore {
         let fm = FileManager.default
         return fm.fileExists(atPath: HistoryPaths.baseImageURL(for: id).path)
             && fm.fileExists(atPath: HistoryPaths.annotationsURL(for: id).path)
+    }
+
+    private nonisolated static func readEditablePayload(id: String) -> EditableSessionPayload? {
+        let url = HistoryPaths.annotationsURL(for: id)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(EditableSessionPayload.self, from: data)
+    }
+
+    private nonisolated static func recognizeAnnotationRegions(
+        annotations: [AnnotationModel],
+        canvasSize: CGSize,
+        sourceImage: CGImage,
+        using recognizer: any TextRecognizing,
+        maxRegions: Int = 8
+    ) async -> [Int: String] {
+        guard maxRegions > 0,
+              !annotations.isEmpty,
+              canvasSize.width > 0,
+              canvasSize.height > 0,
+              sourceImage.width > 0,
+              sourceImage.height > 0 else {
+            return [:]
+        }
+
+        var result: [Int: String] = [:]
+        var processedCount = 0
+        for (idx, item) in annotations.enumerated() {
+            if Task.isCancelled || processedCount >= maxRegions { break }
+            guard let cropRect = AnnotationManifestFormatter.ocrCropRectInPixels(
+                for: item,
+                canvasSize: canvasSize,
+                imageWidth: sourceImage.width,
+                imageHeight: sourceImage.height
+            ) else {
+                continue
+            }
+            processedCount += 1
+            guard let cropped = sourceImage.cropping(to: cropRect) else { continue }
+            if let raw = try? await recognizer.recognize(cropped) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result[idx] = trimmed
+                }
+            }
+        }
+        return result
+    }
+
+    private nonisolated static func updateEditableAnnotationsSidecarIfExists(
+        id: String,
+        canvasSize: CGSize,
+        annotations: [AnnotationModel],
+        strokeWidth: CGFloat,
+        regionOCRByIndex: [Int: String]
+    ) {
+        let annotationsURL = HistoryPaths.annotationsURL(for: id)
+        guard FileManager.default.fileExists(atPath: annotationsURL.path) else { return }
+        let stringKeyedMap = Dictionary(
+            uniqueKeysWithValues: regionOCRByIndex.map { (String($0.key), $0.value) }
+        )
+        let payload = EditableSessionPayload(
+            canvasSize: canvasSize,
+            annotations: annotations,
+            strokeWidth: strokeWidth,
+            regionOCRTexts: stringKeyedMap
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let payloadData = try? encoder.encode(payload) else { return }
+        do {
+            guard FileManager.default.fileExists(atPath: annotationsURL.path) else { return }
+            try payloadData.write(to: annotationsURL, options: .atomic)
+        } catch {
+            Log.error(.history, "history.sidecar.update_fail", [
+                "id": id, "err": error.localizedDescription,
+            ])
+        }
     }
 
     private nonisolated static func writeEditableSidecar(
@@ -1528,6 +1845,7 @@ final class HistoryStore {
             .compactMap { url in
                 let id = url.deletingPathExtension().lastPathComponent
                 guard !id.isEmpty, let size = pixelSize(at: url) else { return nil }
+                let hasEditable = hasEditableSidecar(id: id)
                 return HistoryIndexEntry(
                     id: id,
                     date: modifiedAt(url),
@@ -1536,7 +1854,9 @@ final class HistoryStore {
                     sourceApp: nil,
                     windowTitle: nil,
                     ocrText: "",
-                    hasEditableAnnotations: hasEditableSidecar(id: id)
+                    hasEditableAnnotations: hasEditable,
+                    annotationText: nil,
+                    annotationIndexed: !hasEditable
                 )
             }
     }

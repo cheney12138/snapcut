@@ -263,6 +263,11 @@ final class PinMagnetRegistry {
         panel.onDragMoved = { [weak self] in self?.borderDragMoved() }
         panel.onDragEnd = { [weak self] in self?.endBorderDrag() }
         panel.onCloseGroup = { [weak self] in self?.closeGroup(groupID: gid) }
+        panel.onQuickCopy = { [weak self] in self?.quickCopyGroup(gid) }
+        panel.onSendToAI = { [weak self] in self?.sendGroupToAI(groupID: gid) }
+        panel.onSendToAIContextMenu = { [weak self] anchor in
+            self?.presentSendGroupToAIMenu(groupID: gid, anchoredTo: anchor)
+        }
         backdropPanels[gid] = panel
         return panel
     }
@@ -270,6 +275,10 @@ final class PinMagnetRegistry {
     private func makeBorderPanel(_ gid: Int) -> GroupBorderPanel {
         let panel = GroupBorderPanel(groupID: gid)
         panel.onAssemble = { [weak self] in self?.assemble(groupID: gid) }
+        panel.onSendToAI = { [weak self] in self?.sendGroupToAI(groupID: gid) }
+        panel.onSendToAIContextMenu = { [weak self] anchor in
+            self?.presentSendGroupToAIMenu(groupID: gid, anchoredTo: anchor)
+        }
         panel.onQuickCopy = { [weak self] in self?.quickCopyGroup(gid) }
         panel.onUngroup = { [weak self] in self?.dissolveGroup(groupID: gid) }
         panel.onCloseGroup = { [weak self] in self?.closeGroup(groupID: gid) }
@@ -395,6 +404,52 @@ final class PinMagnetRegistry {
             return nil
         }
         return composited
+    }
+
+    func sendGroupToAI(groupID gid: Int, tier: AIImageQualityTier? = nil, pinnedBundleID: String? = nil) {
+        guard let members = groups[gid], members.count >= 2,
+              let composited = composeGroup(members, logFailureEvent: "collage.sendToAI.fail")
+        else { return }
+        let image = composited.image
+        AppCoordinatorShared.deps?.history.record(image)
+        CaptureSoundPlayer.play()
+        AppCoordinatorShared.coordinator?.deliverImagesToAI(
+            [image],
+            tier: tier,
+            supplementaryText: nil,
+            pinnedBundleID: pinnedBundleID,
+            expectHistoryPNGMatch: true
+        )
+        Log.event(.pin, "collage.group.sendToAI", [
+            "group": "\(gid)",
+            "members": "\(members.count)",
+            "pxW": "\(image.width)",
+            "pxH": "\(image.height)",
+        ])
+    }
+
+    func presentSendGroupToAIMenu(groupID gid: Int, anchoredTo anchorView: NSView) {
+        guard let members = groups[gid], members.count >= 2,
+              let composited = composeGroup(members, logFailureEvent: "collage.sendToAI.fail")
+        else { return }
+        let image = composited.image
+        var deliveredOnce = false
+        AppCoordinatorShared.coordinator?.presentSendToAIMenu(
+            anchoredTo: anchorView,
+            imagesProvider: { [image] },
+            onBeforeDeliver: {
+                guard !deliveredOnce else { return }
+                deliveredOnce = true
+                AppCoordinatorShared.deps?.history.record(image)
+                CaptureSoundPlayer.play()
+                Log.event(.pin, "collage.group.sendToAI", [
+                    "group": "\(gid)",
+                    "members": "\(members.count)",
+                    "pxW": "\(image.width)",
+                    "pxH": "\(image.height)",
+                ])
+            }
+        )
     }
 
     private func quickCopyGroup(_ gid: Int) {

@@ -7,21 +7,26 @@ public struct EditableSessionPayload: Equatable, Codable, Sendable {
     public var canvasSize: CGSize
     public var annotations: [AnnotationModel]
     public var strokeWidth: CGFloat
+    /// 局部框选区域（矩形/椭圆/聚光灯/高亮）对应的 OCR 文本（键为标注下标字符串）
+    public var regionOCRTexts: [String: String]?
 
     public init(
         canvasSize: CGSize,
         annotations: [AnnotationModel],
-        strokeWidth: CGFloat = 2
+        strokeWidth: CGFloat = 2,
+        regionOCRTexts: [String: String]? = nil
     ) {
         self.canvasSize = canvasSize
         self.annotations = annotations
         self.strokeWidth = strokeWidth
+        self.regionOCRTexts = regionOCRTexts
     }
 
     private enum CodingKeys: String, CodingKey {
         case canvasSize
         case annotations
         case strokeWidth
+        case regionOCRTexts
     }
 
     public init(from decoder: Decoder) throws {
@@ -29,6 +34,22 @@ public struct EditableSessionPayload: Equatable, Codable, Sendable {
         canvasSize = try container.decode(CGSize.self, forKey: .canvasSize)
         annotations = try container.decodeIfPresent([AnnotationModel].self, forKey: .annotations) ?? []
         strokeWidth = try container.decodeIfPresent(CGFloat.self, forKey: .strokeWidth) ?? 2
+        regionOCRTexts = try container.decodeIfPresent([String: String].self, forKey: .regionOCRTexts)
+    }
+
+    public var regionOCRByIndex: [Int: String] {
+        guard let regionOCRTexts else { return [:] }
+        var result: [Int: String] = [:]
+        result.reserveCapacity(regionOCRTexts.count)
+        for (key, value) in regionOCRTexts {
+            if let idx = Int(key) {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result[idx] = trimmed
+                }
+            }
+        }
+        return result
     }
 }
 
@@ -90,6 +111,8 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
     public var mediaDuration: TimeInterval? = nil
     /// 媒体文件体积（字节）
     public var mediaFileSizeBytes: Int64? = nil
+    /// 用户标注文本与框选区 OCR 摘要（供 MCP 与搜索高权匹配，旧版 index.json 缺省为 nil）
+    public var annotationText: String? = nil
 
     public var isMediaRecording: Bool { mediaKind != .image }
     public var mediaFileURL: URL? { mediaFilePath.map { URL(fileURLWithPath: $0) } }
@@ -108,7 +131,8 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         mediaKind: HistoryMediaKind = .image,
         mediaFilePath: String? = nil,
         mediaDuration: TimeInterval? = nil,
-        mediaFileSizeBytes: Int64? = nil
+        mediaFileSizeBytes: Int64? = nil,
+        annotationText: String? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -124,6 +148,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         self.mediaFilePath = mediaFilePath
         self.mediaDuration = mediaDuration
         self.mediaFileSizeBytes = mediaFileSizeBytes
+        self.annotationText = annotationText
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -141,6 +166,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         case mediaFilePath
         case mediaDuration
         case mediaFileSizeBytes
+        case annotationText
     }
 
     public init(from decoder: Decoder) throws {
@@ -161,6 +187,7 @@ public struct HistoryRecord: Identifiable, Equatable, Codable, Sendable {
         mediaFilePath = try container.decodeIfPresent(String.self, forKey: .mediaFilePath)
         mediaDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .mediaDuration)
         mediaFileSizeBytes = try container.decodeIfPresent(Int64.self, forKey: .mediaFileSizeBytes)
+        annotationText = try container.decodeIfPresent(String.self, forKey: .annotationText)
     }
 }
 
@@ -333,8 +360,10 @@ public enum HistorySearch {
             var allMatched = true
             var score = 0
             var anyOCRHit = false
+            var anyAnnotationHit = false
 
             for token in tokens {
+                let hitAnnotation = record.annotationText?.localizedCaseInsensitiveContains(token) ?? false
                 let hitOCR = record.ocrText.localizedCaseInsensitiveContains(token)
                 let hitApp = record.sourceApp?.localizedCaseInsensitiveContains(token) ?? false
                 let hitTitle = record.windowTitle?.localizedCaseInsensitiveContains(token) ?? false
@@ -349,11 +378,12 @@ public enum HistorySearch {
                     || dateShort.localizedCaseInsensitiveContains(token)
                     || hitMediaKeyword
 
-                guard hitOCR || hitApp || hitTitle || hitFileName || hitMeta else {
+                guard hitAnnotation || hitOCR || hitApp || hitTitle || hitFileName || hitMeta else {
                     allMatched = false
                     break
                 }
 
+                if hitAnnotation { anyAnnotationHit = true; score += 45 }
                 if hitOCR { anyOCRHit = true; score += 20 }
                 if hitApp { score += 30 }
                 if hitTitle || hitFileName { score += 25 }
@@ -362,7 +392,10 @@ public enum HistorySearch {
 
             guard allMatched else { continue }
 
-            // 全串精确命中加分（sourceApp / windowTitle / mediaFileName / ocrText）
+            // 全串精确命中加分（annotationText / sourceApp / windowTitle / mediaFileName / ocrText）
+            if let ann = record.annotationText, ann.localizedCaseInsensitiveContains(fullStringProbe) {
+                score += 90
+            }
             if let app = record.sourceApp {
                 if app.caseInsensitiveCompare(fullStringProbe) == .orderedSame {
                     score += 120
@@ -381,7 +414,10 @@ public enum HistorySearch {
             }
 
             let snippet: String?
-            if anyOCRHit {
+            if anyAnnotationHit,
+               let annotationSnippet = extractSnippet(from: record.annotationText ?? "", terms: tokens) {
+                snippet = annotationSnippet
+            } else if anyOCRHit {
                 snippet = extractSnippet(from: record.ocrText, terms: tokens)
             } else if let title = record.windowTitle,
                       let titleSnippet = extractSnippet(from: title, terms: tokens) {

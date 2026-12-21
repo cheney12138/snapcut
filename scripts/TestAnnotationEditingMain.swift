@@ -43,6 +43,7 @@ struct TestAnnotationEditingMain {
             try test22RulerGeometryAndLabel()
             try test23RulerCodableBackwardCompatibility()
             try test24AnnotationManifestFormatter()
+            try test25RegionOCRCropManifestAndExtractAnnotationText()
             print("[TestAnnotationEditing] ALL PASS ✅")
         } catch {
             print("[TestAnnotationEditing] FAILED ❌: \(error)")
@@ -1508,6 +1509,188 @@ struct TestAnnotationEditingMain {
         )
         try expectTrue(denseManifest.contains("… 另有 "), "超限清单包含优雅截断尾注")
         try expectTrue(denseManifest.contains("处标注"), "超限清单尾注格式完整")
+    }
+
+    // MARK: - 场景 25：局部 OCR 裁剪框、regionOCR 清单融合与 extractAnnotationText
+
+    static func test25RegionOCRCropManifestAndExtractAnnotationText() throws {
+        print("[TestAnnotationEditing] 场景25: ocrCropRectInPixels / hasMosaicRedaction / regionOCR 清单 / extractAnnotationText")
+
+        let canvas = CGSize(width: 1000, height: 500)
+        let imgW = 2000
+        let imgH = 1000
+
+        // 1. ocrCropRectInPixels 支持的形状与边界
+        let rectAnn = make(.rect(CGRect(x: 100, y: 50, width: 200, height: 100)))
+        let rectCrop = AnnotationManifestFormatter.ocrCropRectInPixels(
+            for: rectAnn,
+            canvasSize: canvas,
+            imageWidth: imgW,
+            imageHeight: imgH,
+            paddingPx: 4
+        )
+        try expectEqual(rectCrop, CGRect(x: 196, y: 96, width: 408, height: 208), "rect 2x 缩放+4px padding")
+
+        let ellipseAnn = make(.ellipse(center: CGPoint(x: 300, y: 200), radiusX: 50, radiusY: 25))
+        let ellipseCrop = AnnotationManifestFormatter.ocrCropRectInPixels(
+            for: ellipseAnn,
+            canvasSize: canvas,
+            imageWidth: imgW,
+            imageHeight: imgH,
+            paddingPx: 0
+        )
+        try expectEqual(ellipseCrop, CGRect(x: 500, y: 350, width: 200, height: 100), "ellipse 外接矩形像素裁剪框")
+
+        let spotlightAnn = make(.spotlight(CGRect(x: -10, y: -10, width: 60, height: 40)))
+        let spotlightCrop = AnnotationManifestFormatter.ocrCropRectInPixels(
+            for: spotlightAnn,
+            canvasSize: canvas,
+            imageWidth: imgW,
+            imageHeight: imgH,
+            paddingPx: 4
+        )
+        try expectEqual(spotlightCrop, CGRect(x: 0, y: 0, width: 104, height: 64), "spotlight 越界钳制到图像边界")
+
+        let highlightAnn = make(.highlight(from: CGPoint(x: 400, y: 250), to: CGPoint(x: 500, y: 250)), strokeWidth: 6)
+        let highlightCrop = AnnotationManifestFormatter.ocrCropRectInPixels(
+            for: highlightAnn,
+            canvasSize: canvas,
+            imageWidth: imgW,
+            imageHeight: imgH,
+            paddingPx: 4
+        )
+        // expand = max(6*3, 14) = 18pt => x:[382,518], y:[232,268] => px x:[764,1036], y:[464,536] +/- 4 => x:760,y:460,w:280,h:80
+        try expectEqual(highlightCrop, CGRect(x: 760, y: 460, width: 280, height: 80), "highlight 线段按线宽外扩裁剪")
+
+        // 禁止 OCR 的形状与极小/非法输入返回 nil
+        let forbiddenShapes: [AnnotationModel] = [
+            make(.mosaic(CGRect(x: 10, y: 10, width: 100, height: 100))),
+            make(.text(anchor: CGPoint(x: 10, y: 10)), text: "hello"),
+            make(.sequence(anchor: CGPoint(x: 10, y: 10)), index: 1),
+            make(.arrow(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 80, y: 80))),
+            make(.ruler(from: CGPoint(x: 10, y: 10), to: CGPoint(x: 80, y: 10))),
+        ]
+        for ann in forbiddenShapes {
+            try expectTrue(
+                AnnotationManifestFormatter.ocrCropRectInPixels(
+                    for: ann,
+                    canvasSize: canvas,
+                    imageWidth: imgW,
+                    imageHeight: imgH
+                ) == nil,
+                "\(ann.shape) 绝不返回 OCR 裁剪框"
+            )
+        }
+        let tinyRect = make(.rect(CGRect(x: 10, y: 10, width: 1, height: 1)))
+        try expectTrue(
+            AnnotationManifestFormatter.ocrCropRectInPixels(
+                for: tinyRect,
+                canvasSize: canvas,
+                imageWidth: 1000,
+                imageHeight: 500,
+                paddingPx: 0
+            ) == nil,
+            "小于 8x8 px 的裁剪框返回 nil"
+        )
+        try expectTrue(
+            AnnotationManifestFormatter.ocrCropRectInPixels(
+                for: rectAnn,
+                canvasSize: .zero,
+                imageWidth: imgW,
+                imageHeight: imgH
+            ) == nil,
+            "零画布返回 nil"
+        )
+
+        // 2. hasMosaicRedaction
+        try expectTrue(AnnotationManifestFormatter.hasMosaicRedaction(in: [rectAnn, forbiddenShapes[0]]), "含马赛克返回 true")
+        try expectTrue(!AnnotationManifestFormatter.hasMosaicRedaction(in: [rectAnn, ellipseAnn]), "无马赛克返回 false")
+
+        // 3. format(..., regionOCRByIndex:, maxCharacters:)
+        let seq1 = make(.sequence(anchor: CGPoint(x: 100, y: 50)), index: 1)
+        let clusteredRect = make(.rect(CGRect(x: 110, y: 45, width: 120, height: 40)))
+        let standaloneEllipse = make(.ellipse(center: CGPoint(x: 800, y: 400), radiusX: 60, radiusY: 30))
+        let standaloneText = make(.text(anchor: CGPoint(x: 500, y: 400)), text: "检查状态码")
+        let annotations = [seq1, clusteredRect, standaloneEllipse, standaloneText]
+        let regionOCR: [Int: String] = [
+            1: "保存按钮",
+            2: "HTTP 502 Bad Gateway",
+        ]
+
+        let manifestWithOCR = AnnotationManifestFormatter.format(
+            annotations: annotations,
+            canvasSize: canvas,
+            regionOCRByIndex: regionOCR
+        )
+        guard let manifestWithOCR else {
+            throw Failure.message("带 regionOCR 的清单不应返回 nil")
+        }
+        try expectTrue(manifestWithOCR.contains("- #1 [矩形 (110,45 120×40)]：\"保存按钮\""), "聚类矩形附带框内 OCR")
+        try expectTrue(manifestWithOCR.contains("- [椭圆 (740,370 120×60)]：\"HTTP 502 Bad Gateway\""), "独立椭圆附带框内 OCR")
+
+        // 重复字符串不重复拼入同一聚类
+        let seq2 = make(.sequence(anchor: CGPoint(x: 100, y: 50)), index: 1)
+        let rectA = make(.rect(CGRect(x: 110, y: 45, width: 120, height: 40)))
+        let rectB = make(.rect(CGRect(x: 115, y: 50, width: 120, height: 40)))
+        let dedupManifest = AnnotationManifestFormatter.format(
+            annotations: [seq2, rectA, rectB],
+            canvasSize: canvas,
+            regionOCRByIndex: [1: "相同文案", 2: "相同文案"]
+        )
+        try expectTrue(
+            dedupManifest?.contains("\"相同文案\"") == true && dedupManifest?.contains("相同文案；相同文案") == false,
+            "同一聚类中不重复拼接相同 OCR 文本"
+        )
+
+        // 增大 maxCharacters 允许更长单条文案（textMaxLength = 200）
+        let longText = String(repeating: "A", count: 120)
+        let longManifest = AnnotationManifestFormatter.format(
+            annotations: [make(.text(anchor: CGPoint(x: 10, y: 10)), text: longText)],
+            canvasSize: canvas,
+            maxCharacters: 800
+        )
+        try expectTrue(longManifest?.contains(longText) == true, "maxCharacters > 480 时单条文本不按 72 截断")
+
+        // 4. extractAnnotationText
+        let extracted = AnnotationManifestFormatter.extractAnnotationText(
+            annotations: [
+                seq1,
+                clusteredRect,
+                standaloneEllipse,
+                make(.spotlight(CGRect(x: 600, y: 100, width: 100, height: 50))),
+                make(.highlight(from: CGPoint(x: 600, y: 300), to: CGPoint(x: 700, y: 300))),
+                standaloneText,
+                make(.text(anchor: CGPoint(x: 500, y: 440)), text: "检查状态码"),
+                forbiddenShapes[0], // mosaic ignored
+            ],
+            canvasSize: canvas,
+            regionOCRByIndex: [
+                1: "保存按钮",
+                2: "HTTP 502",
+                3: "核心指标",
+                4: "关键报错",
+            ]
+        )
+        try expectEqual(
+            extracted,
+            "#1 [矩形] 保存按钮\n[椭圆] HTTP 502\n[聚光灯] 核心指标\n[高亮] 关键报错\n检查状态码",
+            "extractAnnotationText 按序号前缀、形状标签提取并按顺序去重"
+        )
+
+        let truncatedExtracted = AnnotationManifestFormatter.extractAnnotationText(
+            annotations: [make(.text(anchor: CGPoint(x: 10, y: 10)), text: "1234567890")],
+            canvasSize: canvas,
+            maxCharacters: 6
+        )
+        try expectEqual(truncatedExtracted, "12345…", "extractAnnotationText 超长截断带省略号")
+
+        try expectTrue(
+            AnnotationManifestFormatter.extractAnnotationText(
+                annotations: [forbiddenShapes[0], forbiddenShapes[3]],
+                canvasSize: canvas
+            ) == nil,
+            "无文字且无 regionOCR 时返回 nil"
+        )
     }
 
     // MARK: - 工具

@@ -81,6 +81,17 @@ final class OverlayWindow: NSWindow {
         makeFirstResponder(overlayView)
     }
 
+    /// 空闲轻量化：仅在隐藏态收缩为 1×1 释放 33MB WindowServer 帧缓冲，同时保留轻量窗口实例供下次 0ms 复用
+    func shrinkBackingStoreForIdle() {
+        guard !isVisible else { return }
+        frozenBackdropView.layer?.contents = nil
+        frozenBackdropView.isHidden = true
+        overlayView.resetForReuse()
+        if frame.width > 2 || frame.height > 2 {
+            setFrame(NSRect(x: -10000, y: -10000, width: 1, height: 1), display: false)
+        }
+    }
+
     /// 同一会话内切屏激活时同步窗口几何（保留已预热的冻结底图与智能框选缓存）
     func syncScreenGeometry(_ screen: NSScreen) {
         owningScreen = screen
@@ -357,6 +368,7 @@ final class OverlayView: NSView {
     private var recentColorHistory: [ColorHistoryEntry] = ColorHistoryStore.entries()
     /// 放大镜采样器（安装冻结帧时构建一次）
     private var frozenSampler: FrozenSampler?
+    private var frozenSamplerTask: Task<Void, Never>?
     /// 光标本地坐标（放大镜跟随；Y 向下）
     private var cursorLocal: CGPoint = .zero
 
@@ -461,6 +473,8 @@ final class OverlayView: NSView {
 
     /// 复用重置：彻底清空上一轮选区/编辑/滚动/悬停状态，避免销毁重建 4K OverlayWindow
     func resetForReuse() {
+        frozenSamplerTask?.cancel()
+        frozenSamplerTask = nil
         mcpHintBannerText = nil
         resetSmartSelectionState()
         standaloneZoomHudWork?.cancel()
@@ -716,17 +730,26 @@ final class OverlayView: NSView {
 
     /// 安装冻结帧并立即首帧上屏；放大镜像素缓冲放到后台线程异步解码，消除主线程 ~68ms 阻塞
     func installFrozenImage(_ image: CGImage) {
+        frozenSamplerTask?.cancel()
+        frozenSamplerTask = nil
         frozenImage = image
         frozenSampler = nil
         recentColorHistory = ColorHistoryStore.entries()
         needsDisplay = true
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let sampler = FrozenSampler(image: image)
-            await MainActor.run {
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, self.frozenImage === image else { return }
-                self.frozenSampler = sampler
-                if self.phase == .waitingForDrag {
-                    self.needsDisplay = true
+                self.frozenSamplerTask = Task.detached(priority: .utility) { [weak self] in
+                    let sampler = FrozenSampler(image: image)
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self, !Task.isCancelled, self.frozenImage === image else { return }
+                        self.frozenSampler = sampler
+                        self.frozenSamplerTask = nil
+                        if self.phase == .waitingForDrag {
+                            self.needsDisplay = true
+                        }
+                    }
                 }
             }
         }

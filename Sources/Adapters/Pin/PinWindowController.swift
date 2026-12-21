@@ -551,6 +551,28 @@ final class PinWindowController {
             closeCurrentGroup()
             return true
         }
+        if Self.matchesSendToAIHotkey(event) {
+            sendToAI(preferGroup: true)
+            return true
+        }
+        if Self.matchesSendToAIMenuHotkey(event) {
+            if let gid = PinMagnetRegistry.shared.groupID(for: self) {
+                PinMagnetRegistry.shared.presentSendGroupToAIMenu(groupID: gid, anchoredTo: contentView)
+            } else {
+                let singleImage = image
+                AppCoordinatorShared.coordinator?.presentSendToAIMenu(
+                    anchoredTo: contentView,
+                    imagesProvider: { [singleImage] },
+                    onBeforeDeliver: {
+                        Log.event(Self.logCategory, "pin.sendToAI", [
+                            "pxW": "\(singleImage.width)",
+                            "pxH": "\(singleImage.height)",
+                        ])
+                    }
+                )
+            }
+            return true
+        }
         guard mods == .command else { return false }
         if isW {
             close()
@@ -1061,7 +1083,45 @@ final class PinWindowController {
         Log.event(Self.logCategory, "pin.copy", ["ok": "\(ok)"])
     }
 
-    func sendToAI() {
+    // MARK: - AI 热键辅助（贴图 / 拼贴组顶栏 / 磨砂托盘 / 本地监控共用）
+
+    @MainActor
+    static func resolvedSendToAIHotkey() -> (raw: String, spec: HotkeySpec?) {
+        let raw = (AppCoordinatorShared.coordinator?.settings.editorHotkey(for: "sendToAI") ?? "cmd+return")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let spec = raw.isEmpty ? nil : HotkeySpec.parse(raw, allowBare: false)
+        return (raw, spec)
+    }
+
+    @MainActor
+    static func matchesSendToAIHotkey(_ event: NSEvent) -> Bool {
+        let (raw, spec) = resolvedSendToAIHotkey()
+        guard !raw.isEmpty else { return false }
+        let keyCode = Int(event.keyCode)
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if let spec {
+            let targetMods = EditorKeyRouter.nsEventFlags(spec.modifiers)
+            guard mods == targetMods else { return false }
+            let specKey = Int(spec.keyCode)
+            return keyCode == specKey
+                || ((specKey == kVK_Return || specKey == kVK_ANSI_KeypadEnter)
+                    && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter))
+        }
+        return mods == .command && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
+    }
+
+    @MainActor
+    static func matchesSendToAIMenuHotkey(_ event: NSEvent) -> Bool {
+        let keyCode = Int(event.keyCode)
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        return mods == [.command, .option] && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
+    }
+
+    func sendToAI(preferGroup: Bool = true) {
+        if preferGroup, let gid = PinMagnetRegistry.shared.groupID(for: self) {
+            PinMagnetRegistry.shared.sendGroupToAI(groupID: gid)
+            return
+        }
         AppCoordinatorShared.coordinator?.deliverImagesToAI([image])
         Log.event(Self.logCategory, "pin.sendToAI", ["pxW": "\(image.width)", "pxH": "\(image.height)"])
     }
@@ -1083,7 +1143,53 @@ final class PinWindowController {
 
     var selfTestSnapped: Bool { drag?.snapOutcome != nil }
 
-    // MARK: - 关闭
+    // MARK: - 关闭 & 快捷发送 AI
+
+    @discardableResult
+    static func handleActiveSendToAIShortcut() -> Bool {
+        guard NSApp.isActive, !areAllPinsHidden else { return false }
+        if let border = NSApp.keyWindow as? GroupBorderPanel {
+            border.onSendToAI?()
+            return true
+        }
+        if let backdrop = NSApp.keyWindow as? GroupBackdropPanel {
+            backdrop.onSendToAI?()
+            return true
+        }
+        if let keyPin = live.first(where: { $0.window === NSApp.keyWindow && !$0.isHiddenForEditing }) {
+            keyPin.sendToAI(preferGroup: true)
+            return true
+        }
+        let hasOtherVisibleKeyWindow = NSApp.windows.contains {
+            $0.isVisible && $0.canBecomeKey && $0 === NSApp.keyWindow
+                && !($0 is PinWindow) && !($0 is GroupBorderPanel) && !($0 is GroupBackdropPanel)
+        }
+        guard !hasOtherVisibleKeyWindow else { return false }
+        let mouse = NSEvent.mouseLocation
+        if let hoveredBorder = NSApp.windows.compactMap({ $0 as? GroupBorderPanel }).last(where: {
+            $0.isVisible && PinMagnetRegistry.shared.memberCount($0.groupID) >= 2 && NSMouseInRect(mouse, $0.frame, false)
+        }) {
+            hoveredBorder.onSendToAI?()
+            return true
+        }
+        if let hoveredPin = live.last(where: {
+            !$0.isHiddenForEditing && $0.window.isVisible && NSMouseInRect(mouse, $0.window.frame, false)
+        }) {
+            hoveredPin.sendToAI(preferGroup: true)
+            return true
+        }
+        if let hoveredBackdrop = NSApp.windows.compactMap({ $0 as? GroupBackdropPanel }).last(where: {
+            $0.isVisible && PinMagnetRegistry.shared.memberCount($0.groupID) >= 2 && NSMouseInRect(mouse, $0.frame, false)
+        }) {
+            hoveredBackdrop.onSendToAI?()
+            return true
+        }
+        guard let fallback = live.last(where: { !$0.isHiddenForEditing && $0.window.isVisible }) else {
+            return false
+        }
+        fallback.sendToAI(preferGroup: true)
+        return true
+    }
 
     @discardableResult
     static func handleActiveCloseShortcut(closeGroup: Bool) -> Bool {

@@ -94,6 +94,8 @@ final class MCPToolDispatcher: Sendable {
                 result = try handleListCaptures(arguments)
             case .searchVisualMemory:
                 result = try handleSearchVisualMemory(arguments)
+            case .readCaptureText:
+                result = try handleReadCaptureText(arguments)
             case .getCaptureImage:
                 result = try handleGetCaptureImage(arguments)
             case .cropCapture:
@@ -128,30 +130,42 @@ final class MCPToolDispatcher: Sendable {
     private func handleListCaptures(_ arguments: [String: MCPJSONValue]) throws -> MCPJSONValue {
         let kindFilter = try parseKindFilter(in: arguments)
         let appFilter = normalizedOptionalString("app", in: arguments)
+        let sinceMinutes = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: arguments)
+        let hasText = try MCPProtocol.parseOptionalBool("has_text", in: arguments)
+        let hasAnnotations = try MCPProtocol.parseOptionalBool("has_annotations", in: arguments)
+        let starredOnly = try MCPProtocol.parseOptionalBool("starred_only", in: arguments) ?? false
+        let textMode = try MCPProtocol.parseTextMode(in: arguments, defaultValue: .preview)
         let limit = MCPProtocol.parseLimit(in: arguments, defaultValue: 10, maxValue: 30)
+        let beforeCursor = try MCPProtocol.parseOptionalBeforeCursor(in: arguments)
+        let offset = try MCPProtocol.parseOptionalOffset(in: arguments)
+        let now = Date()
 
-        let records = reader.loadRecords().filter { record in
-            switch kindFilter {
-            case .all:
-                break
-            case .image:
-                guard record.mediaKind == .image else { return false }
-            case .video:
-                guard record.isMediaRecording else { return false }
-            }
-
-            if let appFilter, !matchesAppFilter(record, filter: appFilter) {
-                return false
-            }
-            return true
+        let allRecords = reader.loadRecords()
+        let filteredRecords = allRecords.filter { record in
+            matchesKind(record, kind: kindFilter)
+                && matchesCommonFilters(
+                    record,
+                    app: appFilter,
+                    sinceMinutes: sinceMinutes,
+                    hasText: hasText,
+                    hasAnnotations: hasAnnotations,
+                    starredOnly: starredOnly,
+                    now: now
+                )
         }
+        let records = try applyBeforeCursor(beforeCursor, to: filteredRecords, allRecords: allRecords)
 
-        let sliced = Array(records.prefix(limit))
-        let items = sliced.map { makeCaptureMetadataJSON($0) }
+        let total = records.count
+        let sliced = Array(records.dropFirst(offset).prefix(limit))
+        let hasMore = (offset + sliced.count) < total
+        let nextBefore: String? = hasMore ? sliced.last?.id : nil
+        let items = sliced.map { makeCaptureMetadataJSON($0, textMode: textMode) }
         let payload: MCPJSONValue = .object([
             "captures": .array(items),
             "count": .int(items.count),
-            "total": .int(records.count),
+            "total": .int(total),
+            "has_more": .bool(hasMore),
+            "next_before": nextBefore.map(MCPJSONValue.string) ?? .null,
         ])
         return MCPProtocol.makeTextToolResult(encodeCompactJSONString(payload))
     }
@@ -161,26 +175,44 @@ final class MCPToolDispatcher: Sendable {
     private func handleSearchVisualMemory(_ arguments: [String: MCPJSONValue]) throws -> MCPJSONValue {
         let query = try MCPProtocol.requireString("query", in: arguments)
         let appFilter = normalizedOptionalString("app", in: arguments)
-        let starredOnly = arguments["starred_only"]?.boolValue ?? false
+        let starredOnly = try MCPProtocol.parseOptionalBool("starred_only", in: arguments) ?? false
+        let sinceMinutes = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: arguments)
+        let hasAnnotations = try MCPProtocol.parseOptionalBool("has_annotations", in: arguments)
+        let textMode = try MCPProtocol.parseTextMode(in: arguments, defaultValue: .preview)
         let limit = MCPProtocol.parseLimit(in: arguments, defaultValue: 10, maxValue: 30)
+        let beforeCursor = try MCPProtocol.parseOptionalBeforeCursor(in: arguments)
+        let offset = try MCPProtocol.parseOptionalOffset(in: arguments)
+        let now = Date()
 
-        let records = reader.loadRecords()
-        var matches = HistorySearch.filter(
-            records,
+        let allRecords = reader.loadRecords()
+        let beforePredicate = try makeBeforePredicate(beforeCursor, allRecords: allRecords)
+        let matches = HistorySearch.filter(
+            allRecords,
             criteria: HistoryFilterCriteria(
                 query: query,
                 starredOnly: starredOnly,
                 sourceApp: nil
             )
-        )
-        if let appFilter {
-            matches = matches.filter { matchesAppFilter($0.record, filter: appFilter) }
+        ).filter { match in
+            matchesCommonFilters(
+                match.record,
+                app: appFilter,
+                sinceMinutes: sinceMinutes,
+                hasText: nil,
+                hasAnnotations: hasAnnotations,
+                starredOnly: starredOnly,
+                now: now
+            ) && (beforePredicate?(match.record) ?? true)
         }
 
-        let sliced = Array(matches.prefix(limit))
+        let total = matches.count
+        let sliced = Array(matches.dropFirst(offset).prefix(limit))
+        let hasMore = (offset + sliced.count) < total
+        let nextOffset: Int? = hasMore ? (offset + sliced.count) : nil
         let items = sliced.map { match in
             makeCaptureMetadataJSON(
                 match.record,
+                textMode: textMode,
                 matchedSnippet: match.matchedSnippet,
                 includeMatchedSnippet: true
             )
@@ -189,19 +221,130 @@ final class MCPToolDispatcher: Sendable {
             "query": .string(query),
             "captures": .array(items),
             "count": .int(items.count),
-            "total": .int(matches.count),
+            "total": .int(total),
+            "offset": .int(offset),
+            "has_more": .bool(hasMore),
+            "next_offset": nextOffset.map(MCPJSONValue.int) ?? .null,
         ])
         return MCPProtocol.makeTextToolResult(encodeCompactJSONString(payload))
     }
 
-    // MARK: - 3. get_capture_image
+    // MARK: - 3. read_capture_text
+
+    private func handleReadCaptureText(_ arguments: [String: MCPJSONValue]) throws -> MCPJSONValue {
+        let includeAnnotations = try MCPProtocol.parseOptionalBool("include_annotations", in: arguments) ?? true
+        let refreshOCR = try MCPProtocol.parseOptionalBool("refresh_ocr", in: arguments) ?? false
+        let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .image)
+        guard let record = resolved.record else {
+            return MCPProtocol.makeTextToolResult(
+                resolved.errorMessage ?? "Capture not found",
+                isError: true
+            )
+        }
+
+        let isoFormatter = ISO8601DateFormatter()
+        let createdAtLocal = MCPProtocol.formatLocalISO8601(record.createdAt)
+
+        if record.isMediaRecording {
+            let durationText = record.mediaDuration.map { String(format: "%.2fs", $0) } ?? "unknown"
+            let eventCount = reader.loadTelemetry(for: record.id)?.events.count ?? 0
+            let lines = [
+                "capture_id: \(record.id)",
+                "created_at: \(isoFormatter.string(from: record.createdAt))",
+                "created_at_local: \(createdAtLocal)",
+                "kind: \(record.mediaKind.rawValue)",
+                "duration: \(durationText)",
+                "event_count: \(eventCount)",
+                "This capture is a screen recording/GIF and has no static OCR text. Call get_recording_storyboard(id: \"\(record.id)\") to inspect its keyframes and click/hotkey timeline.",
+            ]
+            return MCPProtocol.makeTextToolResult(lines.joined(separator: "\n"))
+        }
+
+        let needsAnnotationPayload = includeAnnotations || refreshOCR || !hasNonEmptyOCRText(record)
+        let annotationPayload = needsAnnotationPayload ? reader.loadAnnotations(for: record.id) : nil
+        let hasMosaic = annotationPayload.map {
+            AnnotationManifestFormatter.hasMosaicRedaction(in: $0.annotations)
+        } ?? false
+
+        let rawText: String
+        let ocrSource: String
+        if !refreshOCR && hasNonEmptyOCRText(record) {
+            rawText = record.ocrText
+            ocrSource = "cached_index"
+        } else if let loaded = reader.loadCGImageWithOrigin(for: record, includeAnnotations: hasMosaic) {
+            rawText = reader.recognizeTextLive(from: loaded.image)
+            ocrSource = "live_vision_ocr"
+        } else {
+            return MCPProtocol.makeTextToolResult(
+                "Image file missing or unreadable for capture: \(record.id)",
+                isError: true
+            )
+        }
+
+        let trimmedText = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedTokens = AIExportPolicy.resolve(
+            pixelWidth: max(1, record.width),
+            pixelHeight: max(1, record.height),
+            tier: .standard
+        ).estimatedTokens
+
+        var lines: [String] = [
+            "capture_id: \(record.id)",
+            "created_at: \(isoFormatter.string(from: record.createdAt))",
+            "created_at_local: \(createdAtLocal)",
+            "source_app: \(record.sourceApp ?? "unknown")",
+        ]
+        if let title = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            lines.append("window_title: \(title)")
+        }
+        lines.append("dimensions: \(record.width)x\(record.height)")
+        lines.append("ocr_source: \(ocrSource)")
+        lines.append("chars: \(trimmedText.count)")
+        lines.append("saved_vision_tokens: ~\(savedTokens)")
+        lines.append("---")
+        lines.append(trimmedText.isEmpty ? "(no text detected in screenshot)" : trimmedText)
+
+        if includeAnnotations, let payload = annotationPayload {
+            let regionOCR = reader.recognizeAnnotationRegions(
+                for: record,
+                payload: payload,
+                forceRefresh: refreshOCR
+            )
+            let scale: CGFloat = payload.canvasSize.width > 0 && record.width > 0
+                ? max(1, CGFloat(record.width) / payload.canvasSize.width)
+                : 1.0
+            if let manifest = AnnotationManifestFormatter.format(
+                annotations: payload.annotations,
+                canvasSize: payload.canvasSize,
+                sourceApp: record.sourceApp,
+                windowTitle: record.windowTitle,
+                scale: scale,
+                regionOCRByIndex: regionOCR,
+                maxCharacters: 2000
+            ) {
+                lines.append("---")
+                lines.append(manifest)
+            }
+        }
+
+        return MCPProtocol.makeTextToolResult(lines.joined(separator: "\n"))
+    }
+
+    // MARK: - 4. get_capture_image
 
     private func handleGetCaptureImage(_ arguments: [String: MCPJSONValue]) throws -> MCPJSONValue {
-        let id = try MCPProtocol.requireString("id", in: arguments)
+        let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .image)
+        guard let record = resolved.record else {
+            return MCPProtocol.makeTextToolResult(
+                resolved.errorMessage ?? "Capture not found",
+                isError: true
+            )
+        }
         let tier = try parseQualityTier(in: arguments)
-        let includeAnnotations = arguments["include_annotations"]?.boolValue ?? true
+        let includeAnnotations = try MCPProtocol.parseOptionalBool("include_annotations", in: arguments) ?? true
         return fetchCaptureImageResult(
-            id: id,
+            record: record,
             tier: tier,
             includeAnnotations: includeAnnotations
         )
@@ -215,6 +358,19 @@ final class MCPToolDispatcher: Sendable {
         guard let record = reader.loadRecord(id: id) else {
             return MCPProtocol.makeTextToolResult("Capture not found: \(id)", isError: true)
         }
+        return fetchCaptureImageResult(
+            record: record,
+            tier: tier,
+            includeAnnotations: includeAnnotations
+        )
+    }
+
+    private func fetchCaptureImageResult(
+        record: HistoryRecord,
+        tier: AIImageQualityTier,
+        includeAnnotations: Bool
+    ) -> MCPJSONValue {
+        let id = record.id
         guard let loaded = reader.loadCGImageWithOrigin(for: record, includeAnnotations: includeAnnotations) else {
             return MCPProtocol.makeTextToolResult(
                 "Image file missing or unreadable for capture: \(id)",
@@ -245,8 +401,10 @@ final class MCPToolDispatcher: Sendable {
             )
         )
 
+        let isoFormatter = ISO8601DateFormatter()
         var summaryLines: [String] = [
             "capture_id: \(record.id)",
+            "created_at: \(isoFormatter.string(from: record.createdAt)) | created_at_local: \(MCPProtocol.formatLocalISO8601(record.createdAt))",
             "kind: \(record.mediaKind.rawValue) | source_app: \(record.sourceApp ?? "unknown") | original: \(record.width)x\(record.height) | exported: \(encoded.width)x\(encoded.height) (\(encoded.mimeType), ~\(encoded.estimatedTokens) tokens)",
         ]
         if let title = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -262,7 +420,9 @@ final class MCPToolDispatcher: Sendable {
                    windowTitle: record.windowTitle,
                    scale: payload.canvasSize.width > 0
                        ? max(1, CGFloat(cgImage.width) / payload.canvasSize.width)
-                       : 1.0
+                       : 1.0,
+                   regionOCRByIndex: payload.regionOCRByIndex,
+                   maxCharacters: 1200
                ) {
                 summaryLines.append(manifest)
             }
@@ -281,16 +441,20 @@ final class MCPToolDispatcher: Sendable {
         )
     }
 
-    // MARK: - 4. crop_capture
+    // MARK: - 5. crop_capture
 
     private func handleCropCapture(_ arguments: [String: MCPJSONValue]) throws -> MCPJSONValue {
-        let id = try MCPProtocol.requireString("id", in: arguments)
+        let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .image)
+        guard let record = resolved.record else {
+            return MCPProtocol.makeTextToolResult(
+                resolved.errorMessage ?? "Capture not found",
+                isError: true
+            )
+        }
         let normalizedRect = try MCPProtocol.parseNormalizedCropRect(in: arguments)
         let tier = try parseQualityTier(in: arguments)
+        let id = record.id
 
-        guard let record = reader.loadRecord(id: id) else {
-            return MCPProtocol.makeTextToolResult("Capture not found: \(id)", isError: true)
-        }
         guard let cgImage = reader.loadCGImage(for: record) else {
             return MCPProtocol.makeTextToolResult(
                 "Image file missing or unreadable for capture: \(id)",
@@ -346,23 +510,27 @@ final class MCPToolDispatcher: Sendable {
         )
     }
 
-    // MARK: - 5. get_recording_storyboard
+    // MARK: - 6. get_recording_storyboard
 
     private func handleGetRecordingStoryboard(_ arguments: [String: MCPJSONValue]) async throws -> MCPJSONValue {
-        let id = try MCPProtocol.requireString("id", in: arguments)
-        let startSec = try parseOptionalNonNegativeNumber("start_sec", in: arguments)
-        let endSec = try parseOptionalNonNegativeNumber("end_sec", in: arguments)
+        let startSec = try MCPProtocol.parseOptionalNonNegativeNumber("start_sec", in: arguments)
+        let endSec = try MCPProtocol.parseOptionalNonNegativeNumber("end_sec", in: arguments)
         if let startSec, let endSec, endSec <= startSec {
             throw MCPParamError.invalidValue("end_sec", "must be greater than start_sec")
         }
 
         let rawMaxFrames = arguments["max_frames"]?.intValue ?? 6
         let maxFrames = min(8, max(2, rawMaxFrames))
-        let showClicks = arguments["show_clicks"]?.boolValue ?? true
+        let showClicks = try MCPProtocol.parseOptionalBool("show_clicks", in: arguments) ?? true
 
-        guard let record = reader.loadRecord(id: id) else {
-            return MCPProtocol.makeTextToolResult("Capture not found: \(id)", isError: true)
+        let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .video)
+        guard let record = resolved.record else {
+            return MCPProtocol.makeTextToolResult(
+                resolved.errorMessage ?? "Capture not found",
+                isError: true
+            )
         }
+        let id = record.id
         guard record.mediaKind == .video || record.mediaKind == .gif else {
             return MCPProtocol.makeTextToolResult(
                 "Capture \(id) is not a video or GIF recording (kind: \(record.mediaKind.rawValue))",
@@ -472,9 +640,24 @@ final class MCPToolDispatcher: Sendable {
             )
         )
 
-        let summaryText = output.timelineSummary.hasPrefix("capture_id:")
-            ? output.timelineSummary
-            : "capture_id: \(record.id)\n" + output.timelineSummary
+        let localTimestampLine = "created_at_local: \(MCPProtocol.formatLocalISO8601(record.createdAt))"
+        let summaryText: String
+        if output.timelineSummary.hasPrefix("capture_id:") {
+            if output.timelineSummary.contains("created_at_local:") {
+                summaryText = output.timelineSummary
+            } else if let newlineIdx = output.timelineSummary.firstIndex(of: "\n") {
+                var updated = output.timelineSummary
+                updated.insert(contentsOf: "\n\(localTimestampLine)", at: newlineIdx)
+                summaryText = updated
+            } else {
+                summaryText = output.timelineSummary + "\n" + localTimestampLine
+            }
+        } else {
+            let body = output.timelineSummary.contains("created_at_local:")
+                ? output.timelineSummary
+                : localTimestampLine + "\n" + output.timelineSummary
+            summaryText = "capture_id: \(record.id)\n" + body
+        }
 
         return MCPProtocol.makeImageAndTextToolResult(
             base64Data: encoded.base64,
@@ -483,7 +666,7 @@ final class MCPToolDispatcher: Sendable {
         )
     }
 
-    // MARK: - 6. request_user_capture
+    // MARK: - 7. request_user_capture
 
     private func handleRequestUserCapture(_ arguments: [String: MCPJSONValue]) async throws -> MCPJSONValue {
         let hint = normalizedOptionalString("hint", in: arguments)
@@ -626,20 +809,169 @@ final class MCPToolDispatcher: Sendable {
         }
     }
 
-    private func parseOptionalNonNegativeNumber(
-        _ key: String,
-        in arguments: [String: MCPJSONValue]
-    ) throws -> Double? {
-        guard let rawValue = arguments[key], rawValue != .null else {
-            return nil
+    private func makeBeforePredicate(
+        _ cursor: MCPBeforeCursor?,
+        allRecords: [HistoryRecord]
+    ) throws -> ((HistoryRecord) -> Bool)? {
+        guard let cursor else { return nil }
+        switch cursor {
+        case .timestamp(let cutoff):
+            return { record in
+                record.createdAt < cutoff
+            }
+        case .recordID(let targetID, let parsedDate):
+            if let existing = allRecords.first(where: { $0.id == targetID }) {
+                return { record in
+                    record.createdAt < existing.createdAt
+                        || (record.createdAt == existing.createdAt && record.id < existing.id)
+                }
+            }
+            if let parsedDate {
+                return { record in
+                    record.createdAt < parsedDate
+                        || (record.createdAt == parsedDate && record.id < targetID)
+                }
+            }
+            throw MCPParamError.invalidValue(
+                "before",
+                "unknown capture ID and not a valid ISO-8601 timestamp: \(targetID)"
+            )
         }
-        guard let number = rawValue.doubleValue, number.isFinite else {
-            throw MCPParamError.invalidValue(key, "must be a finite number")
+    }
+
+    private func applyBeforeCursor(
+        _ cursor: MCPBeforeCursor?,
+        to records: [HistoryRecord],
+        allRecords: [HistoryRecord]
+    ) throws -> [HistoryRecord] {
+        guard let predicate = try makeBeforePredicate(cursor, allRecords: allRecords) else {
+            return records
         }
-        guard number >= 0 else {
-            throw MCPParamError.invalidValue(key, "must be >= 0")
+        return records.filter(predicate)
+    }
+
+    private func hasNonEmptyOCRText(_ record: HistoryRecord) -> Bool {
+        !record.ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func matchesKind(_ record: HistoryRecord, kind: CaptureKindFilter) -> Bool {
+        switch kind {
+        case .all:
+            return true
+        case .image:
+            return record.mediaKind == .image
+        case .video:
+            return record.isMediaRecording
         }
-        return number
+    }
+
+    private func matchesCommonFilters(
+        _ record: HistoryRecord,
+        app: String?,
+        sinceMinutes: Double?,
+        hasText: Bool?,
+        hasAnnotations: Bool?,
+        starredOnly: Bool,
+        now: Date
+    ) -> Bool {
+        if let sinceMinutes {
+            let cutoff = now.addingTimeInterval(-sinceMinutes * 60.0)
+            guard record.createdAt >= cutoff else { return false }
+        }
+        if let hasText {
+            guard hasNonEmptyOCRText(record) == hasText else { return false }
+        }
+        if let hasAnnotations {
+            guard record.hasEditableAnnotations == hasAnnotations else { return false }
+        }
+        if starredOnly {
+            guard record.isStarred else { return false }
+        }
+        if let app, !matchesAppFilter(record, filter: app) {
+            return false
+        }
+        return true
+    }
+
+    private func resolveTargetRecord(
+        arguments: [String: MCPJSONValue],
+        defaultKind: CaptureKindFilter
+    ) throws -> (record: HistoryRecord?, errorMessage: String?) {
+        let rawID: String?
+        if let rawValue = arguments["id"], rawValue != .null {
+            guard let idString = rawValue.stringValue else {
+                throw MCPParamError.invalidValue("id", "must be a string")
+            }
+            rawID = idString
+        } else {
+            rawID = nil
+        }
+
+        if !MCPProtocol.isLatestSelector(rawID) {
+            let targetID = rawID!.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let record = reader.loadRecord(id: targetID) {
+                return (record, nil)
+            }
+            return (nil, "Capture not found: \(targetID)")
+        }
+
+        let appFilter = normalizedOptionalString("app", in: arguments)
+        let sinceMinutes = try MCPProtocol.parseOptionalNonNegativeNumber("since_minutes", in: arguments)
+        let hasText = try MCPProtocol.parseOptionalBool("has_text", in: arguments)
+        let hasAnnotations = try MCPProtocol.parseOptionalBool("has_annotations", in: arguments)
+        let starredOnly = try MCPProtocol.parseOptionalBool("starred_only", in: arguments) ?? false
+        let now = Date()
+
+        let records = reader.loadRecords()
+        if let matched = records.first(where: { record in
+            matchesKind(record, kind: defaultKind)
+                && matchesCommonFilters(
+                    record,
+                    app: appFilter,
+                    sinceMinutes: sinceMinutes,
+                    hasText: hasText,
+                    hasAnnotations: hasAnnotations,
+                    starredOnly: starredOnly,
+                    now: now
+                )
+        }) {
+            return (matched, nil)
+        }
+
+        let kindLabel: String
+        switch defaultKind {
+        case .all:
+            kindLabel = "capture"
+        case .image:
+            kindLabel = "screenshot"
+        case .video:
+            kindLabel = "recording"
+        }
+
+        var activeFilters: [String] = []
+        if let appFilter {
+            activeFilters.append("app=\"\(appFilter)\"")
+        }
+        if let sinceMinutes {
+            activeFilters.append("since_minutes=\(sinceMinutes)")
+        }
+        if let hasText {
+            activeFilters.append("has_text=\(hasText)")
+        }
+        if let hasAnnotations {
+            activeFilters.append("has_annotations=\(hasAnnotations)")
+        }
+        if starredOnly {
+            activeFilters.append("starred_only=true")
+        }
+
+        if activeFilters.isEmpty {
+            return (nil, "No \(kindLabel) found in Snapcut history.")
+        }
+        return (
+            nil,
+            "No matching \(kindLabel) found (filters: \(activeFilters.joined(separator: ", "))). Try relaxing filters or omit them to inspect the latest \(kindLabel)."
+        )
     }
 
     private func matchesAppFilter(_ record: HistoryRecord, filter: String) -> Bool {
@@ -663,15 +995,29 @@ final class MCPToolDispatcher: Sendable {
 
     private func makeCaptureMetadataJSON(
         _ record: HistoryRecord,
+        textMode: MCPTextMode = .preview,
         matchedSnippet: String? = nil,
         includeMatchedSnippet: Bool = false
     ) -> MCPJSONValue {
         let isoFormatter = ISO8601DateFormatter()
-        let annotationCount: Int
-        if record.hasEditableAnnotations, let payload = reader.loadAnnotations(for: record.id) {
-            annotationCount = payload.annotations.count
+        let annotationPayload: EditableSessionPayload? = record.hasEditableAnnotations
+            ? reader.loadAnnotations(for: record.id)
+            : nil
+        let annotationCount = annotationPayload?.annotations.count ?? 0
+
+        let resolvedAnnotationText: String?
+        if let indexedAnnotationText = record.annotationText?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !indexedAnnotationText.isEmpty {
+            resolvedAnnotationText = indexedAnnotationText
+        } else if let payload = annotationPayload {
+            resolvedAnnotationText = AnnotationManifestFormatter.extractAnnotationText(
+                annotations: payload.annotations,
+                canvasSize: payload.canvasSize,
+                regionOCRByIndex: payload.regionOCRByIndex
+            )
         } else {
-            annotationCount = 0
+            resolvedAnnotationText = nil
         }
 
         let eventCount: Int
@@ -681,38 +1027,46 @@ final class MCPToolDispatcher: Sendable {
             eventCount = 0
         }
 
+        let trimmedText = record.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasText = !trimmedText.isEmpty
+
         var fields: [String: MCPJSONValue] = [
             "id": .string(record.id),
             "created_at": .string(isoFormatter.string(from: record.createdAt)),
+            "created_at_local": .string(MCPProtocol.formatLocalISO8601(record.createdAt)),
             "kind": .string(record.mediaKind.rawValue),
             "source_app": record.sourceApp.map(MCPJSONValue.string) ?? .null,
             "source_bundle_id": record.sourceBundleID.map(MCPJSONValue.string) ?? .null,
             "window_title": record.windowTitle.map(MCPJSONValue.string) ?? .null,
             "dimensions": .string("\(record.width)x\(record.height)"),
-            "ocr_preview": .string(Self.makeOCRPreview(record.ocrText, maxLength: 140)),
+            "has_text": .bool(hasText),
+            "ocr_char_count": .int(trimmedText.count),
             "annotation_count": .int(annotationCount),
+            "annotation_text": resolvedAnnotationText.map(MCPJSONValue.string) ?? .null,
             "duration": record.mediaDuration.map(MCPJSONValue.double) ?? .null,
             "event_count": .int(eventCount),
             "is_starred": .bool(record.isStarred),
         ]
 
+        switch textMode {
+        case .none:
+            break
+        case .preview:
+            fields["ocr_preview"] = .string(MCPProtocol.makeOCRPreview(record.ocrText, maxLength: 140))
+        case .full:
+            let maxFullTextChars = 12_000
+            if trimmedText.count > maxFullTextChars {
+                fields["ocr_text"] = .string(String(trimmedText.prefix(maxFullTextChars)))
+                fields["ocr_truncated"] = .bool(true)
+            } else {
+                fields["ocr_text"] = .string(trimmedText)
+            }
+        }
+
         if includeMatchedSnippet {
             fields["matched_snippet"] = matchedSnippet.map(MCPJSONValue.string) ?? .null
         }
         return .object(fields)
-    }
-
-    private static func makeOCRPreview(_ text: String, maxLength: Int) -> String {
-        let collapsed = text
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-        guard collapsed.count > maxLength else {
-            return collapsed
-        }
-        guard maxLength > 1 else {
-            return String(collapsed.prefix(max(0, maxLength)))
-        }
-        return String(collapsed.prefix(maxLength - 1)) + "…"
     }
 
     private func encodeCompactJSONString(_ value: MCPJSONValue) -> String {
