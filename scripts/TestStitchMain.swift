@@ -26,6 +26,8 @@ struct TestStitchMain {
         try testWidescreenLightChatDocLayout()
         try testMultiStepRollbackCanvasWindowZeroDrift()
         try testStickySidebarAndRepetitiveTableBackAndForth()
+        try testPoisonedInitialFrameRebaselineSettled()
+        try testPoisonedInitialFrameRebaselineImmediateScroll()
     }
 
     // MARK: - 用例 1~5：基础 + 负向 + 不等高 + 4K 性能
@@ -469,6 +471,100 @@ struct TestStitchMain {
             width: width, height: pageHeight, header: header)
         try verifyRegionExact(result.image, against: truthTop, startRow: 0, endRow: headerH, label: "用例13 顶栏仅在长图顶部一次")
         print("[TestStitch] 用例13 PASS: 0 次 Prepend、无重复内容膨胀（总高 \(result.image.height) ≈ 2200）")
+    }
+
+    // MARK: - 用例 14：受污染首帧（如淡入/半透明过渡帧）后平稳恢复再滚动，allowInitialRebaseline 自愈
+
+    static func testPoisonedInitialFrameRebaselineSettled() throws {
+        print("[TestStitch] 用例14: 受污染首帧后接平稳 Frame 2 + Frame 3 + 滚动 Frame 4（allowInitialRebaseline = true）")
+        let width = 960
+        let viewportH = 640
+        let totalH = 980
+        let page = try renderWebUIPage(width: width, height: totalH, seed: 303)
+        let poisoned = try renderPage(width: width, height: viewportH, seed: 999, invert: true)
+        let clean0 = try cropped(page, y: 0, height: viewportH, name: "rebaseline-settled-0")
+        let clean160 = try cropped(page, y: 160, height: viewportH, name: "rebaseline-settled-160")
+        let clean340 = try cropped(page, y: 340, height: viewportH, name: "rebaseline-settled-340")
+
+        // 批量默认模式（allowInitialRebaseline == false）仍必须抛出 noOverlapFound
+        do {
+            _ = try Stitcher.stitch(frames: [poisoned, clean0])
+            throw TestError("用例14：批量默认模式下无重叠帧应抛出 noOverlapFound")
+        } catch let e as Stitcher.StitcherError {
+            guard case .noOverlapFound(frameIndex: 1) = e else {
+                throw TestError("用例14：期望 noOverlapFound(1)，实际 \(e)")
+            }
+        }
+
+        var options = Stitcher.Options()
+        options.allowInitialRebaseline = true
+        let session = Stitcher.Session(options: options)
+
+        let s0 = session.push(poisoned)
+        guard case .firstFrame = s0 else {
+            throw TestError("用例14 帧0应为 firstFrame，实际 \(s0)")
+        }
+        let s1 = session.push(clean0)
+        guard case .skipped = s1 else {
+            throw TestError("用例14 帧1应暂存为 pending 并返回 skipped，实际 \(s1)")
+        }
+        let s2 = session.push(clean0)
+        guard case .firstFrame = s2 else {
+            throw TestError("用例14 帧2(平稳重合)应触发自愈重置并返回 firstFrame，实际 \(s2)")
+        }
+        let s3 = session.push(clean160)
+        guard case .appended(let g3, _) = s3, abs(g3 - 160) <= 1 else {
+            throw TestError("用例14 帧3应为 appended(~160)，实际 \(s3)")
+        }
+        let s4 = session.push(clean340)
+        guard case .appended(let g4, _) = s4, abs(g4 - 180) <= 1 else {
+            throw TestError("用例14 帧4应为 appended(~180)，实际 \(s4)")
+        }
+
+        let result = try session.finish()
+        try assertClose(result.image.height, totalH, tolerance: 2, label: "用例14 自愈后拼接总高")
+        try verifyRows(result.image, against: page, rows: [10, 160, 340, 600, 820, totalH - 20])
+        print("[TestStitch] 用例14 PASS: 受污染首帧自愈后精准拼接 (总高 \(result.image.height))")
+    }
+
+    // MARK: - 用例 15：受污染首帧后直接发生 Frame 2 (y=0) -> Frame 3 (y=120) 滚动，不丢失位移
+
+    static func testPoisonedInitialFrameRebaselineImmediateScroll() throws {
+        print("[TestStitch] 用例15: 受污染首帧后直接接 Frame 2 (y=0) + Frame 3 (y=120)（allowInitialRebaseline = true）")
+        let width = 960
+        let viewportH = 640
+        let totalH = 920
+        let page = try renderWebUIPage(width: width, height: totalH, seed: 404)
+        let poisoned = try renderPage(width: width, height: viewportH, seed: 888, invert: true)
+        let clean0 = try cropped(page, y: 0, height: viewportH, name: "rebaseline-scroll-0")
+        let clean120 = try cropped(page, y: 120, height: viewportH, name: "rebaseline-scroll-120")
+        let clean280 = try cropped(page, y: 280, height: viewportH, name: "rebaseline-scroll-280")
+
+        var options = Stitcher.Options()
+        options.allowInitialRebaseline = true
+        let session = Stitcher.Session(options: options)
+
+        let s0 = session.push(poisoned)
+        guard case .firstFrame = s0 else {
+            throw TestError("用例15 帧0应为 firstFrame，实际 \(s0)")
+        }
+        let s1 = session.push(clean0)
+        guard case .skipped = s1 else {
+            throw TestError("用例15 帧1(y=0)应返回 skipped 暂存待定基线，实际 \(s1)")
+        }
+        let s2 = session.push(clean120)
+        guard case .appended(let g2, _) = s2, abs(g2 - 120) <= 1 else {
+            throw TestError("用例15 帧2(y=120)应自愈重置首帧为 y=0 并直接 appended(~120)，实际 \(s2)")
+        }
+        let s3 = session.push(clean280)
+        guard case .appended(let g3, _) = s3, abs(g3 - 160) <= 1 else {
+            throw TestError("用例15 帧3(y=280)应为 appended(~160)，实际 \(s3)")
+        }
+
+        let result = try session.finish()
+        try assertClose(result.image.height, totalH, tolerance: 2, label: "用例15 即刻滚动自愈总高")
+        try verifyRows(result.image, against: page, rows: [10, 120, 300, 560, 760, totalH - 20])
+        print("[TestStitch] 用例15 PASS: 受污染首帧后即刻滚动自愈且不丢 Frame 2→3 位移 (总高 \(result.image.height))")
     }
 
     // MARK: - 测试画面生成器

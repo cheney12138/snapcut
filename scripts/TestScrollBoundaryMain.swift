@@ -14,7 +14,7 @@ struct TestScrollBoundaryMain {
     static func main() {
         do {
             try runAll()
-            print("[TestScrollBoundary] ALL 11 SCENARIOS PASS ✅")
+            print("[TestScrollBoundary] ALL 13 SCENARIOS PASS ✅")
         } catch {
             print("[TestScrollBoundary] FAILED ❌: \(error)")
             exit(1)
@@ -33,6 +33,8 @@ struct TestScrollBoundaryMain {
         try test9RevokeAfterReachingBottom()
         try test10IdleNeverScrolledAndReadingPause()
         try test11DelayedFinalAppendWithPostCaptureWallPush()
+        try test12ScrollbarBoundaryBottomAndTop()
+        try test13StaticScrollbarNoFalseTriggerAndLazyLoadRevoke()
     }
 
     // MARK: - Helpers
@@ -476,5 +478,124 @@ struct TestScrollBoundaryMain {
         let finalDecision = detector.evaluate(at: 1.40 + delay + 0.01, queueDrained: true)
         try assertDecision(finalDecision, .reached(edge: .bottom, reason: .wallPush), "S11 delayed final append must trigger wallPush after timer")
         print("  [11] Delayed final append + post-capture wallPush: PASS")
+    }
+
+    // MARK: - 12. Scrollbar boundary (bottom & top) with zero wall-push scrubbing
+
+    static func test12ScrollbarBoundaryBottomAndTop() throws {
+        // 12a: Bottom (0.0 -> 0.4 -> 1.0) with ZERO wall-push wheel events after lifting fingers
+        var bottomDetector = ScrollBoundaryDetector()
+        _ = bottomDetector.recordFrame(obs(capturedAt: 0.0, kind: .firstFrame, posY: 0, maxPosY: 0, vpH: 1400, hasScrolled: false))
+        try assertDecision(
+            bottomDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.0, normalizedValue: 0.0), queueDrained: true),
+            .none,
+            "S12a initial scrollbar at 0.0"
+        )
+
+        _ = bottomDetector.recordWheel(wheel(0.40, -14.0), queueDrained: true)
+        _ = bottomDetector.recordFrame(obs(capturedAt: 0.60, processedAt: 0.65, kind: .appended(growthRows: 1200), posY: 1200, maxPosY: 1200, vpH: 1400, queueDrained: true))
+        try assertDecision(
+            bottomDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.62, normalizedValue: 0.4), queueDrained: true),
+            .none,
+            "S12a mid-page scrollbar at 0.4"
+        )
+
+        // Momentum carries to bottom; zero wheel events after 0.40
+        _ = bottomDetector.recordFrame(obs(capturedAt: 1.00, processedAt: 1.06, kind: .appended(growthRows: 1400), posY: 2600, maxPosY: 2600, vpH: 1400, queueDrained: true))
+        let pendingBottom = bottomDetector.recordScrollbar(
+            ScrollScrollbarSample(timestamp: 1.08, normalizedValue: 1.0),
+            queueDrained: true
+        )
+        guard case .pending(edge: .bottom, nextCheckIn: let bottomDelay) = pendingBottom else {
+            throw TestError.failed("S12a expected .pending(.bottom), got \(pendingBottom)")
+        }
+        try assertTrue(bottomDelay > 0, "S12a pending delay must be positive")
+        try assertTrue(bottomDetector.isSuppressingContainedHUD, "S12a HUD must suppress during pending scrollbar boundary")
+
+        let reachedBottom = bottomDetector.evaluate(at: 1.30, queueDrained: true)
+        try assertDecision(
+            reachedBottom,
+            .reached(edge: .bottom, reason: .scrollbarBoundary),
+            "S12a bottom scrollbarBoundary must trigger without wall-push"
+        )
+
+        // 12b: Top (1.0 -> 0.5 -> 0.0) with ZERO wall-push wheel events after lifting fingers
+        var topDetector = ScrollBoundaryDetector()
+        _ = topDetector.recordFrame(obs(capturedAt: 0.0, kind: .firstFrame, posY: 0, maxPosY: 0, vpH: 1400, hasScrolled: false))
+        _ = topDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.0, normalizedValue: 1.0), queueDrained: true)
+
+        _ = topDetector.recordWheel(wheel(0.40, +14.0), queueDrained: true)
+        _ = topDetector.recordFrame(obs(capturedAt: 0.60, processedAt: 0.65, kind: .prepended(growthRows: 1400), posY: 0, maxPosY: 1400, vpH: 1400, queueDrained: true))
+        try assertDecision(
+            topDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.62, normalizedValue: 0.5), queueDrained: true),
+            .none,
+            "S12b mid-page scrollbar at 0.5"
+        )
+
+        _ = topDetector.recordFrame(obs(capturedAt: 1.00, processedAt: 1.05, kind: .prepended(growthRows: 1200), posY: 0, maxPosY: 2600, vpH: 1400, queueDrained: true))
+        let pendingTop = topDetector.recordScrollbar(
+            ScrollScrollbarSample(timestamp: 1.07, normalizedValue: 0.0),
+            queueDrained: true
+        )
+        guard case .pending(edge: .top, nextCheckIn: let topDelay) = pendingTop else {
+            throw TestError.failed("S12b expected .pending(.top), got \(pendingTop)")
+        }
+        try assertTrue(topDelay > 0, "S12b pending delay must be positive")
+        try assertTrue(topDetector.isSuppressingContainedHUD, "S12b HUD must suppress during pending top scrollbar boundary")
+
+        let reachedTop = topDetector.evaluate(at: 1.30, queueDrained: true)
+        try assertDecision(
+            reachedTop,
+            .reached(edge: .top, reason: .scrollbarBoundary),
+            "S12b top scrollbarBoundary must trigger without wall-push"
+        )
+        print("  [12] Scrollbar boundary (bottom & top, zero wall-push): PASS")
+    }
+
+    // MARK: - 13. Static outer scrollbar no false trigger + lazy-load revoke
+
+    static func test13StaticScrollbarNoFalseTriggerAndLazyLoadRevoke() throws {
+        // 13a: Static/unrelated outer scrollbar stuck at 1.0 (range == 0) must NOT false-trigger mid-page
+        var staticDetector = ScrollBoundaryDetector()
+        _ = staticDetector.recordFrame(obs(capturedAt: 0.0, kind: .firstFrame, posY: 0, maxPosY: 0, vpH: 1400, hasScrolled: false))
+        _ = staticDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.0, normalizedValue: 1.0), queueDrained: true)
+        _ = staticDetector.recordWheel(wheel(0.40, -12.0), queueDrained: true)
+        _ = staticDetector.recordFrame(obs(capturedAt: 0.80, processedAt: 0.85, kind: .appended(growthRows: 1000), posY: 1000, maxPosY: 1000, vpH: 1400, queueDrained: true))
+
+        for t in [0.90, 1.15, 1.30] {
+            let d = staticDetector.recordScrollbar(ScrollScrollbarSample(timestamp: t, normalizedValue: 1.0), queueDrained: true)
+            try assertDecision(d, .none, "S13a static outer scrollbar at \(t) must stay .none")
+        }
+        try assertDecision(staticDetector.evaluate(at: 2.00, queueDrained: true), .none, "S13a evaluate with range==0 must stay .none")
+        try assertTrue(!staticDetector.isSuppressingContainedHUD, "S13a static outer scrollbar must not suppress HUD")
+
+        // 13b: Lazy-load dropping scrollbar from 1.0 back to 0.78 triggers .revoke
+        var lazyDetector = ScrollBoundaryDetector()
+        _ = lazyDetector.recordFrame(obs(capturedAt: 0.0, kind: .firstFrame, posY: 0, maxPosY: 0, vpH: 1400, hasScrolled: false))
+        _ = lazyDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.0, normalizedValue: 0.0), queueDrained: true)
+        _ = lazyDetector.recordWheel(wheel(0.40, -12.0), queueDrained: true)
+        _ = lazyDetector.recordFrame(obs(capturedAt: 0.60, processedAt: 0.65, kind: .appended(growthRows: 1200), posY: 1200, maxPosY: 1200, vpH: 1400, queueDrained: true))
+        _ = lazyDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 0.62, normalizedValue: 0.5), queueDrained: true)
+        _ = lazyDetector.recordFrame(obs(capturedAt: 1.00, processedAt: 1.05, kind: .appended(growthRows: 1200), posY: 2400, maxPosY: 2400, vpH: 1400, queueDrained: true))
+        _ = lazyDetector.recordScrollbar(ScrollScrollbarSample(timestamp: 1.07, normalizedValue: 1.0), queueDrained: true)
+
+        try assertDecision(
+            lazyDetector.evaluate(at: 1.32, queueDrained: true),
+            .reached(edge: .bottom, reason: .scrollbarBoundary),
+            "S13b reach bottom via scrollbar"
+        )
+        try assertTrue(lazyDetector.isSuppressingContainedHUD, "S13b HUD suppressed at bottom")
+
+        let revokeDecision = lazyDetector.recordScrollbar(
+            ScrollScrollbarSample(timestamp: 1.45, normalizedValue: 0.78),
+            queueDrained: true
+        )
+        try assertDecision(revokeDecision, .revoke, "S13b lazy-load dropping scrollbar to 0.78 must return .revoke")
+        try assertTrue(!lazyDetector.isSuppressingContainedHUD, "S13b HUD suppression cleared after revoke")
+
+        let diag = lazyDetector.diagnosticFields(at: 1.45)
+        try assertTrue(diag["sbVal"] == "0.780", "S13b diagnosticFields sbVal expected 0.780, got \(diag["sbVal"] ?? "nil")")
+        try assertTrue(diag["sbRange"] == "1.000", "S13b diagnosticFields sbRange expected 1.000, got \(diag["sbRange"] ?? "nil")")
+        print("  [13] Static outer scrollbar guard & lazy-load revoke: PASS")
     }
 }

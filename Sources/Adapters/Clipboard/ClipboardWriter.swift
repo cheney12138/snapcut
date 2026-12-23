@@ -114,6 +114,11 @@ enum ClipboardWriter {
         activeLazyImageProvider = nil
     }
 
+    @MainActor
+    static func invalidateTargetAwareSession() {
+        clearTargetAwareSession()
+    }
+
     /// 写入完成后调用：记下当前 changeCount / 时间作为「这是自己写的」凭证，
     /// 并立刻把观察游标推给 watcher（同步取消在途探测任务，消灭「探测任务抢在
     /// markOwnWrite 之前跑完 Vision」的竞态）。
@@ -535,7 +540,23 @@ enum ClipboardWriter {
         return true
     }
 
-    /// 异步向已确认前台的目标应用发送一次 ⌘V 粘贴事件（keyDown → 18ms → keyUp，兼容 Electron/Chromium 主循环捕获）
+    /// 等待用户触发 `⌘↩` 时物理按下的 Return / KeypadEnter 键抬起，避免 keyUp 与后续合成的 `⌘V` 交错
+    @MainActor
+    static func waitForReturnKeyReleaseIfNeeded(maxWaitMs: Int = 160) async {
+        let stepMs = 15
+        var waitedMs = 0
+        while waitedMs < maxWaitMs {
+            let returnDown = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(36))
+            let keypadEnterDown = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(76))
+            if !returnDown && !keypadEnterDown {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(stepMs))
+            waitedMs += stepMs
+        }
+    }
+
+    /// 异步向已确认前台的目标应用发送一次 ⌘V 粘贴事件（keyDown → 24ms → keyUp，兼容 Electron/Chromium 主循环捕获）
     @MainActor
     @discardableResult
     static func simulateCommandVPasteIfTrustedAsync() async -> Bool {
@@ -548,7 +569,7 @@ enum ClipboardWriter {
         keyDown.flags = .maskCommand
         keyUp.flags = .maskCommand
         keyDown.post(tap: .cgSessionEventTap)
-        try? await Task.sleep(for: .milliseconds(18))
+        try? await Task.sleep(for: .milliseconds(24))
         keyUp.post(tap: .cgSessionEventTap)
         Log.event(.clipboard, "clipboard.directPaste", ["ok": "true", "async": "true"])
         return true

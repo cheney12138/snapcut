@@ -10,6 +10,7 @@ mkdir -p "$OUT_DIR" "$MOD_CACHE"
 SRC_FILES=(
     Sources/Core/Domain/RecordingModel.swift
     Sources/Core/Domain/AIExportPolicy.swift
+    Sources/Core/Domain/RecordingMotionDiagnostics.swift
     Sources/Core/Domain/RecordingTimelineModel.swift
     scripts/TestStoryboardPlannerMain.swift
 )

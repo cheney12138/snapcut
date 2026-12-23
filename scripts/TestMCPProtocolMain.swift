@@ -15,6 +15,7 @@ struct TestMCPProtocolMain {
             try test6ParseLimitClampTimeoutAndIPCRoundTrip()
             try test7LatestSelectorTextModeAndOptionalFilterParsers()
             try test8PaginationCursorsLocalISOAndOCRPreview()
+            try test9LocalMediaFilePathSchemaAndParser()
             print("[TestMCPProtocol] ALL PASS ✅")
         } catch {
             print("[TestMCPProtocol] FAILED ❌: \(error)")
@@ -163,7 +164,7 @@ struct TestMCPProtocolMain {
         try expectOptionalEqual(obj["protocolVersion"]?.stringValue, "2025-03-26", "negotiated protocolVersion")
         let serverInfo = try unwrap(obj["serverInfo"]?.objectValue, "serverInfo")
         try expectOptionalEqual(serverInfo["name"]?.stringValue, "snapcut-mcp", "serverInfo.name")
-        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.3", "serverInfo.version")
+        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.4", "serverInfo.version")
         try expectTrue(obj["capabilities"]?.objectValue?["tools"] != nil, "capabilities.tools 存在")
 
         let instructions = try unwrap(obj["instructions"]?.stringValue, "initialize.instructions")
@@ -603,6 +604,161 @@ struct TestMCPProtocolMain {
         let instructions = MCPProtocol.serverInstructions
         for keyword in ["before", "next_before", "offset", "next_offset", "annotation_text", "window_title", "created_at_local"] {
             try expectTrue(instructions.contains(keyword), "serverInstructions 包含 \(keyword)")
+        }
+    }
+
+    // MARK: - 场景 9：file_path Schema、serverInstructions 与 parseOptionalLocalMediaFilePath
+
+    static func test9LocalMediaFilePathSchemaAndParser() throws {
+        print("[TestMCPProtocol] 场景9: file_path Schema、serverInstructions 与 parseOptionalLocalMediaFilePath")
+
+        try expectEqual(
+            MCPProtocol.supportedMediaFileExtensions,
+            ["mp4", "mov", "m4v", "gif"],
+            "supportedMediaFileExtensions 精确匹配"
+        )
+
+        // 1. Schema 与 serverInstructions 校验
+        let instructions = MCPProtocol.serverInstructions
+        for keyword in ["file_path", "read_capture_text(file_path=", "get_recording_storyboard(file_path=", ".mp4", ".mov", ".m4v", ".gif"] {
+            try expectTrue(instructions.contains(keyword), "serverInstructions 包含 \(keyword)")
+        }
+
+        let tools = try unwrap(MCPProtocol.makeToolsListResult().objectValue?["tools"]?.arrayValue, "tools")
+        let byName = Dictionary(uniqueKeysWithValues: tools.compactMap { item -> (String, [String: MCPJSONValue])? in
+            guard let obj = item.objectValue, let name = obj["name"]?.stringValue else { return nil }
+            return (name, obj)
+        })
+
+        for toolName in [MCPToolName.readCaptureText.rawValue, MCPToolName.getRecordingStoryboard.rawValue] {
+            let tool = try unwrap(byName[toolName], "\(toolName) tool")
+            let toolDesc = try unwrap(tool["description"]?.stringValue, "\(toolName) description")
+            try expectTrue(toolDesc.contains("file_path"), "\(toolName) description 突出 file_path 支持")
+
+            let schema = try unwrap(tool["inputSchema"]?.objectValue, "\(toolName) inputSchema")
+            try expectOptionalEqual(schema["additionalProperties"]?.boolValue, false, "\(toolName) additionalProperties")
+            let required = schema["required"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            try expectTrue(!required.contains("file_path"), "\(toolName).file_path 应为可选参数")
+
+            let props = try unwrap(schema["properties"]?.objectValue, "\(toolName) properties")
+            let filePathSchema = try unwrap(props["file_path"]?.objectValue, "\(toolName).file_path schema")
+            try expectOptionalEqual(filePathSchema["type"]?.stringValue, "string", "\(toolName).file_path type")
+            let fpDesc = try unwrap(filePathSchema["description"]?.stringValue, "\(toolName).file_path description")
+            try expectTrue(!fpDesc.isEmpty, "\(toolName).file_path description 非空")
+        }
+
+        // 2. 缺省 / null 返回 nil
+        let home = "/Users/tester"
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalLocalMediaFilePath(in: [:], homeDirectoryPath: home),
+            nil,
+            "file_path 缺省返回 nil"
+        )
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalLocalMediaFilePath(in: ["file_path": .null], homeDirectoryPath: home),
+            nil,
+            "file_path null 返回 nil"
+        )
+
+        // 3. 合法扩展名与大小写兼容
+        for ext in ["mp4", "mov", "m4v", "gif", "MP4", "MoV", "M4V", "GiF"] {
+            let path = "/tmp/capture.\(ext)"
+            try expectOptionalEqual(
+                try MCPProtocol.parseOptionalLocalMediaFilePath(
+                    in: ["file_path": .string(path)],
+                    homeDirectoryPath: home
+                ),
+                path,
+                "合法扩展名 \(ext)"
+            )
+        }
+
+        // 4. ~ 展开（含 home 末尾斜杠）与路径标准化
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalLocalMediaFilePath(
+                in: ["file_path": .string("~/Desktop/demo.mp4")],
+                homeDirectoryPath: "/Users/tester/"
+            ),
+            "/Users/tester/Desktop/demo.mp4",
+            "~/ 展开且去除 home 末尾斜杠"
+        )
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalLocalMediaFilePath(
+                in: ["file_path": .string("/tmp//nested/../clip with space.mov")],
+                homeDirectoryPath: home
+            ),
+            "/tmp/clip with space.mov",
+            "standardizedFileURL 规范化 .. 与重复斜杠"
+        )
+
+        // 5. 成对引号与空白裁剪
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalLocalMediaFilePath(
+                in: ["file_path": .string("  \"/tmp/quoted.mp4\" \n")],
+                homeDirectoryPath: home
+            ),
+            "/tmp/quoted.mp4",
+            "双引号包裹路径"
+        )
+        try expectOptionalEqual(
+            try MCPProtocol.parseOptionalLocalMediaFilePath(
+                in: ["file_path": .string(" ' ~/Downloads/single.gif ' ")],
+                homeDirectoryPath: home
+            ),
+            "/Users/tester/Downloads/single.gif",
+            "单引号 + 内外空白 + ~/ 路径"
+        )
+
+        // 6. 非法类型拒绝
+        for badValue in [MCPJSONValue.int(123), .bool(true), .array([.string("/tmp/a.mp4")]), .object([:])] {
+            try expectThrows(
+                MCPParamError.invalidType("file_path", expected: "string"),
+                "file_path 非字符串拒绝"
+            ) {
+                _ = try MCPProtocol.parseOptionalLocalMediaFilePath(
+                    in: ["file_path": badValue],
+                    homeDirectoryPath: home
+                )
+            }
+        }
+
+        // 7. 空值拒绝
+        for emptyStr in ["", "   \n\t ", "\"\"", "''", " \"   \" "] {
+            try expectThrows(
+                MCPParamError.invalidValue("file_path", "must not be empty"),
+                "file_path 空值拒绝 (\(emptyStr))"
+            ) {
+                _ = try MCPProtocol.parseOptionalLocalMediaFilePath(
+                    in: ["file_path": .string(emptyStr)],
+                    homeDirectoryPath: home
+                )
+            }
+        }
+
+        // 8. 相对路径 / 非绝对路径拒绝
+        for relPath in ["demo.mp4", "./demo.mp4", "../demo.mov", "folder/demo.gif", "~other/demo.mp4", "\"/tmp/mismatched.mp4'"] {
+            try expectThrows(
+                MCPParamError.invalidValue("file_path", "must be an absolute local file path"),
+                "file_path 非绝对路径拒绝 (\(relPath))"
+            ) {
+                _ = try MCPProtocol.parseOptionalLocalMediaFilePath(
+                    in: ["file_path": .string(relPath)],
+                    homeDirectoryPath: home
+                )
+            }
+        }
+
+        // 9. 不支持扩展名拒绝
+        for badExtPath in ["/tmp/notes.txt", "/tmp/shot.png", "/tmp/noext", "~", "/tmp/.mp4"] {
+            try expectThrows(
+                MCPParamError.invalidValue("file_path", "unsupported media extension; expected mp4, mov, m4v, or gif"),
+                "file_path 不支持扩展名拒绝 (\(badExtPath))"
+            ) {
+                _ = try MCPProtocol.parseOptionalLocalMediaFilePath(
+                    in: ["file_path": .string(badExtPath)],
+                    homeDirectoryPath: home
+                )
+            }
         }
     }
 

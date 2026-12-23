@@ -10,6 +10,17 @@ public enum ScrollBoundaryEdge: String, Equatable, Sendable {
 public enum ScrollBoundaryTriggerReason: String, Equatable, Sendable {
     case wallPush
     case rubberBandBounce
+    case scrollbarBoundary
+}
+
+/// 原生/AX 滚动条归一化进度采样（0.0 = 顶部，1.0 = 底部）
+public struct ScrollScrollbarSample: Equatable, Sendable {
+    public let timestamp: TimeInterval
+    public let normalizedValue: Double
+    public init(timestamp: TimeInterval, normalizedValue: Double) {
+        self.timestamp = timestamp
+        self.normalizedValue = min(1.0, max(0.0, normalizedValue))
+    }
 }
 
 /// 边界检测器的状态机决策结果
@@ -114,6 +125,13 @@ public struct ScrollBoundaryDetector: Sendable {
         public var rubberBandMinElapsedSinceGrowth: TimeInterval = 0.50
         public var rubberBandSettleDelay: TimeInterval = 0.28
         public var rubberBandOppositeCancelDelta: Double = 10.0
+        public var scrollbarBottomThreshold: Double = 0.995
+        public var scrollbarTopThreshold: Double = 0.005
+        public var scrollbarMinObservedRange: Double = 0.03
+        public var scrollbarMinElapsedSinceGrowthCapture: TimeInterval = 0.28
+        public var scrollbarMinElapsedSinceGrowthProcess: TimeInterval = 0.20
+        public var scrollbarRecencyWindow: TimeInterval = 1.5
+        public var scrollbarOppositeCancelDelta: Double = 10.0
 
         public init() {}
     }
@@ -147,16 +165,24 @@ public struct ScrollBoundaryDetector: Sendable {
     private var reachedEdge: ScrollBoundaryEdge?
     private var lastReachedAt: TimeInterval = 0
 
+    private var scrollbarMin: Double?
+    private var scrollbarMax: Double?
+    private var scrollbarLatestValue: Double?
+    private var scrollbarLatestTimestamp: TimeInterval = 0
+    private var scrollbarIncreasedCount: Int = 0
+    private var scrollbarDecreasedCount: Int = 0
+
     public init(config: Config = Config()) {
         self.config = config
     }
 
-    /// 处于边界确认、橡皮筋回弹或主动撞墙期间，抑制 HUD 闪烁到「回滚区间」态
+    /// 处于边界确认、橡皮筋回弹、主动撞墙或滚动条触边待稳期间，抑制 HUD 闪烁到「回滚区间」态
     public var isSuppressingContainedHUD: Bool {
         if isBoundaryReached || bounceEdge != nil {
             return true
         }
         return hasActiveWallPushCandidate(at: latestTime)
+            || hasActiveScrollbarBoundaryCandidate(at: latestTime)
     }
 
     public mutating func reset() {
@@ -178,6 +204,45 @@ public struct ScrollBoundaryDetector: Sendable {
         isBoundaryReached = false
         reachedEdge = nil
         lastReachedAt = 0
+        scrollbarMin = nil
+        scrollbarMax = nil
+        scrollbarLatestValue = nil
+        scrollbarLatestTimestamp = 0
+        scrollbarIncreasedCount = 0
+        scrollbarDecreasedCount = 0
+    }
+
+    public mutating func recordScrollbar(_ sample: ScrollScrollbarSample, queueDrained: Bool) -> ScrollBoundaryDecision {
+        latestTime = max(latestTime, sample.timestamp)
+        if let prev = scrollbarLatestValue {
+            if sample.normalizedValue > prev + 0.002 {
+                scrollbarIncreasedCount += 1
+            } else if sample.normalizedValue < prev - 0.002 {
+                scrollbarDecreasedCount += 1
+            }
+        }
+        scrollbarMin = scrollbarMin.map { min($0, sample.normalizedValue) } ?? sample.normalizedValue
+        scrollbarMax = scrollbarMax.map { max($0, sample.normalizedValue) } ?? sample.normalizedValue
+        scrollbarLatestValue = sample.normalizedValue
+        scrollbarLatestTimestamp = sample.timestamp
+
+        if isBoundaryReached {
+            if reachedEdge == .bottom && sample.normalizedValue < config.scrollbarBottomThreshold - 0.02 {
+                isBoundaryReached = false
+                reachedEdge = nil
+                clearBounce()
+                return .revoke
+            }
+            if reachedEdge == .top && sample.normalizedValue > config.scrollbarTopThreshold + 0.02 {
+                isBoundaryReached = false
+                reachedEdge = nil
+                clearBounce()
+                return .revoke
+            }
+            return .none
+        }
+
+        return evaluate(at: sample.timestamp, queueDrained: queueDrained)
     }
 
     public mutating func recordWheel(_ sample: ScrollWheelSample, queueDrained: Bool) -> ScrollBoundaryDecision {
@@ -328,6 +393,18 @@ public struct ScrollBoundaryDetector: Sendable {
             break
         }
 
+        switch evaluateScrollbarBoundary(now: now, queueDrained: queueDrained) {
+        case .reached(let edge):
+            isBoundaryReached = true
+            reachedEdge = edge
+            lastReachedAt = now
+            return .reached(edge: edge, reason: .scrollbarBoundary)
+        case .pending(let edge, let delay):
+            pendingCandidates.append((edge, delay))
+        case .none:
+            break
+        }
+
         if let earliest = pendingCandidates.min(by: { $0.delay < $1.delay }) {
             return .pending(edge: earliest.edge, nextCheckIn: earliest.delay)
         }
@@ -341,6 +418,13 @@ public struct ScrollBoundaryDetector: Sendable {
         let bottomStats = pushStats(for: .bottom, since: cutoff)
         let topStats = pushStats(for: .top, since: cutoff)
         let sinceGrowthMs = lastGrowthCapturedAt > 0 ? Int((evalNow - lastGrowthCapturedAt) * 1000) : 0
+        let sbVal = scrollbarLatestValue.map { String(format: "%.3f", $0) } ?? "-"
+        let sbRange: String
+        if let minV = scrollbarMin, let maxV = scrollbarMax {
+            sbRange = String(format: "%.3f", maxV - minV)
+        } else {
+            sbRange = "-"
+        }
         return [
             "posY": "\(viewportPosition)",
             "maxPosY": "\(maxViewportPosition)",
@@ -350,6 +434,8 @@ public struct ScrollBoundaryDetector: Sendable {
             "bouncePx": "\(bounceMaxReboundPx)",
             "bounceFrames": "\(bounceFrameCount)",
             "sinceGrowthMs": "\(sinceGrowthMs)",
+            "sbVal": sbVal,
+            "sbRange": sbRange,
         ]
     }
 
@@ -541,7 +627,37 @@ public struct ScrollBoundaryDetector: Sendable {
         return false
     }
 
-    // MARK: - 路径 1 & 路径 2 判定
+    private func activeScrollbarCandidateEdge(at now: TimeInterval) -> ScrollBoundaryEdge? {
+        guard hasFrame, hasScrolled,
+              let dir = lastGrowthDirection,
+              let latestVal = scrollbarLatestValue,
+              let minV = scrollbarMin,
+              let maxV = scrollbarMax else {
+            return nil
+        }
+        guard now - scrollbarLatestTimestamp <= config.scrollbarRecencyWindow,
+              (maxV - minV) >= config.scrollbarMinObservedRange else {
+            return nil
+        }
+        switch dir {
+        case .bottom:
+            guard scrollbarIncreasedCount >= 1,
+                  latestVal >= config.scrollbarBottomThreshold else { return nil }
+        case .top:
+            guard scrollbarDecreasedCount >= 1,
+                  latestVal <= config.scrollbarTopThreshold else { return nil }
+        }
+        guard oppositeDelta(for: dir, since: lastGrowthCapturedAt - 0.10) < config.scrollbarOppositeCancelDelta else {
+            return nil
+        }
+        return dir
+    }
+
+    private func hasActiveScrollbarBoundaryCandidate(at now: TimeInterval) -> Bool {
+        activeScrollbarCandidateEdge(at: now) != nil
+    }
+
+    // MARK: - 路径 1 & 路径 2 & 路径 3 判定
 
     private enum EdgeEvaluation {
         case none
@@ -649,5 +765,29 @@ public struct ScrollBoundaryDetector: Sendable {
         )
         let delay = settled ? max(0.05, baseDelay) : max(0.08, baseDelay)
         return .pending(edge, delay)
+    }
+
+    private func evaluateScrollbarBoundary(now: TimeInterval, queueDrained: Bool) -> BounceEvaluation {
+        guard let dir = activeScrollbarCandidateEdge(at: now) else {
+            return .none
+        }
+        let elapsedCap = now - lastGrowthCapturedAt
+        let elapsedProc = now - lastGrowthProcessedAt
+        if queueDrained,
+           elapsedCap >= config.scrollbarMinElapsedSinceGrowthCapture,
+           elapsedProc >= config.scrollbarMinElapsedSinceGrowthProcess {
+            return .reached(dir)
+        }
+        var delay = max(
+            0.05,
+            max(
+                config.scrollbarMinElapsedSinceGrowthCapture - elapsedCap,
+                config.scrollbarMinElapsedSinceGrowthProcess - elapsedProc
+            )
+        )
+        if !queueDrained {
+            delay = min(delay, 0.12)
+        }
+        return .pending(dir, delay)
     }
 }

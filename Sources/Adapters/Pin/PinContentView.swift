@@ -608,6 +608,11 @@ final class PinContentView: NSView {
         }
         if mods.isEmpty {
             switch keyCode {
+            case kVK_Return, kVK_ANSI_KeypadEnter:
+                if controller?.inGroup == true {
+                    controller?.assembleCurrentGroup()
+                    return
+                }
             case kVK_ANSI_T:
                 controller?.toggleLiveText()
                 return
@@ -652,32 +657,32 @@ final class PinContentView: NSView {
         )
         liveTextItem.state = isLiveTextActive ? .on : .off
         liveTextItem.isEnabled = hasLiveText || isLiveTextActive
-        let aiHostSuffix = AppCoordinatorShared.coordinator?.preferredAIHostLabel().map { "（\($0)）" } ?? ""
-        let (rawSendHotkey, sendSpec) = PinWindowController.resolvedSendToAIHotkey()
-        let isDefaultSendHotkey = sendSpec?.modifiers == .command && sendSpec.map { Int($0.keyCode) == kVK_Return } == true
-        let sendHotkeyTitleSuffix: String = {
-            guard !rawSendHotkey.isEmpty, !isDefaultSendHotkey else { return "" }
-            let compact = HotkeySpec.compactDisplay(rawSendHotkey)
-            return compact.isEmpty ? "" : " (\(compact))"
-        }()
         let isGrouped = controller?.inGroup == true
-        let sendItem = NSMenuItem(
-            title: isGrouped
-                ? "发整组拼图给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)"
-                : "发给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)",
-            action: #selector(menuSendToAI),
-            keyEquivalent: isDefaultSendHotkey ? "\r" : ""
-        )
-        if isDefaultSendHotkey {
-            sendItem.keyEquivalentModifierMask = [.command]
-        }
-        var items: [NSMenuItem] = [sendItem]
+        var items: [NSMenuItem] = []
         if isGrouped {
             items.append(NSMenuItem(
-                title: "仅发当前贴图给 AI\(aiHostSuffix)",
-                action: #selector(menuSendSingleToAI),
+                title: "合并拼图… (↩)",
+                action: #selector(menuAssembleGroup),
                 keyEquivalent: ""
             ))
+        } else {
+            let aiHostSuffix = AppCoordinatorShared.coordinator?.preferredAIHostLabel().map { "（\($0)）" } ?? ""
+            let (rawSendHotkey, sendSpec) = PinWindowController.resolvedSendToAIHotkey()
+            let isDefaultSendHotkey = sendSpec?.modifiers == .command && sendSpec.map { Int($0.keyCode) == kVK_Return } == true
+            let sendHotkeyTitleSuffix: String = {
+                guard !rawSendHotkey.isEmpty, !isDefaultSendHotkey else { return "" }
+                let compact = HotkeySpec.compactDisplay(rawSendHotkey)
+                return compact.isEmpty ? "" : " (\(compact))"
+            }()
+            let sendItem = NSMenuItem(
+                title: "发给 AI\(aiHostSuffix)\(sendHotkeyTitleSuffix)",
+                action: #selector(menuSendToAI),
+                keyEquivalent: isDefaultSendHotkey ? "\r" : ""
+            )
+            if isDefaultSendHotkey {
+                sendItem.keyEquivalentModifierMask = [.command]
+            }
+            items.append(sendItem)
         }
         items.append(contentsOf: [
             NSMenuItem(title: "复制图像", action: #selector(menuCopyImage), keyEquivalent: ""),
@@ -689,7 +694,7 @@ final class PinContentView: NSView {
             compareItem,
             buildOpacityMenuItem(),
         ])
-        if controller?.inGroup == true {
+        if isGrouped {
             items.append(NSMenuItem.separator())
             items.append(NSMenuItem(title: "拆分拼贴组", action: #selector(menuUngroup), keyEquivalent: ""))
             let closeGroupItem = NSMenuItem(title: "关闭整组", action: #selector(menuCloseGroup), keyEquivalent: "w")
@@ -745,8 +750,8 @@ final class PinContentView: NSView {
         controller?.setOpacityLevel(CGFloat(level), label: PinWindowController.opacityHUDText(CGFloat(level)))
     }
     @objc private func menuCopyImage() { controller?.copyImageToPasteboard() }
+    @objc private func menuAssembleGroup() { controller?.assembleCurrentGroup() }
     @objc private func menuSendToAI() { controller?.sendToAI(preferGroup: true) }
-    @objc private func menuSendSingleToAI() { controller?.sendToAI(preferGroup: false) }
     @objc private func menuToggleLiveText() { controller?.toggleLiveText() }
     @objc private func menuStructuredOCR() { controller?.openStructuredOCRPanel() }
     @objc private func menuOfflineTranslate() { controller?.openStructuredOCRPanel(autoTranslate: true) }

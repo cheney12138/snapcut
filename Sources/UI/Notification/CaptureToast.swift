@@ -905,13 +905,13 @@ enum CaptureToast {
         return holder
     }
 
-    /// 录屏 / GIF 保存完成 Toast：
-    /// - 初始态与截图 Toast 同构（缩略图 + 格式角标 + 时长/体积 + 右上关闭钮 + 右滑移除）；
-    /// - 点击后原地平滑展开为 Apple HUD 动作卡（复制文件 / 访达 / 打开 / 丢弃），不抢焦点。
+    /// 录屏 / GIF 保存完成 Toast：一步直出完整 HUD 动作卡（顶部缩略图与文件名单击预览、直接拖出文件、
+    /// 右滑关闭；底部一键「复制文件 / 访达 / 复制路径 / 丢弃」），不抢焦点，悬停保活、6.5s 自动淡出。
     static func showRecording(
         _ result: RecordingResult,
         onCopyFile: @escaping @MainActor (URL) -> Void,
         onRevealInFinder: @escaping @MainActor (URL) -> Void,
+        onCopyPath: @escaping @MainActor (URL) -> Void,
         onOpen: @escaping @MainActor (URL) -> Void,
         onDiscard: @escaping @MainActor (URL) -> Void
     ) {
@@ -920,118 +920,7 @@ enum CaptureToast {
 
         guard let screen = DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let visible = screen.visibleFrame
-        let width: CGFloat = 304
-        let height: CGFloat = 76
-        let m = shadowMargin
-
-        let panel = makePanel(width: width, height: height, ignoresMouseEvents: false)
-
-        let (outer, effect) = makeCardContainer(
-            cardWidth: width, cardHeight: height, cornerRadius: DesignTokens.Radius.xl
-        )
-
-        let thumbSide = DesignTokens.Toast.thumbSide
-        let thumbHolder = makeThumbnailView(
-            image: result.thumbnail,
-            side: thumbSide,
-            badgeText: result.format.displayName
-        )
-        thumbHolder.frame.origin = CGPoint(x: 10, y: 10)
-        effect.addSubview(thumbHolder)
-
-        let textX = thumbSide + 20
-        let closeReserve: CGFloat = 32
-        let titleText = result.format == .mp4 ? "录屏已保存" : "GIF 已保存"
-        let title = NSTextField(labelWithString: titleText)
-        title.font = DesignTokens.Font.head
-        title.textColor = DesignTokens.label1
-        title.lineBreakMode = .byTruncatingTail
-        title.frame = NSRect(x: textX, y: height - 34, width: width - textX - closeReserve, height: 18)
-
-        let detail = NSTextField(labelWithString: "\(result.formattedDuration) · \(result.formattedSize) · 点击更多操作")
-        detail.font = DesignTokens.Font.monoDigit(11)
-        detail.textColor = DesignTokens.label2
-        detail.lineBreakMode = .byTruncatingTail
-        detail.frame = NSRect(x: textX, y: height - 53, width: width - textX - 12, height: 15)
-
-        effect.addSubview(title)
-        effect.addSubview(detail)
-
-        let restOrigin = CGPoint(
-            x: visible.maxX - width - 20 - m,
-            y: visible.minY + 20 - m
-        )
-        let swipeController = ToastSwipeController(panel: panel, restOrigin: restOrigin, cardWidth: width)
-        outer.swipeController = swipeController
-
-        let clickView = ToastClickView(frame: effect.bounds)
-        clickView.targetCard = effect
-        clickView.swipeController = swipeController
-        clickView.onClick = { [weak panel] in
-            guard let panel, current === panel else { return }
-            cancelDismissIfCurrent(panel)
-            presentExpandedRecordingActions(
-                replacing: panel,
-                on: screen,
-                result: result,
-                onCopyFile: onCopyFile,
-                onRevealInFinder: onRevealInFinder,
-                onOpen: onOpen,
-                onDiscard: onDiscard
-            )
-        }
-        clickView.autoresizingMask = [.width, .height]
-        effect.addSubview(clickView)
-
-        let closeBtn = ToastCloseButton {
-            swipeController.commitSwipeDismiss()
-        }
-        closeBtn.frame = NSRect(x: width - 8 - 20, y: height - 8 - 20, width: 20, height: 20)
-        effect.addSubview(closeBtn)
-
-        let hoverTracker = ToastCardHoverTracker(frame: effect.bounds)
-        hoverTracker.autoresizingMask = [.width, .height]
-        effect.addSubview(hoverTracker)
-
-        let dismissController = ToastAutoDismissController(panel: panel, hoverExitDelay: 2.0)
-        dismissController.bind(swipeController: swipeController, hoverTracker: hoverTracker, closeButton: closeBtn)
-
-        panel.contentView = outer
-
-        let reduce = DesignTokens.Motion.reduceMotion
-        panel.setFrameOrigin(CGPoint(x: restOrigin.x, y: restOrigin.y - (reduce ? 0 : 10)))
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = DesignTokens.Motion.enterDuration
-            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-            panel.animator().alphaValue = 1
-            if !reduce { panel.animator().setFrameOrigin(restOrigin) }
-        }
-        current = panel
-
-        dismissController.schedule(after: 6.0)
-
-        Log.event(.recording, "recording.toast.show", [
-            "format": result.format.rawValue,
-            "bytes": "\(result.fileSizeBytes)",
-        ])
-    }
-
-    private static func presentExpandedRecordingActions(
-        replacing oldPanel: NSPanel,
-        on screen: NSScreen,
-        result: RecordingResult,
-        onCopyFile: @escaping @MainActor (URL) -> Void,
-        onRevealInFinder: @escaping @MainActor (URL) -> Void,
-        onOpen: @escaping @MainActor (URL) -> Void,
-        onDiscard: @escaping @MainActor (URL) -> Void
-    ) {
-        oldPanel.orderOut(nil)
-        if current === oldPanel { current = nil }
-
-        let visible = screen.visibleFrame
-        let width: CGFloat = 334
+        let width: CGFloat = 356
         let height: CGFloat = 114
         let m = shadowMargin
 
@@ -1041,14 +930,14 @@ enum CaptureToast {
             cardWidth: width, cardHeight: height, cornerRadius: DesignTokens.Radius.xl
         )
 
-        let origin = CGPoint(
+        let restOrigin = CGPoint(
             x: visible.maxX - width - 20 - m,
             y: visible.minY + 20 - m
         )
-        let swipeController = ToastSwipeController(panel: panel, restOrigin: origin, cardWidth: width)
+        let swipeController = ToastSwipeController(panel: panel, restOrigin: restOrigin, cardWidth: width)
         outer.swipeController = swipeController
 
-        let dismissController = ToastAutoDismissController(panel: panel, hoverExitDelay: 4.0)
+        let dismissController = ToastAutoDismissController(panel: panel, hoverExitDelay: 3.0)
 
         // 顶部信息区
         let thumbSide: CGFloat = 42
@@ -1070,7 +959,7 @@ enum CaptureToast {
         effect.addSubview(fileNameLabel)
 
         let metaLabel = NSTextField(
-            labelWithString: "\(result.formattedDuration) · \(result.formattedSize) · \(result.pixelWidth)×\(result.pixelHeight)"
+            labelWithString: "\(result.formattedDuration) · \(result.formattedSize) · \(result.pixelWidth)×\(result.pixelHeight) · 点击预览"
         )
         metaLabel.font = DesignTokens.Font.monoDigit(11)
         metaLabel.textColor = DesignTokens.label2
@@ -1084,9 +973,23 @@ enum CaptureToast {
         hair.layer?.backgroundColor = DesignTokens.hair.cgColor
         effect.addSubview(hair)
 
-        // 底部与标题区域鼠标右拖支持（置于按钮与关闭钮之下）
+        // 顶部信息区点击预览 + 文件拖出 + 右滑移除（置于按钮与关闭钮之下）
         let dragClickView = ToastClickView(frame: effect.bounds)
+        dragClickView.targetCard = effect
+        dragClickView.directFileDragRect = NSRect(x: 0, y: 48, width: 12 + thumbSide + 8, height: height - 48)
         dragClickView.swipeController = swipeController
+        dragClickView.toolTip = "点击预览 · 拖出文件 · 右滑关闭"
+        dragClickView.onBeginDrag = makeRecordingDragHandler(
+            panel: panel,
+            result: result,
+            thumbSide: thumbSide,
+            dismissController: dismissController
+        )
+        dragClickView.onClick = { [weak panel] in
+            guard let panel, current === panel else { return }
+            onOpen(result.fileURL)
+            dismissController.dismissNow()
+        }
         dragClickView.autoresizingMask = [.width, .height]
         effect.addSubview(dragClickView)
 
@@ -1115,13 +1018,15 @@ enum CaptureToast {
             onRevealInFinder(result.fileURL)
             dismissController.dismissNow()
         }
-        let openBtn = ToastActionPillButton(
-            symbol: "play.circle",
-            title: "预览",
+        let copyPathBtn = ToastActionPillButton(
+            symbol: "link",
+            title: "复制路径",
             style: .normal
         ) {
-            onOpen(result.fileURL)
-            dismissController.dismissNow()
+            cancelDismissIfCurrent(panel)
+            panel.orderOut(nil)
+            if current === panel { current = nil }
+            onCopyPath(result.fileURL)
         }
         let discardBtn = ToastActionPillButton(
             symbol: "trash",
@@ -1134,9 +1039,10 @@ enum CaptureToast {
             onDiscard(result.fileURL)
         }
 
-        let btnStack = NSStackView(views: [copyFileBtn, finderBtn, openBtn, discardBtn])
+        let btnStack = NSStackView(views: [copyFileBtn, finderBtn, copyPathBtn, discardBtn])
         btnStack.orientation = .horizontal
         btnStack.alignment = .centerY
+        btnStack.distribution = .equalSpacing
         btnStack.spacing = 6
         btnStack.frame = NSRect(x: 12, y: 11, width: width - 24, height: 28)
         effect.addSubview(btnStack)
@@ -1148,16 +1054,54 @@ enum CaptureToast {
         dismissController.bind(swipeController: swipeController, hoverTracker: hoverTracker, closeButton: closeBtn)
 
         panel.contentView = outer
-        panel.setFrameOrigin(origin)
-        panel.alphaValue = 0.92
+
+        let reduce = DesignTokens.Motion.reduceMotion
+        panel.setFrameOrigin(CGPoint(x: restOrigin.x, y: restOrigin.y - (reduce ? 0 : 10)))
+        panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.16
+            ctx.duration = DesignTokens.Motion.enterDuration
             ctx.timingFunction = DesignTokens.Motion.easeOutStrong
             panel.animator().alphaValue = 1
+            if !reduce { panel.animator().setFrameOrigin(restOrigin) }
         }
         current = panel
         dismissController.schedule(after: 6.5)
+
+        Log.event(.recording, "recording.toast.show", [
+            "format": result.format.rawValue,
+            "bytes": "\(result.fileSizeBytes)",
+        ])
+    }
+
+    private static func makeRecordingDragHandler(
+        panel: NSPanel,
+        result: RecordingResult,
+        thumbSide: CGFloat,
+        dismissController: ToastAutoDismissController
+    ) -> (NSEvent, NSView) -> Bool {
+        return { [weak panel] event, sourceView in
+            guard let panel, current === panel else { return false }
+            dismissController.setFileDragging(true)
+            let previewImg = result.thumbnail.map {
+                NSImage(cgImage: $0, size: NSSize(width: thumbSide, height: thumbSide))
+            }
+            let started = ImageDragCoordinator.shared.beginFileDrag(
+                fileURL: result.fileURL,
+                previewImage: previewImg,
+                from: sourceView,
+                event: event,
+                onEnd: { dropped in
+                    if dropped {
+                        dismissController.dismissNow()
+                    } else {
+                        dismissController.setFileDragging(false)
+                    }
+                }
+            )
+            if !started { dismissController.setFileDragging(false) }
+            return started
+        }
     }
 
     private static func makeThumbnailView(

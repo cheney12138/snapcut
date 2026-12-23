@@ -381,8 +381,11 @@ final class VideoPreviewPanel: NSPanel {
         let logicalH = rawH / scale
 
         let m = Metrics.shadowMargin
-        // 舞台上限：既要留出 chrome（header + scrubber + footer）与双层阴影留白，也留一圈呼吸
-        let maxStageW = max(160, min(visible.width * 0.68, visible.width - m * 2 - Metrics.contentInset * 2 - 48))
+        // 舞台上限：既要留出 chrome（header + scrubber + footer）与双层阴影留白，也留一圈呼吸；
+        // 双屏超宽拼接视频（> 2.2）柔和放宽舞台最大宽度占比，避免画面过扁
+        let videoAspect = logicalW / max(1, logicalH)
+        let stageWidthRatio: CGFloat = videoAspect > 2.2 ? 0.84 : 0.68
+        let maxStageW = max(160, min(visible.width * stageWidthRatio, visible.width - m * 2 - Metrics.contentInset * 2 - 48))
         let maxStageH = max(120, min(visible.height * 0.62,
                                       visible.height - m * 2 - Metrics.chromeHeight - 32))
 

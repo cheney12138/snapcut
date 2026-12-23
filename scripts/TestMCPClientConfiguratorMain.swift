@@ -14,6 +14,7 @@ struct TestMCPClientConfiguratorMain {
             try test6CodexTOMLLosslessReadWrite()
             try test7DriftInspectionMatrix()
             try test8SpecialCharacterPathRoundTrip()
+            try test9CompanionSkillMetadataAndSafetyGuards()
             print("[TestMCPClientConfigurator] ALL PASS ✅")
         } catch {
             print("[TestMCPClientConfigurator] FAILED ❌: \(error)")
@@ -69,7 +70,7 @@ struct TestMCPClientConfiguratorMain {
         try expectEqual(MCPClientKind.piAgent.displayConfigPath, "~/.pi/agent/mcp.json", "piAgent displayConfigPath")
         try expectEqual(MCPClientKind.codex.displayConfigPath, "~/.codex/config.toml", "codex displayConfigPath")
         try expectEqual(MCPClientKind.cursor.displayConfigPath, "~/.cursor/mcp.json", "cursor displayConfigPath")
-        try expectEqual(MCPClientKind.antigravity.displayConfigPath, "~/.gemini/antigravity/mcp_config.json", "antigravity displayConfigPath")
+        try expectEqual(MCPClientKind.antigravity.displayConfigPath, "~/.gemini/config/mcp_config.json", "antigravity displayConfigPath")
         try expectEqual(MCPClientKind.windsurf.displayConfigPath, "~/.codeium/windsurf/mcp_config.json", "windsurf displayConfigPath")
 
         try expectEqual(MCPClientKind.piAgent.usesPiStdioFields, true, "piAgent usesPiStdioFields")
@@ -644,6 +645,80 @@ struct TestMCPClientConfiguratorMain {
                 )
             }
         }
+    }
+
+    // MARK: - 场景 9：Companion Skill 路径、内容与安全护栏
+
+    static func test9CompanionSkillMetadataAndSafetyGuards() throws {
+        print("[TestMCPClientConfigurator] 场景9: Companion Skill 路径、内容与安全护栏")
+
+        let expectedSkillPaths: [(MCPClientKind, String)] = [
+            (.claudeCode, ".claude/skills/snapcut/SKILL.md"),
+            (.piAgent, ".pi/agent/skills/snapcut/SKILL.md"),
+            (.codex, ".codex/skills/snapcut/SKILL.md"),
+            (.cursor, ".cursor/skills/snapcut/SKILL.md"),
+            (.antigravity, ".gemini/config/skills/snapcut/SKILL.md"),
+            (.windsurf, ".codeium/windsurf/skills/snapcut/SKILL.md"),
+        ]
+        try expectEqual(expectedSkillPaths.count, MCPClientKind.allCases.count, "应覆盖全部 6 个客户端")
+
+        for (client, relPath) in expectedSkillPaths {
+            try expectEqual(client.relativeSkillPath, relPath, "\(client.rawValue) relativeSkillPath")
+            try expectEqual(client.displaySkillPath, "~/\(relPath)", "\(client.rawValue) displaySkillPath")
+        }
+
+        let skillMD = MCPClientConfigurator.companionSkillMarkdown
+        try expectTrue(skillMD.hasPrefix("---\n"), "SKILL.md 应以 YAML frontmatter 开头")
+        try expectTrue(skillMD.contains("name: snapcut"), "SKILL.md 应包含 name: snapcut")
+        try expectTrue(skillMD.contains("file_path"), "SKILL.md 应包含 file_path")
+        try expectTrue(skillMD.contains("read_capture_text"), "SKILL.md 应包含 read_capture_text")
+        try expectTrue(skillMD.contains("get_recording_storyboard"), "SKILL.md 应包含 get_recording_storyboard")
+        try expectTrue(skillMD.contains(MCPClientConfigurator.managedSkillMarker), "SKILL.md 应包含 managedSkillMarker")
+
+        // shouldWriteManagedSkill
+        try expectTrue(MCPClientConfigurator.shouldWriteManagedSkill(existingContents: nil), "nil 应允许写入")
+        try expectTrue(MCPClientConfigurator.shouldWriteManagedSkill(existingContents: ""), "空串应允许写入")
+        try expectTrue(MCPClientConfigurator.shouldWriteManagedSkill(existingContents: "  \n\t "), "纯空白应允许写入")
+        try expectTrue(
+            MCPClientConfigurator.shouldWriteManagedSkill(existingContents: skillMD),
+            "含 v1 标记应允许覆盖更新"
+        )
+        try expectTrue(
+            MCPClientConfigurator.shouldWriteManagedSkill(
+                existingContents: "# Old\n<!-- snapcut-managed-skill: v2 -->\n"
+            ),
+            "含 v2 标记应允许覆盖更新"
+        )
+
+        let customUserSkill = """
+        ---
+        name: snapcut
+        description: My custom local skill
+        ---
+        # Custom instructions
+        """
+        try expectTrue(
+            !MCPClientConfigurator.shouldWriteManagedSkill(existingContents: customUserSkill),
+            "无标记的用户自定义 SKILL.md 严禁覆盖"
+        )
+
+        // shouldRemoveManagedSkill
+        try expectTrue(!MCPClientConfigurator.shouldRemoveManagedSkill(existingContents: nil), "nil 不应移除")
+        try expectTrue(!MCPClientConfigurator.shouldRemoveManagedSkill(existingContents: ""), "空串不应移除")
+        try expectTrue(
+            !MCPClientConfigurator.shouldRemoveManagedSkill(existingContents: customUserSkill),
+            "无标记的用户自定义 SKILL.md 严禁移除"
+        )
+        try expectTrue(
+            MCPClientConfigurator.shouldRemoveManagedSkill(existingContents: skillMD),
+            "含 v1 标记应允许移除"
+        )
+        try expectTrue(
+            MCPClientConfigurator.shouldRemoveManagedSkill(
+                existingContents: "# Managed\n<!-- snapcut-managed-skill: v2 -->\n"
+            ),
+            "含 v2 标记应允许移除"
+        )
     }
 
     // MARK: - 断言工具

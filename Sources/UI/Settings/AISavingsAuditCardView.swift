@@ -11,17 +11,21 @@ final class AISavingsAuditCardView: NSView {
     private let cardWidth: CGFloat
 
     var onPeriodChanged: ((AISavingsPeriod) -> Void)?
+    var onScopeChanged: ((AISavingsScope) -> Void)?
     var onRequestClear: (() -> Void)?
     var iconProvider: ((String?) -> NSImage?)?
 
     private let rootStack = NSStackView()
 
-    // 1. 顶栏
-    private let deliveryCountLabel = NSTextField(labelWithString: "")
+    // 1. 顶栏（左场景筛选，右统计周期）
+    private let scopeSegment: GlassSegmentedControl
     private let periodSegment: GlassSegmentedControl
+    private let deliveryCountLabel = NSTextField(labelWithString: "")
 
     // 2. 空态块
     private let emptyStateContainer = NSView()
+    private let emptyTitleLabel = NSTextField(labelWithString: "当前周期暂无瘦身记录")
+    private let emptySubtitleLabel = NSTextField(labelWithString: "通过 ⌘↩ 发给 AI，或粘贴/拖图进入下方已启用 Agent 宿主后将自动记录。")
 
     // 3. 活跃统计块（左右双栏仪器读数 + 双段对比轨）
     private let activeSummaryContainer = NSStackView()
@@ -54,10 +58,11 @@ final class AISavingsAuditCardView: NSView {
     private let recordsTopHairline = AuditHairlineView()
     private let recordsContentHost = NSView()
     private var currentRecords: [AISavingsRecord] = []
+    private var currentScope: AISavingsScope = .all
     private var isRecordsExpanded = false
 
     // 6. 诚实脚注
-    private let footnoteLabel = NSTextField(labelWithString: "视觉 Token 按像素面积 ÷ 750 估算（Claude Vision 口径），记录仅保存在本机。")
+    private let footnoteLabel = NSTextField(labelWithString: "图片按像素 ÷ 750、录屏按 1fps 抽帧基线估算（Claude Vision 口径），记录仅存本机。")
 
     private static let channelOrder: [AISavingsChannel] = [.direct, .paste, .drag, .storyboard, .mcp]
 
@@ -75,6 +80,7 @@ final class AISavingsAuditCardView: NSView {
 
     init(width: CGFloat) {
         self.cardWidth = width
+        self.scopeSegment = GlassSegmentedControl(titles: AISavingsScope.allCases.map(\.title))
         self.periodSegment = GlassSegmentedControl(titles: AISavingsPeriod.allCases.map(\.title))
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
@@ -82,7 +88,7 @@ final class AISavingsAuditCardView: NSView {
 
         buildLayout()
         applyAppearanceColors()
-        update(summary: .empty, records: [], period: .today)
+        update(summary: .empty, records: [], period: .today, scope: .all)
     }
 
     @available(*, unavailable)
@@ -95,15 +101,18 @@ final class AISavingsAuditCardView: NSView {
 
     // MARK: - 公开刷新接口
 
-    func update(summary: AISavingsPeriodSummary, records: [AISavingsRecord], period: AISavingsPeriod) {
+    func update(
+        summary: AISavingsPeriodSummary,
+        records: [AISavingsRecord],
+        period: AISavingsPeriod,
+        scope: AISavingsScope = .all
+    ) {
+        currentScope = scope
+        if let scopeIndex = AISavingsScope.allCases.firstIndex(of: scope) {
+            scopeSegment.setSelectedIndex(scopeIndex, animated: false)
+        }
         if let periodIndex = AISavingsPeriod.allCases.firstIndex(of: period) {
             periodSegment.setSelectedIndex(periodIndex, animated: false)
-        }
-
-        if summary.deliveryCount > 0 {
-            deliveryCountLabel.stringValue = "共 \(summary.deliveryCount) 次瘦身投递"
-        } else {
-            deliveryCountLabel.stringValue = "尚未产生 AI 瘦身投递"
         }
 
         let wasAlreadyVisible = !activeSummaryContainer.isHidden
@@ -111,7 +120,12 @@ final class AISavingsAuditCardView: NSView {
         emptyStateContainer.isHidden = !isEmpty
         activeSummaryContainer.isHidden = isEmpty
 
-        if !isEmpty {
+        if isEmpty {
+            let emptyCopy = Self.emptyStateCopy(for: scope)
+            emptyTitleLabel.stringValue = emptyCopy.title
+            emptySubtitleLabel.stringValue = emptyCopy.subtitle
+        } else {
+            deliveryCountLabel.stringValue = Self.deliveryCountText(for: summary, scope: scope)
             let positiveInk = Self.positiveDeltaColor
 
             if summary.savedTokens > 0 {
@@ -133,7 +147,8 @@ final class AISavingsAuditCardView: NSView {
                     deltaColor: positiveInk
                 )
             }
-            tokenBaselineLabel.stringValue = "原图 \(AISavingsFormatter.formatTokens(summary.originalTokens)) → 实发 \(AISavingsFormatter.formatTokens(summary.optimizedTokens))"
+            let tokenPrefix = Self.tokenBaselinePrefix(for: scope)
+            tokenBaselineLabel.stringValue = "\(tokenPrefix) \(AISavingsFormatter.formatTokens(summary.originalTokens)) → 实发 \(AISavingsFormatter.formatTokens(summary.optimizedTokens))"
 
             if summary.measuredOriginalBytes > 0 {
                 let savedBytes = summary.savedBytes
@@ -156,7 +171,8 @@ final class AISavingsAuditCardView: NSView {
                         deltaColor: positiveInk
                     )
                 }
-                bytesBaselineLabel.stringValue = "原图 \(AISavingsFormatter.formatBytes(summary.measuredOriginalBytes)) → 实发 \(AISavingsFormatter.formatBytes(summary.measuredOptimizedBytes))"
+                let bytesPrefix = Self.bytesBaselinePrefix(for: scope)
+                bytesBaselineLabel.stringValue = "\(bytesPrefix) \(AISavingsFormatter.formatBytes(summary.measuredOriginalBytes)) → 实发 \(AISavingsFormatter.formatBytes(summary.measuredOptimizedBytes))"
             } else {
                 bytesEyebrowLabel.stringValue = "实发传输体积"
                 bytesHeroLabel.attributedStringValue = Self.makeMetricValue(
@@ -176,9 +192,11 @@ final class AISavingsAuditCardView: NSView {
             channelsSummaryLabel.stringValue = channelParts.joined(separator: " · ")
 
             let clampedRatio = min(1.0, max(0.0, summary.deliveredRatio))
+            let isZeroVisualTokens = summary.originalTokens > 0 && summary.optimizedTokens == 0
             updateComparisonBar(
                 deliveredRatio: clampedRatio,
                 hasSavedPortion: summary.savedTokens > 0 && summary.tokenSavedPercent > 0,
+                isZeroVisualTokens: isZeroVisualTokens,
                 animated: window != nil && wasAlreadyVisible && trackContainer.bounds.width > 0
             )
 
@@ -263,10 +281,12 @@ final class AISavingsAuditCardView: NSView {
     }
 
     private func buildTopBar() -> NSView {
-        deliveryCountLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-        deliveryCountLabel.textColor = DesignTokens.label2
-        deliveryCountLabel.lineBreakMode = .byTruncatingTail
-        deliveryCountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        scopeSegment.setContentHuggingPriority(.required, for: .horizontal)
+        scopeSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
+        scopeSegment.onSelect = { [weak self] index in
+            guard let self, let scope = AISavingsScope(rawValue: index) else { return }
+            self.onScopeChanged?(scope)
+        }
 
         periodSegment.setContentHuggingPriority(.required, for: .horizontal)
         periodSegment.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -275,7 +295,7 @@ final class AISavingsAuditCardView: NSView {
             self.onPeriodChanged?(period)
         }
 
-        let bar = NSStackView(views: [deliveryCountLabel, makeHorizontalSpacer(), periodSegment])
+        let bar = NSStackView(views: [scopeSegment, makeHorizontalSpacer(), periodSegment])
         bar.orientation = .horizontal
         bar.alignment = .centerY
         bar.spacing = 8
@@ -290,19 +310,17 @@ final class AISavingsAuditCardView: NSView {
     private func buildEmptyState() {
         emptyStateContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        let titleLabel = NSTextField(labelWithString: "当前周期暂无瘦身记录")
-        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        titleLabel.textColor = DesignTokens.label2
+        emptyTitleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        emptyTitleLabel.textColor = DesignTokens.label2
 
-        let subtitleLabel = NSTextField(labelWithString: "通过 ⌘↩ 发给 AI，或粘贴/拖图进入下方已启用 Agent 宿主后将自动记录。")
-        subtitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
-        subtitleLabel.textColor = DesignTokens.label3
-        subtitleLabel.maximumNumberOfLines = 2
-        subtitleLabel.lineBreakMode = .byWordWrapping
-        subtitleLabel.preferredMaxLayoutWidth = cardWidth
-        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        emptySubtitleLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        emptySubtitleLabel.textColor = DesignTokens.label3
+        emptySubtitleLabel.maximumNumberOfLines = 2
+        emptySubtitleLabel.lineBreakMode = .byWordWrapping
+        emptySubtitleLabel.preferredMaxLayoutWidth = cardWidth
+        emptySubtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let stack = NSStackView(views: [titleLabel, subtitleLabel])
+        let stack = NSStackView(views: [emptyTitleLabel, emptySubtitleLabel])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 4
@@ -444,11 +462,23 @@ final class AISavingsAuditCardView: NSView {
         savedCaptionLabel.textColor = DesignTokens.label2
         savedCaptionLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        deliveryCountLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        deliveryCountLabel.textColor = DesignTokens.label2
+        deliveryCountLabel.lineBreakMode = .byTruncatingTail
+        deliveryCountLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
         channelsSummaryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         channelsSummaryLabel.textColor = DesignTokens.label3
         channelsSummaryLabel.alignment = .right
         channelsSummaryLabel.lineBreakMode = .byTruncatingTail
         channelsSummaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let summaryHeaderRow = NSStackView(views: [deliveryCountLabel, makeHorizontalSpacer(), channelsSummaryLabel])
+        summaryHeaderRow.orientation = .horizontal
+        summaryHeaderRow.alignment = .centerY
+        summaryHeaderRow.spacing = 8
+        summaryHeaderRow.translatesAutoresizingMaskIntoConstraints = false
+        summaryHeaderRow.widthAnchor.constraint(equalToConstant: cardWidth).isActive = true
 
         let deliveredLegend = NSStackView(views: [deliveredDot, deliveredCaptionLabel])
         deliveredLegend.orientation = .horizontal
@@ -460,7 +490,7 @@ final class AISavingsAuditCardView: NSView {
         savedLegend.alignment = .centerY
         savedLegend.spacing = 5
 
-        let legendRow = NSStackView(views: [deliveredLegend, savedLegend, makeHorizontalSpacer(), channelsSummaryLabel])
+        let legendRow = NSStackView(views: [deliveredLegend, savedLegend, makeHorizontalSpacer()])
         legendRow.orientation = .horizontal
         legendRow.alignment = .centerY
         legendRow.spacing = 12
@@ -474,8 +504,10 @@ final class AISavingsAuditCardView: NSView {
         trackGroup.translatesAutoresizingMaskIntoConstraints = false
         trackGroup.widthAnchor.constraint(equalToConstant: cardWidth).isActive = true
 
+        activeSummaryContainer.addArrangedSubview(summaryHeaderRow)
         activeSummaryContainer.addArrangedSubview(metricsRow)
         activeSummaryContainer.addArrangedSubview(trackGroup)
+        activeSummaryContainer.setCustomSpacing(8, after: summaryHeaderRow)
     }
 
     private func buildDisclosureRow() {
@@ -571,7 +603,8 @@ final class AISavingsAuditCardView: NSView {
                 record: record,
                 width: cardWidth,
                 appIcon: icon,
-                channelBadgeText: Self.recordChannelBadgeText(for: record),
+                channelBadgeText: Self.recordChannelBadgeText(for: record, scope: currentScope),
+                detailSubtitle: Self.recordDetailSubtitle(for: record),
                 fallbackSymbol: Self.fallbackSymbolName(for: record.channel),
                 formattedTime: Self.formatTimestamp(record.timestamp)
             )
@@ -623,17 +656,30 @@ final class AISavingsAuditCardView: NSView {
         }
     }
 
-    private func updateComparisonBar(deliveredRatio: Double, hasSavedPortion: Bool, animated: Bool) {
+    private func updateComparisonBar(
+        deliveredRatio: Double,
+        hasSavedPortion: Bool,
+        isZeroVisualTokens: Bool,
+        animated: Bool
+    ) {
         let gap: CGFloat = 2.5
         let targetWidth: CGFloat
-        if hasSavedPortion {
-            let maxDelivered = max(8, cardWidth - gap - 8)
-            targetWidth = min(maxDelivered, max(8, round(cardWidth * deliveredRatio)))
+        if hasSavedPortion && isZeroVisualTokens {
+            deliveredBar.isHidden = true
             savedBar.isHidden = false
+            targetWidth = 0
+            savedBarLeadingConstraint.constant = 0
+        } else if hasSavedPortion {
+            let maxDelivered = max(8, cardWidth - gap - 8)
+            deliveredBar.isHidden = false
+            savedBar.isHidden = false
+            targetWidth = min(maxDelivered, max(8, round(cardWidth * deliveredRatio)))
             savedBarLeadingConstraint.constant = gap
         } else {
-            targetWidth = cardWidth
+            deliveredBar.isHidden = false
             savedBar.isHidden = true
+            targetWidth = cardWidth
+            savedBarLeadingConstraint.constant = 0
         }
         deliveredBarWidthConstraint.constant = targetWidth
         if animated, !DesignTokens.Motion.reduceMotion {
@@ -719,6 +765,59 @@ final class AISavingsAuditCardView: NSView {
         return spacer
     }
 
+    private static func deliveryCountText(
+        for summary: AISavingsPeriodSummary,
+        scope: AISavingsScope
+    ) -> String {
+        switch scope {
+        case .all:
+            if summary.imageDeliveryCount > 0 && summary.recordingDeliveryCount > 0 {
+                return "共 \(summary.deliveryCount) 次瘦身 · 图片 \(summary.imageDeliveryCount) · 录屏 \(summary.recordingDeliveryCount)"
+            }
+            return "共 \(summary.deliveryCount) 次瘦身投递"
+        case .image:
+            return "共 \(summary.deliveryCount) 次图片瘦身"
+        case .recording:
+            return "共 \(summary.deliveryCount) 次录屏瘦身"
+        }
+    }
+
+    private static func emptyStateCopy(for scope: AISavingsScope) -> (title: String, subtitle: String) {
+        switch scope {
+        case .all:
+            return (
+                "当前周期暂无瘦身记录",
+                "通过 ⌘↩ 发给 AI，或粘贴/拖图进入下方已启用 Agent 宿主后将自动记录。"
+            )
+        case .image:
+            return (
+                "当前周期暂无图片瘦身记录",
+                "通过 ⌘↩ 发给 AI，或粘贴/拖图进入下方已启用 Agent 宿主后将自动记录。"
+            )
+        case .recording:
+            return (
+                "当前周期暂无录屏瘦身记录",
+                "通过录屏 ⌘↩ AI 分镜，或由 Agent 经 MCP 体检/抽帧录屏后将自动记录。"
+            )
+        }
+    }
+
+    private static func tokenBaselinePrefix(for scope: AISavingsScope) -> String {
+        switch scope {
+        case .all: return "原始"
+        case .image: return "原图"
+        case .recording: return "原视频帧"
+        }
+    }
+
+    private static func bytesBaselinePrefix(for scope: AISavingsScope) -> String {
+        switch scope {
+        case .all: return "原始"
+        case .image: return "原图"
+        case .recording: return "原视频"
+        }
+    }
+
     private static func channelTitle(_ channel: AISavingsChannel) -> String {
         switch channel {
         case .direct: return "直发"
@@ -729,19 +828,62 @@ final class AISavingsAuditCardView: NSView {
         }
     }
 
-    private static func recordChannelBadgeText(for record: AISavingsRecord) -> String {
+    private static func recordChannelBadgeText(for record: AISavingsRecord, scope: AISavingsScope) -> String {
+        let note = record.detailNote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasNote = (note?.isEmpty == false)
+        let showRecordingTag = (scope == .all && record.mediaKind == .recording)
+
+        var parts: [String] = []
+        if showRecordingTag {
+            parts.append("录屏")
+        }
+
         switch record.channel {
         case .direct:
-            return record.itemCount > 1 ? "直发 · 切 \(record.itemCount) 段" : "直发"
+            parts.append(record.itemCount > 1 ? "直发 · 切 \(record.itemCount) 段" : "直发")
         case .paste:
-            return "粘贴"
+            parts.append("粘贴")
         case .drag:
-            return "拖拽"
+            parts.append("拖拽")
         case .storyboard:
-            return "分镜 · \(record.itemCount) 帧"
+            if !hasNote {
+                parts.append("分镜 · \(record.itemCount) 帧")
+            }
         case .mcp:
-            return "MCP"
+            let duplicatesHost = record.targetHostName.caseInsensitiveCompare("MCP") == .orderedSame
+            if !duplicatesHost || (!showRecordingTag && !hasNote) {
+                parts.append("MCP")
+            }
         }
+
+        if let note, !note.isEmpty {
+            parts.append(note)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func recordDetailSubtitle(for record: AISavingsRecord) -> String {
+        let bytesPart: String
+        if let orig = record.originalBytes {
+            bytesPart = "\(AISavingsFormatter.formatBytes(orig)) → \(AISavingsFormatter.formatBytes(record.optimizedBytes))"
+        } else {
+            bytesPart = "实发 \(AISavingsFormatter.formatBytes(record.optimizedBytes))"
+        }
+
+        if record.optimizedTokens == 0 {
+            if record.originalWidth > 0 && record.originalHeight > 0 {
+                return "\(record.originalWidth)×\(record.originalHeight) · 仅传文本 · \(bytesPart)"
+            }
+            return "0 视觉 tok · \(bytesPart)"
+        }
+
+        if record.optimizedWidth > 0 && record.optimizedHeight > 0 {
+            return "\(record.originalWidth)×\(record.originalHeight) → \(record.optimizedWidth)×\(record.optimizedHeight) · \(bytesPart)"
+        }
+        if record.originalWidth > 0 && record.originalHeight > 0 {
+            return "\(record.originalWidth)×\(record.originalHeight) · \(bytesPart)"
+        }
+        return bytesPart
     }
 
     private static func fallbackSymbolName(for channel: AISavingsChannel) -> String {
@@ -976,6 +1118,7 @@ private final class AuditRecordRowView: NSView {
         width: CGFloat,
         appIcon: NSImage?,
         channelBadgeText: String,
+        detailSubtitle: String,
         fallbackSymbol: String,
         formattedTime: String
     ) {
@@ -1041,14 +1184,7 @@ private final class AuditRecordRowView: NSView {
         ))
         line1Label.attributedStringValue = line1Attr
 
-        let bytesPart: String
-        if let orig = record.originalBytes {
-            bytesPart = "\(AISavingsFormatter.formatBytes(orig)) → \(AISavingsFormatter.formatBytes(record.optimizedBytes))"
-        } else {
-            bytesPart = "实发 \(AISavingsFormatter.formatBytes(record.optimizedBytes))"
-        }
-        let line2Text = "\(record.originalWidth)×\(record.originalHeight) → \(record.optimizedWidth)×\(record.optimizedHeight) · \(bytesPart)"
-        let line2Label = NSTextField(labelWithString: line2Text)
+        let line2Label = NSTextField(labelWithString: detailSubtitle)
         line2Label.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
         line2Label.textColor = DesignTokens.label2
         line2Label.lineBreakMode = .byTruncatingTail

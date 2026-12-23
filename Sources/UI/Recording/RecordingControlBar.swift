@@ -10,6 +10,32 @@ import QuartzCore
 /// - `nonactivatingPanel` + `acceptsFirstMouse`：录制中点击暂停/停止绝不抢走被录制应用的键盘焦点。
 @MainActor
 final class RecordingControlBar: NSPanel {
+    struct DisplayPickerItem: Equatable {
+        let displayID: CGDirectDisplayID
+        let name: String
+        let resolutionText: String
+        let isMain: Bool
+        let isSelected: Bool
+    }
+
+    struct DualDisplayBarState: Equatable {
+        let isAvailable: Bool
+        let isDualDisplay: Bool
+        let dualCanvasWidth: Int?
+        let dualCanvasHeight: Int?
+        let displays: [DisplayPickerItem]
+        let isSwappedOrder: Bool
+
+        static let unavailable = DualDisplayBarState(
+            isAvailable: false,
+            isDualDisplay: false,
+            dualCanvasWidth: nil,
+            dualCanvasHeight: nil,
+            displays: [],
+            isSwappedOrder: false
+        )
+    }
+
     struct Callbacks {
         var onOptionsChanged: (RecordingOptions) -> Void = { _ in }
         var onStart: () -> Void = {}
@@ -23,6 +49,9 @@ final class RecordingControlBar: NSPanel {
         var onSelectDrawColor: (LiveAnnotationColor) -> Void = { _ in }
         var onDrawUndo: () -> Void = {}
         var onDrawClear: () -> Void = {}
+        var onToggleDualDisplay: () -> Void = {}
+        var onSelectDisplayPair: ([CGDirectDisplayID]) -> Void = { _ in }
+        var onToggleSwapDualOrder: () -> Void = {}
     }
 
     private static let shadowMargin: CGFloat = 28
@@ -36,6 +65,7 @@ final class RecordingControlBar: NSPanel {
     private var options: RecordingOptions
     private var callbacks: Callbacks
     private var phase: RecordingPhase = .preparing
+    private var dualDisplayState: DualDisplayBarState = .unavailable
     private var selectionSizePoints: CGSize = .zero
     private var backingScale: CGFloat = 2
     private var userMovedManually = false
@@ -54,6 +84,8 @@ final class RecordingControlBar: NSPanel {
     // 准备态控件
     /// GIF / 视频 格式分段切换器（最左，紧凑轻玻璃胶囊）
     private var formatSegment: BarFormatSegment!
+    /// 单屏 / 双屏模式切换与多屏组合选择芯片（仅在线屏 >= 2 时显示）
+    private var displayModeButton: BarChipButton!
     private let sizeBadgeLabel = NSTextField(labelWithString: "")
     private var sizeBadgeContainer: NSView!
     private var fpsButton: BarChipButton!
@@ -177,9 +209,61 @@ final class RecordingControlBar: NSPanel {
         self.options = options
         self.callbacks = callbacks
         syncOptionButtons()
+        refreshSizeBadge(animated: false)
         // 外部改了格式时同步准备态专属控件的显隐（不重建栈，不打断格式切换动效）
         if previousFormat != options.format, case .preparing = phase {
             applyPreparingFormat(animated: false)
+        }
+    }
+
+    func updateDualDisplayState(_ state: DualDisplayBarState, animated: Bool = true) {
+        let wasDual = dualDisplayState.isDualDisplay
+        let wasAvailable = dualDisplayState.isAvailable
+        dualDisplayState = state
+
+        if !state.isAvailable {
+            displayModeButton.isHidden = true
+        } else {
+            let shouldAppearPop = !wasAvailable && displayModeButton.isHidden && animated && !DesignTokens.Motion.reduceMotion
+            displayModeButton.isHidden = false
+            if state.isDualDisplay {
+                let title = state.displays.count >= 3 ? "双屏 ▾" : "双屏"
+                displayModeButton.setTitle(title, animated: animated)
+                displayModeButton.setActive(true, animated: animated)
+            } else {
+                displayModeButton.setTitle("单屏", animated: animated)
+                displayModeButton.setActive(false, animated: animated)
+            }
+            if shouldAppearPop {
+                BarMotion.appearPop(displayModeButton)
+            }
+        }
+
+        formatSegment.setGIFDisabled(state.isDualDisplay)
+        if state.isDualDisplay && options.format != .mp4 {
+            options.format = .mp4
+            if case .preparing = phase {
+                applyPreparingFormat(animated: animated)
+            }
+        }
+
+        if wasDual != state.isDualDisplay {
+            if case .preparing = phase {
+                // 准备态无需重排整栈，由下方 relayoutToFitCurrentContent 自适应尺寸
+            } else {
+                rebuildStack(for: phase)
+            }
+        }
+
+        syncOptionButtons(animated: animated)
+        refreshSizeBadge(animated: animated)
+        if tooltipVisible {
+            hideTooltip()
+        }
+        if case .preparing = phase {
+            relayoutToFitCurrentContent(animated: animated)
+        } else if wasDual != state.isDualDisplay {
+            relayoutToFitCurrentContent(animated: animated)
         }
     }
 
@@ -194,6 +278,11 @@ final class RecordingControlBar: NSPanel {
 
     /// 尺寸徽章目标文案（格式名 + 目标像素）
     private func sizeBadgeText() -> String {
+        if dualDisplayState.isDualDisplay,
+           let w = dualDisplayState.dualCanvasWidth,
+           let h = dualDisplayState.dualCanvasHeight {
+            return "双屏 · \(w)×\(h)"
+        }
         let px = RecordingGeometry.targetPixelSize(
             regionPoints: selectionSizePoints,
             backingScale: backingScale,
@@ -250,11 +339,7 @@ final class RecordingControlBar: NSPanel {
         }
     }
 
-    func place(nearGlobalRect rect: CGRect, on screen: NSScreen) {
-        place(nearGlobalRect: rect, on: screen, animated: false)
-    }
-
-    private func place(nearGlobalRect rect: CGRect, on screen: NSScreen, animated: Bool) {
+    func place(nearGlobalRect rect: CGRect, on screen: NSScreen, animated: Bool = false) {
         let barSize = measuredBarSize()
         let visible = screen.visibleFrame
         let gap: CGFloat = 10
@@ -473,9 +558,37 @@ final class RecordingControlBar: NSPanel {
             self.relayoutToFitCurrentContent(animated: true)
             self.callbacks.onOptionsChanged(self.options)
         }
-        formatSegment.onHover = { [weak self] inside in
-            self?.handleHover(inside, target: self?.formatSegment, text: "切换录制格式")
+        formatSegment.onDisabledGIFClick = { [weak self] in
+            guard let self else { return }
+            self.handleHover(true, target: self.formatSegment, text: "双屏录制仅支持 MP4（录完可在预览窗裁剪转 GIF）")
         }
+        formatSegment.onHover = { [weak self] inside in
+            guard let self else { return }
+            let tip = self.dualDisplayState.isDualDisplay
+                ? "双屏录制仅支持 MP4（录完可在预览窗裁剪转 GIF）"
+                : "切换录制格式"
+            self.handleHover(inside, target: self.formatSegment, text: tip)
+        }
+
+        displayModeButton = BarChipButton(title: "单屏", geom: geom, fixedWidth: nil) { [weak self] in
+            self?.handleDisplayModeLeftTap()
+        }
+        displayModeButton.onRightTap = { [weak self] in
+            self?.handleDisplayModeRightTap()
+        }
+        displayModeButton.onHover = { [weak self] inside in
+            guard let self else { return }
+            let tip: String
+            if !self.dualDisplayState.isDualDisplay {
+                tip = "切换到双屏同时录制"
+            } else if self.dualDisplayState.displays.count >= 3 {
+                tip = "点击选择录制哪两块屏幕或切回单屏"
+            } else {
+                tip = "左键切回单屏，右键交换两屏顺序"
+            }
+            self.handleHover(inside, target: self.displayModeButton, text: tip)
+        }
+        displayModeButton.isHidden = true
 
         // 尺寸徽章：干净浮在玻璃上的等宽文字（无灰底块，与工具栏同脉清透）
         let badge = NSView()
@@ -891,6 +1004,7 @@ final class RecordingControlBar: NSPanel {
         switch phase {
         case .preparing:
             add(formatSegment)
+            add(displayModeButton)
             add(sizeBadgeContainer)
             add(makeSeparator())
             // MP4 专属：系统声与麦克风完全独立，可自由组合（无声 / 仅系统声 / 仅麦克风 / 两者）
@@ -930,7 +1044,7 @@ final class RecordingControlBar: NSPanel {
             let sep = makeSeparator()
 
             var actionViews: [NSView] = []
-            if options.format == .mp4 {
+            if options.format == .mp4 && !dualDisplayState.isDualDisplay {
                 actionViews.append(drawToggleButton)
                 actionViews.append(drawToolsGroup)
             }
@@ -979,7 +1093,8 @@ final class RecordingControlBar: NSPanel {
     }
 
     private func syncOptionButtons(animated: Bool = false) {
-        fpsButton.setTitle("\(options.effectiveFPS) fps", animated: animated)
+        let effectiveFPS = options.effectiveFPS(isDualDisplay: dualDisplayState.isDualDisplay)
+        fpsButton.setTitle("\(effectiveFPS) fps", animated: animated)
         fpsSlider.setFPS(options.effectiveFPS)
         fpsReadoutLabel.stringValue = "\(options.effectiveFPS) fps"
         systemAudioButton.setOn(options.captureSystemAudio, animated: animated)
@@ -997,6 +1112,13 @@ final class RecordingControlBar: NSPanel {
     }
 
     private var qualityTooltipText: String {
+        if dualDisplayState.isDualDisplay {
+            switch options.quality {
+            case .high: return "画质：高清（双屏 ≤3840px 高码率）"
+            case .standard: return "画质：标准（双屏 ≤2560px）"
+            case .compact: return "画质：轻量（双屏 ≤1920px 小体积）"
+            }
+        }
         switch options.quality {
         case .high: return "画质：高清（原画质高码率）"
         case .standard: return "画质：标准（清晰与体积平衡）"
@@ -1046,8 +1168,8 @@ final class RecordingControlBar: NSPanel {
             syncAudioBadgePhase(paused: true)
         case .recording(let elapsed):
             timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
-            setStateTag(options.format.displayName)
-            drawToggleButton.isEnabled = true
+            setStateTag(dualDisplayState.isDualDisplay ? "双屏" : options.format.displayName)
+            drawToggleButton.isEnabled = !dualDisplayState.isDualDisplay
             pauseButton.setSymbol("pause.fill", animated: true)
             pauseButton.isEnabled = true
             stopButton.isEnabled = true
@@ -1088,7 +1210,7 @@ final class RecordingControlBar: NSPanel {
             if case .recording = phase { return true }
             return false
         }()
-        let showTools = options.format == .mp4 && isRecordingActive && liveAnnotationState.isDrawingMode
+        let showTools = options.format == .mp4 && !dualDisplayState.isDualDisplay && isRecordingActive && liveAnnotationState.isDrawingMode
         drawToggleButton.setOn(showTools, animated: animated)
         for (tool, btn) in drawToolButtons {
             btn.setOn(tool == liveAnnotationState.selectedTool, animated: animated)
@@ -1141,18 +1263,97 @@ final class RecordingControlBar: NSPanel {
     }
 
     private func cycleFPS() {
-        switch options.format {
-        case .mp4:
-            options.mp4FPS = (options.mp4FPS == 60) ? 30 : 60
-        case .gif:
-            switch options.gifFPS {
-            case 10: options.gifFPS = 15
-            case 15: options.gifFPS = 24
-            default: options.gifFPS = 10
+        if dualDisplayState.isDualDisplay {
+            options.dualDisplayMP4FPS = (options.dualDisplayMP4FPS == 60) ? 30 : 60
+        } else {
+            switch options.format {
+            case .mp4:
+                options.mp4FPS = (options.mp4FPS == 60) ? 30 : 60
+            case .gif:
+                switch options.gifFPS {
+                case 10: options.gifFPS = 15
+                case 15: options.gifFPS = 24
+                default: options.gifFPS = 10
+                }
             }
         }
         syncOptionButtons(animated: true)
         callbacks.onOptionsChanged(options)
+    }
+
+    private func handleDisplayModeLeftTap() {
+        guard dualDisplayState.isAvailable else { return }
+        if !dualDisplayState.isDualDisplay {
+            callbacks.onToggleDualDisplay()
+        } else if dualDisplayState.displays.count >= 3 {
+            showDualDisplayMenu()
+        } else {
+            callbacks.onToggleDualDisplay()
+        }
+    }
+
+    private func handleDisplayModeRightTap() {
+        guard dualDisplayState.isAvailable, dualDisplayState.isDualDisplay else { return }
+        showDualDisplayMenu()
+    }
+
+    private func showDualDisplayMenu() {
+        hideTooltip()
+        let menu = NSMenu(title: "双屏录制")
+        if dualDisplayState.displays.count >= 3 {
+            for display in dualDisplayState.displays {
+                let item = NSMenuItem(
+                    title: "\(display.name)（\(display.resolutionText)）",
+                    action: #selector(handlePickDisplayMenuItem(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.state = display.isSelected ? .on : .off
+                item.representedObject = NSNumber(value: UInt32(display.displayID))
+                menu.addItem(item)
+            }
+            menu.addItem(NSMenuItem.separator())
+        }
+
+        let swapItem = NSMenuItem(
+            title: "交换两屏顺序",
+            action: #selector(handleSwapDualOrderMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        swapItem.target = self
+        swapItem.state = dualDisplayState.isSwappedOrder ? .on : .off
+        menu.addItem(swapItem)
+
+        let backToSingleItem = NSMenuItem(
+            title: "切回单屏区域录制",
+            action: #selector(handleSwitchToSingleMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        backToSingleItem.target = self
+        menu.addItem(backToSingleItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: displayModeButton)
+    }
+
+    @objc private func handlePickDisplayMenuItem(_ sender: NSMenuItem) {
+        guard let num = sender.representedObject as? NSNumber else { return }
+        let clickedID = CGDirectDisplayID(num.uint32Value)
+        let displays = dualDisplayState.displays
+        if displays.first(where: { $0.displayID == clickedID })?.isSelected == true {
+            return
+        }
+        let keptID = displays.first(where: { $0.isSelected && $0.isMain })?.displayID
+            ?? displays.first(where: { $0.isSelected })?.displayID
+        guard let keptID, keptID != clickedID else { return }
+        callbacks.onSelectDisplayPair([keptID, clickedID])
+    }
+
+    @objc private func handleSwapDualOrderMenuItem(_ sender: NSMenuItem) {
+        callbacks.onToggleSwapDualOrder()
+    }
+
+    @objc private func handleSwitchToSingleMenuItem(_ sender: NSMenuItem) {
+        callbacks.onToggleDualDisplay()
     }
 
     private func makeSeparator() -> NSView {
@@ -2121,6 +2322,7 @@ private final class BarColorDotButton: NSView {
 @MainActor
 private final class BarFormatSegment: NSView {
     var onSelect: ((RecordingFormat) -> Void)?
+    var onDisabledGIFClick: (() -> Void)?
     var onHover: ((Bool) -> Void)?
 
     private let gifIconView = NSImageView()
@@ -2130,6 +2332,7 @@ private final class BarFormatSegment: NSView {
     private let pillLayer = CALayer()
     private var tracking: NSTrackingArea?
     private var selectedFormat: RecordingFormat = .mp4
+    private var isGIFDisabled = false
     private var hasLaidOutOnce = false
     /// 胶囊尺寸上一次落位值：用于判定 layout() 是否只是宽度动画引起的重复布局
     private var lastPillSize: CGSize = .zero
@@ -2217,6 +2420,12 @@ private final class BarFormatSegment: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    func setGIFDisabled(_ disabled: Bool) {
+        guard isGIFDisabled != disabled else { return }
+        isGIFDisabled = disabled
+        refreshAppearance()
+    }
+
     func setFormat(_ format: RecordingFormat, animated: Bool = false) {
         let changed = selectedFormat != format
         selectedFormat = format
@@ -2236,6 +2445,9 @@ private final class BarFormatSegment: NSView {
         gifIconView.contentTintColor = selectsGIF ? DesignTokens.accent : DesignTokens.label2
         gifLabel.textColor = selectsGIF ? DesignTokens.label1 : DesignTokens.label2
         gifLabel.font = .systemFont(ofSize: 11.5, weight: selectsGIF ? .semibold : .medium)
+        let gifAlpha: CGFloat = isGIFDisabled ? 0.36 : 1.0
+        gifIconView.alphaValue = gifAlpha
+        gifLabel.alphaValue = gifAlpha
 
         videoIconView.contentTintColor = selectsGIF ? DesignTokens.label2 : DesignTokens.accent
         videoLabel.textColor = selectsGIF ? DesignTokens.label2 : DesignTokens.label1
@@ -2326,6 +2538,10 @@ private final class BarFormatSegment: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard !isHiddenOrHasHiddenAncestor else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if isGIFDisabled, pt.x < bounds.midX {
+            return
+        }
         TactilePress.animate(view: self, pressed: true, scale: 0.97)
     }
 
@@ -2335,6 +2551,10 @@ private final class BarFormatSegment: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         guard bounds.contains(pt) else { return }
         let next: RecordingFormat = pt.x < bounds.midX ? .gif : .mp4
+        if next == .gif && isGIFDisabled {
+            onDisabledGIFClick?()
+            return
+        }
         guard next != selectedFormat else { return }
         setFormat(next, animated: true)
         onSelect?(next)
@@ -2347,7 +2567,11 @@ private final class BarChipButton: NSView {
     private let onTap: () -> Void
     private let idleFill = NSColor.black.withAlphaComponent(0.045)
     private let hoverFill = NSColor.black.withAlphaComponent(0.085)
+    private let idleBorderColor = NSColor.black.withAlphaComponent(0.07)
+    private var isActive = false
+    private var isHovered = false
     private var tracking: NSTrackingArea?
+    var onRightTap: (() -> Void)?
     var onHover: ((Bool) -> Void)?
 
     init(title: String, geom: BarGeometry, fixedWidth: CGFloat? = nil, tabularDigits: Bool = false, onTap: @escaping () -> Void) {
@@ -2398,6 +2622,33 @@ private final class BarChipButton: NSView {
         }
     }
 
+    func setActive(_ active: Bool, animated: Bool = false) {
+        guard isActive != active else { return }
+        isActive = active
+        refreshActiveAppearance(animated: animated)
+    }
+
+    private func currentFillColor() -> NSColor {
+        if isActive {
+            return isHovered ? DesignTokens.accentHover : DesignTokens.accent
+        }
+        return isHovered ? hoverFill : idleFill
+    }
+
+    private func refreshActiveAppearance(animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill = currentFillColor()
+            let border = isActive ? DesignTokens.accent.withAlphaComponent(0.35) : idleBorderColor
+            let textColor = isActive ? DesignTokens.labelOnAccent : DesignTokens.label1
+            if animated && !DesignTokens.Motion.reduceMotion {
+                BarMotion.fade(label, duration: 0.14, key: "chip.activeText")
+            }
+            label.textColor = textColor
+            layer?.borderColor = border.cgColor
+            setFill(fill, animated: animated)
+        }
+    }
+
     /// 隐藏（含被 `detachesHiddenViews` 脱离层级）时绝不偷吃事件
     private var isEffectivelyHidden: Bool { isHiddenOrHasHiddenAncestor }
 
@@ -2423,13 +2674,19 @@ private final class BarChipButton: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         guard !isEffectivelyHidden else { return }
-        setFill(hoverFill, animated: true)
+        isHovered = true
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            setFill(currentFillColor(), animated: true)
+        }
         onHover?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
         guard !isEffectivelyHidden else { return }
-        setFill(idleFill, animated: true)
+        isHovered = false
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            setFill(currentFillColor(), animated: true)
+        }
         onHover?(false)
     }
 
@@ -2467,6 +2724,15 @@ private final class BarChipButton: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onTap()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard !isEffectivelyHidden else { return }
+        if let onRightTap {
+            onRightTap()
+        } else {
+            super.rightMouseDown(with: event)
         }
     }
 }

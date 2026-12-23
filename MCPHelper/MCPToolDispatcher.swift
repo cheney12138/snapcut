@@ -2,6 +2,7 @@
 import CoreGraphics
 import Darwin
 import Foundation
+import ImageIO
 
 /// Snapcut MCP JSON-RPC 2.0 请求调度器（全离线、零 AppKit、Strict Sendable）
 final class MCPToolDispatcher: Sendable {
@@ -95,7 +96,7 @@ final class MCPToolDispatcher: Sendable {
             case .searchVisualMemory:
                 result = try handleSearchVisualMemory(arguments)
             case .readCaptureText:
-                result = try handleReadCaptureText(arguments)
+                result = try await handleReadCaptureText(arguments)
             case .getCaptureImage:
                 result = try handleGetCaptureImage(arguments)
             case .cropCapture:
@@ -231,10 +232,45 @@ final class MCPToolDispatcher: Sendable {
 
     // MARK: - 3. read_capture_text
 
-    private func handleReadCaptureText(_ arguments: [String: MCPJSONValue]) throws -> MCPJSONValue {
+    private func handleReadCaptureText(_ arguments: [String: MCPJSONValue]) async throws -> MCPJSONValue {
         let includeAnnotations = try MCPProtocol.parseOptionalBool("include_annotations", in: arguments) ?? true
         let refreshOCR = try MCPProtocol.parseOptionalBool("refresh_ocr", in: arguments) ?? false
-        let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .image)
+        let startSec = try MCPProtocol.parseOptionalNonNegativeNumber("start_sec", in: arguments)
+        let endSec = try MCPProtocol.parseOptionalNonNegativeNumber("end_sec", in: arguments)
+        if let startSec, let endSec, endSec <= startSec {
+            throw MCPParamError.invalidValue("end_sec", "must be greater than start_sec")
+        }
+        let includeFrameTable = try MCPProtocol.parseOptionalBool("include_frame_table", in: arguments) ?? false
+
+        if let filePath = try MCPProtocol.parseOptionalLocalMediaFilePath(
+            in: arguments,
+            homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path
+        ) {
+            switch resolveLocalMediaFile(at: filePath) {
+            case .error(let message):
+                return MCPProtocol.makeTextToolResult(message, isError: true)
+            case .ready(let info):
+                if let matchedRecord = info.matchedRecord {
+                    return try await readCaptureTextResult(
+                        for: matchedRecord,
+                        explicitFilePath: info.path,
+                        includeAnnotations: includeAnnotations,
+                        refreshOCR: refreshOCR,
+                        startSec: startSec,
+                        endSec: endSec,
+                        includeFrameTable: includeFrameTable
+                    )
+                }
+                return try await readExternalMediaTextResult(
+                    for: info,
+                    startSec: startSec,
+                    endSec: endSec,
+                    includeFrameTable: includeFrameTable
+                )
+            }
+        }
+
+        let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .all)
         guard let record = resolved.record else {
             return MCPProtocol.makeTextToolResult(
                 resolved.errorMessage ?? "Capture not found",
@@ -242,22 +278,117 @@ final class MCPToolDispatcher: Sendable {
             )
         }
 
+        return try await readCaptureTextResult(
+            for: record,
+            explicitFilePath: nil,
+            includeAnnotations: includeAnnotations,
+            refreshOCR: refreshOCR,
+            startSec: startSec,
+            endSec: endSec,
+            includeFrameTable: includeFrameTable
+        )
+    }
+
+    private func readCaptureTextResult(
+        for record: HistoryRecord,
+        explicitFilePath: String?,
+        includeAnnotations: Bool,
+        refreshOCR: Bool,
+        startSec: Double?,
+        endSec: Double?,
+        includeFrameTable: Bool
+    ) async throws -> MCPJSONValue {
         let isoFormatter = ISO8601DateFormatter()
         let createdAtLocal = MCPProtocol.formatLocalISO8601(record.createdAt)
 
-        if record.isMediaRecording {
+        if record.mediaKind == .gif {
             let durationText = record.mediaDuration.map { String(format: "%.2fs", $0) } ?? "unknown"
             let eventCount = reader.loadTelemetry(for: record.id)?.events.count ?? 0
-            let lines = [
+            var lines = [
                 "capture_id: \(record.id)",
                 "created_at: \(isoFormatter.string(from: record.createdAt))",
                 "created_at_local: \(createdAtLocal)",
                 "kind: \(record.mediaKind.rawValue)",
+                "dimensions: \(record.width)x\(record.height)",
                 "duration: \(durationText)",
                 "event_count: \(eventCount)",
-                "This capture is a screen recording/GIF and has no static OCR text. Call get_recording_storyboard(id: \"\(record.id)\") to inspect its keyframes and click/hotkey timeline.",
             ]
+            if let explicitFilePath {
+                lines.insert("file_path: \(explicitFilePath)", at: 1)
+            }
+            lines.append("This capture is a GIF recording and has no static OCR text. Call get_recording_storyboard(id: \"\(record.id)\") to inspect its keyframes.")
             return MCPProtocol.makeTextToolResult(lines.joined(separator: "\n"))
+        }
+
+        if record.mediaKind == .video {
+            let resolvedMediaPath = explicitFilePath ?? record.mediaFilePath
+            guard let mediaPath = resolvedMediaPath,
+                  !mediaPath.isEmpty,
+                  FileManager.default.fileExists(atPath: mediaPath) else {
+                return MCPProtocol.makeTextToolResult(
+                    "Recording media file missing on disk for capture: \(record.id)",
+                    isError: true
+                )
+            }
+            let mediaURL = URL(fileURLWithPath: mediaPath)
+            let videoContext = try await prepareVideoContext(
+                mediaURL: mediaURL,
+                fallbackDuration: record.mediaDuration,
+                startSec: startSec,
+                endSec: endSec,
+                failureLabel: "recording: \(record.id)",
+                useExternalCache: false
+            )
+            let effectiveRange: VideoTrimRange
+            let diagnostics: RecordingMotionDiagnostics
+            switch videoContext {
+            case .error(let message):
+                return MCPProtocol.makeTextToolResult(message, isError: true)
+            case .ready(let range, let resolvedDiagnostics):
+                effectiveRange = range
+                diagnostics = resolvedDiagnostics
+            }
+
+            let telemetryEvents = reader.loadTelemetry(for: record.id)?.events ?? []
+            let summaryBody = RecordingMotionAnalyzer.renderSummaryText(
+                diagnostics: diagnostics,
+                range: effectiveRange,
+                events: telemetryEvents,
+                sourceApp: record.sourceApp,
+                captureID: record.id,
+                includeFrameTable: includeFrameTable
+            )
+            var headerLine = "capture_id: \(record.id) | created_at: \(isoFormatter.string(from: record.createdAt)) | created_at_local: \(createdAtLocal)"
+            if let explicitFilePath {
+                headerLine += " | file_path: \(explicitFilePath)"
+            }
+            let responseText = headerLine + "\n" + summaryBody
+
+            let mediaFileSizeBytes = resolveMediaFileSizeBytes(for: record, mediaPath: mediaPath)
+            let baselineTokens = RecordingMotionAnalyzer.baselineVisionTokens(
+                durationSeconds: effectiveRange.trimmedDuration,
+                pixelWidth: diagnostics.pixelWidth,
+                pixelHeight: diagnostics.pixelHeight
+            )
+            reader.appendMCPAuditRecord(
+                AISavingsRecord(
+                    channel: .mcp,
+                    targetHostName: "MCP",
+                    tier: .standard,
+                    originalWidth: diagnostics.pixelWidth,
+                    originalHeight: diagnostics.pixelHeight,
+                    optimizedWidth: 0,
+                    optimizedHeight: 0,
+                    originalBytes: mediaFileSizeBytes,
+                    optimizedBytes: responseText.utf8.count,
+                    originalTokens: baselineTokens,
+                    optimizedTokens: 0,
+                    itemCount: max(1, diagnostics.activeSegments.count),
+                    mediaKind: .recording,
+                    detailNote: includeFrameTable ? "逐帧运动表 · 0 视觉 tok" : "运动体检 · 0 视觉 tok"
+                )
+            )
+            return MCPProtocol.makeTextToolResult(responseText)
         }
 
         let needsAnnotationPayload = includeAnnotations || refreshOCR || !hasNonEmptyOCRText(record)
@@ -328,7 +459,25 @@ final class MCPToolDispatcher: Sendable {
             }
         }
 
-        return MCPProtocol.makeTextToolResult(lines.joined(separator: "\n"))
+        let responseText = lines.joined(separator: "\n")
+        reader.appendMCPAuditRecord(
+            AISavingsRecord(
+                channel: .mcp,
+                targetHostName: "MCP",
+                tier: .standard,
+                originalWidth: record.width,
+                originalHeight: record.height,
+                optimizedWidth: 0,
+                optimizedHeight: 0,
+                originalBytes: reader.fileSizeBytes(for: record, usedCleanBase: false),
+                optimizedBytes: responseText.utf8.count,
+                originalTokens: AIExportPolicy.estimateTokens(width: max(1, record.width), height: max(1, record.height)),
+                optimizedTokens: 0,
+                mediaKind: .image,
+                detailNote: "纯文本直读 · 0 视觉 tok"
+            )
+        )
+        return MCPProtocol.makeTextToolResult(responseText)
     }
 
     // MARK: - 4. get_capture_image
@@ -397,7 +546,8 @@ final class MCPToolDispatcher: Sendable {
                 originalBytes: reader.fileSizeBytes(for: record, usedCleanBase: loaded.usedCleanBase),
                 optimizedBytes: encoded.byteCount,
                 originalTokens: AIExportPolicy.estimateTokens(width: cgImage.width, height: cgImage.height),
-                optimizedTokens: encoded.estimatedTokens
+                optimizedTokens: encoded.estimatedTokens,
+                mediaKind: .image
             )
         )
 
@@ -487,7 +637,8 @@ final class MCPToolDispatcher: Sendable {
                 originalBytes: nil,
                 optimizedBytes: encoded.byteCount,
                 originalTokens: AIExportPolicy.estimateTokens(width: cropWidth, height: cropHeight),
-                optimizedTokens: encoded.estimatedTokens
+                optimizedTokens: encoded.estimatedTokens,
+                mediaKind: .image
             )
         )
 
@@ -520,8 +671,45 @@ final class MCPToolDispatcher: Sendable {
         }
 
         let rawMaxFrames = arguments["max_frames"]?.intValue ?? 6
-        let maxFrames = min(8, max(2, rawMaxFrames))
+        let maxFrames = min(16, max(2, rawMaxFrames))
         let showClicks = try MCPProtocol.parseOptionalBool("show_clicks", in: arguments) ?? true
+        let autoCrop = try MCPProtocol.parseOptionalBool("auto_crop", in: arguments) ?? false
+        let cropROI = try MCPProtocol.parseOptionalCropROI(in: arguments)
+        let samplingMode = try MCPProtocol.parseOptionalSamplingMode(in: arguments)
+
+        if let filePath = try MCPProtocol.parseOptionalLocalMediaFilePath(
+            in: arguments,
+            homeDirectoryPath: FileManager.default.homeDirectoryForCurrentUser.path
+        ) {
+            switch resolveLocalMediaFile(at: filePath) {
+            case .error(let message):
+                return MCPProtocol.makeTextToolResult(message, isError: true)
+            case .ready(let info):
+                if let matchedRecord = info.matchedRecord {
+                    return try await buildStoryboardResult(
+                        for: matchedRecord,
+                        explicitFilePath: info.path,
+                        startSec: startSec,
+                        endSec: endSec,
+                        maxFrames: maxFrames,
+                        showClicks: showClicks,
+                        autoCrop: autoCrop,
+                        cropROI: cropROI,
+                        samplingMode: samplingMode
+                    )
+                }
+                return try await buildExternalStoryboardResult(
+                    for: info,
+                    startSec: startSec,
+                    endSec: endSec,
+                    maxFrames: maxFrames,
+                    showClicks: showClicks,
+                    autoCrop: autoCrop,
+                    cropROI: cropROI,
+                    samplingMode: samplingMode
+                )
+            }
+        }
 
         let resolved = try resolveTargetRecord(arguments: arguments, defaultKind: .video)
         guard let record = resolved.record else {
@@ -530,6 +718,30 @@ final class MCPToolDispatcher: Sendable {
                 isError: true
             )
         }
+        return try await buildStoryboardResult(
+            for: record,
+            explicitFilePath: nil,
+            startSec: startSec,
+            endSec: endSec,
+            maxFrames: maxFrames,
+            showClicks: showClicks,
+            autoCrop: autoCrop,
+            cropROI: cropROI,
+            samplingMode: samplingMode
+        )
+    }
+
+    private func buildStoryboardResult(
+        for record: HistoryRecord,
+        explicitFilePath: String?,
+        startSec: Double?,
+        endSec: Double?,
+        maxFrames: Int,
+        showClicks: Bool,
+        autoCrop: Bool,
+        cropROI: NormalizedCropROI?,
+        samplingMode: StoryboardSamplingMode
+    ) async throws -> MCPJSONValue {
         let id = record.id
         guard record.mediaKind == .video || record.mediaKind == .gif else {
             return MCPProtocol.makeTextToolResult(
@@ -537,7 +749,8 @@ final class MCPToolDispatcher: Sendable {
                 isError: true
             )
         }
-        guard let mediaPath = record.mediaFilePath,
+        let resolvedMediaPath = explicitFilePath ?? record.mediaFilePath
+        guard let mediaPath = resolvedMediaPath,
               !mediaPath.isEmpty,
               FileManager.default.fileExists(atPath: mediaPath) else {
             return MCPProtocol.makeTextToolResult(
@@ -556,38 +769,23 @@ final class MCPToolDispatcher: Sendable {
                 tier: .standard
             )
         } else {
-            let asset = AVURLAsset(url: mediaURL)
-            let assetDuration = (try? await asset.load(.duration).seconds) ?? 0
-            let totalDuration: TimeInterval
-            if assetDuration.isFinite && assetDuration > 0 {
-                totalDuration = assetDuration
-            } else if let recordedDuration = record.mediaDuration, recordedDuration.isFinite, recordedDuration > 0 {
-                totalDuration = recordedDuration
-            } else {
-                totalDuration = 0
-            }
-
-            guard totalDuration > 0 else {
-                return MCPProtocol.makeTextToolResult(
-                    "Unable to determine duration for recording: \(id)",
-                    isError: true
-                )
-            }
-
-            if let startSec, startSec >= totalDuration {
-                return MCPProtocol.makeTextToolResult(
-                    String(format: "start_sec (%.2fs) exceeds recording duration (%.2fs)", startSec, totalDuration),
-                    isError: true
-                )
-            }
-
-            let resolvedStart = startSec ?? 0
-            let resolvedEnd = min(totalDuration, endSec ?? totalDuration)
-            let range = VideoTrimRange(
-                start: resolvedStart,
-                end: resolvedEnd,
-                totalDuration: totalDuration
+            let videoContext = try await prepareVideoContext(
+                mediaURL: mediaURL,
+                fallbackDuration: record.mediaDuration,
+                startSec: startSec,
+                endSec: endSec,
+                failureLabel: "recording: \(id)",
+                useExternalCache: false
             )
+            let range: VideoTrimRange
+            let diagnostics: RecordingMotionDiagnostics
+            switch videoContext {
+            case .error(let message):
+                return MCPProtocol.makeTextToolResult(message, isError: true)
+            case .ready(let resolvedRange, let resolvedDiagnostics):
+                range = resolvedRange
+                diagnostics = resolvedDiagnostics
+            }
 
             let telemetry = reader.loadTelemetry(for: id)
             output = try await VideoStoryboardGenerator.generate(
@@ -598,7 +796,11 @@ final class MCPToolDispatcher: Sendable {
                 precomputedDeltas: nil,
                 showClickMarkers: showClicks,
                 sourceApp: record.sourceApp,
-                tier: .standard
+                tier: .standard,
+                precomputedDiagnostics: diagnostics,
+                samplingMode: samplingMode,
+                autoCrop: autoCrop,
+                cropROI: cropROI
             )
         }
 
@@ -609,39 +811,17 @@ final class MCPToolDispatcher: Sendable {
             )
         }
 
-        let mediaFileSizeBytes: Int?
-        if let recordedSize = record.mediaFileSizeBytes, recordedSize > 0 {
-            mediaFileSizeBytes = Int(clamping: recordedSize)
-        } else if let attrs = try? FileManager.default.attributesOfItem(atPath: mediaPath),
-                  let sizeNum = attrs[.size] as? NSNumber,
-                  sizeNum.intValue > 0 {
-            mediaFileSizeBytes = sizeNum.intValue
-        } else {
-            mediaFileSizeBytes = nil
-        }
-
-        let frameCount = max(1, output.frames.count)
-        let frameWidth = max(1, record.width)
-        let frameHeight = max(1, record.height)
-        reader.appendMCPAuditRecord(
-            AISavingsRecord(
-                channel: .mcp,
-                targetHostName: "MCP",
-                tier: .standard,
-                originalWidth: record.width,
-                originalHeight: record.height,
-                optimizedWidth: encoded.width,
-                optimizedHeight: encoded.height,
-                originalBytes: mediaFileSizeBytes,
-                optimizedBytes: encoded.byteCount,
-                originalTokens: frameCount * AIExportPolicy.estimateTokens(width: frameWidth, height: frameHeight),
-                optimizedTokens: encoded.estimatedTokens,
-                itemCount: output.frames.count
-            )
+        let mediaFileSizeBytes = resolveMediaFileSizeBytes(for: record, mediaPath: mediaPath)
+        recordStoryboardAudit(
+            output: output,
+            encoded: encoded,
+            pixelWidth: record.width,
+            pixelHeight: record.height,
+            originalBytes: mediaFileSizeBytes
         )
 
         let localTimestampLine = "created_at_local: \(MCPProtocol.formatLocalISO8601(record.createdAt))"
-        let summaryText: String
+        var summaryText: String
         if output.timelineSummary.hasPrefix("capture_id:") {
             if output.timelineSummary.contains("created_at_local:") {
                 summaryText = output.timelineSummary
@@ -659,10 +839,465 @@ final class MCPToolDispatcher: Sendable {
             summaryText = "capture_id: \(record.id)\n" + body
         }
 
+        if let explicitFilePath, !summaryText.contains("file_path:") {
+            if let newlineIdx = summaryText.firstIndex(of: "\n") {
+                summaryText.insert(contentsOf: "\nfile_path: \(explicitFilePath)", at: newlineIdx)
+            } else {
+                summaryText += "\nfile_path: \(explicitFilePath)"
+            }
+        }
+
+        if record.mediaKind == .video {
+            summaryText += "\n" + formatMotionDiagnosticsLine(output: output, samplingMode: samplingMode)
+        }
+
         return MCPProtocol.makeImageAndTextToolResult(
             base64Data: encoded.base64,
             mimeType: encoded.mimeType,
             summaryText: summaryText
+        )
+    }
+
+    private func buildExternalStoryboardResult(
+        for info: LocalMediaFileInfo,
+        startSec: Double?,
+        endSec: Double?,
+        maxFrames: Int,
+        showClicks: Bool,
+        autoCrop: Bool,
+        cropROI: NormalizedCropROI?,
+        samplingMode: StoryboardSamplingMode
+    ) async throws -> MCPJSONValue {
+        let output: StoryboardOutput
+        let originalPixelWidth: Int
+        let originalPixelHeight: Int
+
+        if info.mediaKind == .gif {
+            let gifMeta = inspectGIFMetadata(at: info.url)
+            output = try await VideoStoryboardGenerator.generateGIFStoryboard(
+                sourceURL: info.url,
+                maxFrames: maxFrames,
+                sourceApp: nil,
+                tier: .standard
+            )
+            originalPixelWidth = max(1, gifMeta?.width ?? output.layout.cellImageWidth)
+            originalPixelHeight = max(1, gifMeta?.height ?? output.layout.cellImageHeight)
+        } else {
+            let videoContext = try await prepareVideoContext(
+                mediaURL: info.url,
+                fallbackDuration: nil,
+                startSec: startSec,
+                endSec: endSec,
+                failureLabel: "media file: \(info.path)",
+                useExternalCache: true
+            )
+            let range: VideoTrimRange
+            let diagnostics: RecordingMotionDiagnostics
+            switch videoContext {
+            case .error(let message):
+                return MCPProtocol.makeTextToolResult(message, isError: true)
+            case .ready(let resolvedRange, let resolvedDiagnostics):
+                range = resolvedRange
+                diagnostics = resolvedDiagnostics
+            }
+
+            output = try await VideoStoryboardGenerator.generate(
+                sourceURL: info.url,
+                range: range,
+                maxFrames: maxFrames,
+                events: [],
+                precomputedDeltas: nil,
+                showClickMarkers: showClicks,
+                sourceApp: nil,
+                tier: .standard,
+                precomputedDiagnostics: diagnostics,
+                samplingMode: samplingMode,
+                autoCrop: autoCrop,
+                cropROI: cropROI
+            )
+            originalPixelWidth = max(1, diagnostics.pixelWidth)
+            originalPixelHeight = max(1, diagnostics.pixelHeight)
+        }
+
+        guard let encoded = reader.optimizeForMCP(output.image, tier: .standard) else {
+            return MCPProtocol.makeTextToolResult(
+                "Failed to encode storyboard image for file: \(info.path)",
+                isError: true
+            )
+        }
+
+        recordStoryboardAudit(
+            output: output,
+            encoded: encoded,
+            pixelWidth: originalPixelWidth,
+            pixelHeight: originalPixelHeight,
+            originalBytes: Int(clamping: info.fileSizeBytes)
+        )
+
+        var headerLines: [String] = ["file_path: \(info.path)"]
+        if let modDate = info.modifiedAt {
+            headerLines.append("modified_at_local: \(MCPProtocol.formatLocalISO8601(modDate))")
+        }
+        headerLines.append(output.timelineSummary)
+        var summaryText = headerLines.joined(separator: "\n")
+
+        if info.mediaKind == .video {
+            summaryText += "\n" + formatMotionDiagnosticsLine(output: output, samplingMode: samplingMode)
+        }
+
+        return MCPProtocol.makeImageAndTextToolResult(
+            base64Data: encoded.base64,
+            mimeType: encoded.mimeType,
+            summaryText: summaryText
+        )
+    }
+
+    private func readExternalMediaTextResult(
+        for info: LocalMediaFileInfo,
+        startSec: Double?,
+        endSec: Double?,
+        includeFrameTable: Bool
+    ) async throws -> MCPJSONValue {
+        let isoFormatter = ISO8601DateFormatter()
+
+        if info.mediaKind == .gif {
+            guard let gifMeta = inspectGIFMetadata(at: info.url) else {
+                return MCPProtocol.makeTextToolResult(
+                    "Unable to read GIF file: \(info.path)",
+                    isError: true
+                )
+            }
+            let escapedPath = info.path.replacingOccurrences(of: "\"", with: "\\\"")
+            var lines: [String] = [
+                "file_path: \(info.path)",
+                "source: external_local_file",
+            ]
+            if let modDate = info.modifiedAt {
+                lines.append("modified_at: \(isoFormatter.string(from: modDate))")
+                lines.append("modified_at_local: \(MCPProtocol.formatLocalISO8601(modDate))")
+            }
+            lines.append("file_size_bytes: \(info.fileSizeBytes)")
+            lines.append("kind: gif")
+            lines.append("dimensions: \(gifMeta.width)x\(gifMeta.height)")
+            lines.append("frame_count: \(gifMeta.frameCount)")
+            lines.append(String(format: "duration: %.2fs", gifMeta.duration))
+            lines.append("This local GIF file has no static OCR text. Call get_recording_storyboard(file_path: \"\(escapedPath)\") to inspect its keyframes.")
+            return MCPProtocol.makeTextToolResult(lines.joined(separator: "\n"))
+        }
+
+        let videoContext = try await prepareVideoContext(
+            mediaURL: info.url,
+            fallbackDuration: nil,
+            startSec: startSec,
+            endSec: endSec,
+            failureLabel: "media file: \(info.path)",
+            useExternalCache: true
+        )
+        let effectiveRange: VideoTrimRange
+        let diagnostics: RecordingMotionDiagnostics
+        switch videoContext {
+        case .error(let message):
+            return MCPProtocol.makeTextToolResult(message, isError: true)
+        case .ready(let range, let resolvedDiagnostics):
+            effectiveRange = range
+            diagnostics = resolvedDiagnostics
+        }
+
+        let escapedPath = info.path.replacingOccurrences(of: "\"", with: "\\\"")
+        let rawSummary = RecordingMotionAnalyzer.renderSummaryText(
+            diagnostics: diagnostics,
+            range: effectiveRange,
+            events: [],
+            sourceApp: nil,
+            captureID: nil,
+            includeFrameTable: includeFrameTable
+        )
+        let summaryBody = rawSummary.replacingOccurrences(
+            of: "get_recording_storyboard(id=\"latest\", ",
+            with: "get_recording_storyboard(file_path=\"\(escapedPath)\", "
+        )
+
+        var headerParts: [String] = [
+            "file_path: \(info.path)",
+            "source: external_local_file",
+        ]
+        if let modDate = info.modifiedAt {
+            headerParts.append("modified_at: \(isoFormatter.string(from: modDate))")
+            headerParts.append("modified_at_local: \(MCPProtocol.formatLocalISO8601(modDate))")
+        }
+        headerParts.append("file_size_bytes: \(info.fileSizeBytes)")
+        let responseText = headerParts.joined(separator: " | ") + "\n" + summaryBody
+
+        let baselineTokens = RecordingMotionAnalyzer.baselineVisionTokens(
+            durationSeconds: effectiveRange.trimmedDuration,
+            pixelWidth: diagnostics.pixelWidth,
+            pixelHeight: diagnostics.pixelHeight
+        )
+        reader.appendMCPAuditRecord(
+            AISavingsRecord(
+                channel: .mcp,
+                targetHostName: "MCP",
+                tier: .standard,
+                originalWidth: diagnostics.pixelWidth,
+                originalHeight: diagnostics.pixelHeight,
+                optimizedWidth: 0,
+                optimizedHeight: 0,
+                originalBytes: Int(clamping: info.fileSizeBytes),
+                optimizedBytes: responseText.utf8.count,
+                originalTokens: baselineTokens,
+                optimizedTokens: 0,
+                itemCount: max(1, diagnostics.activeSegments.count),
+                mediaKind: .recording,
+                detailNote: includeFrameTable ? "逐帧运动表 · 0 视觉 tok" : "运动体检 · 0 视觉 tok"
+            )
+        )
+        return MCPProtocol.makeTextToolResult(responseText)
+    }
+
+    private func recordStoryboardAudit(
+        output: StoryboardOutput,
+        encoded: EncodedMCPImage,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        originalBytes: Int?
+    ) {
+        let frameCount = max(1, output.frames.count)
+        let frameWidth = max(1, pixelWidth)
+        let frameHeight = max(1, pixelHeight)
+        let detailNote = output.appliedCropROI != nil ? "\(frameCount) 帧分镜 · 局部放大" : "\(frameCount) 帧分镜"
+        reader.appendMCPAuditRecord(
+            AISavingsRecord(
+                channel: .mcp,
+                targetHostName: "MCP",
+                tier: .standard,
+                originalWidth: pixelWidth,
+                originalHeight: pixelHeight,
+                optimizedWidth: encoded.width,
+                optimizedHeight: encoded.height,
+                originalBytes: originalBytes,
+                optimizedBytes: encoded.byteCount,
+                originalTokens: frameCount * AIExportPolicy.estimateTokens(width: frameWidth, height: frameHeight),
+                optimizedTokens: encoded.estimatedTokens,
+                itemCount: output.frames.count,
+                mediaKind: .recording,
+                detailNote: detailNote
+            )
+        )
+    }
+
+    private func formatMotionDiagnosticsLine(
+        output: StoryboardOutput,
+        samplingMode: StoryboardSamplingMode
+    ) -> String {
+        var diagParts: [String] = ["sampling_mode=\(samplingMode.rawValue)"]
+        if let diag = output.diagnostics {
+            diagParts.append("active_segments=\(diag.activeSegments.count)")
+            diagParts.append("hitches=\(diag.hitches.count)")
+            if let bbox = diag.activeBBox {
+                diagParts.append(String(format: "active_bbox=(%.2f,%.2f,%.2f,%.2f)", bbox.x, bbox.y, bbox.width, bbox.height))
+            } else {
+                diagParts.append("active_bbox=none")
+            }
+        }
+        if let roi = output.appliedCropROI {
+            diagParts.append(String(format: "applied_crop_roi=(%.2f,%.2f,%.2f,%.2f)", roi.x, roi.y, roi.width, roi.height))
+        } else {
+            diagParts.append("applied_crop_roi=none")
+        }
+        return "motion_diagnostics: " + diagParts.joined(separator: " | ")
+    }
+
+    private static let maxLocalMediaFileBytes: Int64 = 524_288_000
+
+    private struct LocalMediaFileInfo: Sendable {
+        let path: String
+        let url: URL
+        let mediaKind: HistoryMediaKind
+        let fileSizeBytes: Int64
+        let modifiedAt: Date?
+        let matchedRecord: HistoryRecord?
+    }
+
+    private enum LocalMediaResolution {
+        case ready(LocalMediaFileInfo)
+        case error(String)
+    }
+
+    private enum VideoContextOutcome {
+        case ready(VideoTrimRange, RecordingMotionDiagnostics)
+        case error(String)
+    }
+
+    private func resolveLocalMediaFile(at filePath: String) -> LocalMediaResolution {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: filePath, isDirectory: &isDirectory) else {
+            return .error("Media file not found at path: \(filePath)")
+        }
+        if isDirectory.boolValue {
+            return .error("Expected a media file, but path is a directory: \(filePath)")
+        }
+
+        let fileURL = URL(fileURLWithPath: filePath)
+        let resolvedPath = fileURL.resolvingSymlinksInPath().path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath) else {
+            return .error("Unable to read metadata for media file: \(filePath)")
+        }
+        if let fileType = attrs[.type] as? FileAttributeType, fileType != .typeRegular {
+            return .error("Media path is not a regular file: \(filePath)")
+        }
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 0 else {
+            return .error("Media file is empty: \(filePath)")
+        }
+        guard fileSize <= Self.maxLocalMediaFileBytes else {
+            return .error("Media file exceeds maximum allowed size of 500 MB (\(fileSize) bytes): \(filePath)")
+        }
+
+        let modifiedAt = (attrs[.modificationDate] as? Date) ?? (attrs[.creationDate] as? Date)
+        let ext = fileURL.pathExtension.lowercased()
+        let mediaKind: HistoryMediaKind = (ext == "gif") ? .gif : .video
+        let matchedRecord = reader.findRecord(matchingMediaFilePath: filePath)
+
+        return .ready(LocalMediaFileInfo(
+            path: filePath,
+            url: fileURL,
+            mediaKind: mediaKind,
+            fileSizeBytes: fileSize,
+            modifiedAt: modifiedAt,
+            matchedRecord: matchedRecord
+        ))
+    }
+
+    private func prepareVideoContext(
+        mediaURL: URL,
+        fallbackDuration: TimeInterval?,
+        startSec: Double?,
+        endSec: Double?,
+        failureLabel: String,
+        useExternalCache: Bool
+    ) async throws -> VideoContextOutcome {
+        let totalDuration = await resolveVideoDuration(fallbackDuration: fallbackDuration, mediaURL: mediaURL)
+        guard totalDuration > 0 else {
+            return .error("Unable to determine duration for \(failureLabel)")
+        }
+        if let startSec, startSec >= totalDuration {
+            return .error(
+                String(format: "start_sec (%.2fs) exceeds recording duration (%.2fs)", startSec, totalDuration)
+            )
+        }
+
+        let resolvedStart = startSec ?? 0
+        let resolvedEnd = min(totalDuration, endSec ?? totalDuration)
+        let effectiveRange = VideoTrimRange(
+            start: resolvedStart,
+            end: resolvedEnd,
+            totalDuration: totalDuration
+        )
+        let hasCustomWindow = (startSec != nil && startSec! > 0.05)
+            || (endSec != nil && endSec! < totalDuration - 0.05)
+        let diagnostics = try await resolveMotionDiagnostics(
+            for: mediaURL,
+            range: effectiveRange,
+            totalDuration: totalDuration,
+            hasCustomWindow: hasCustomWindow,
+            useExternalCache: useExternalCache
+        )
+        return .ready(effectiveRange, diagnostics)
+    }
+
+    private func inspectGIFMetadata(
+        at url: URL
+    ) -> (width: Int, height: Int, frameCount: Int, duration: TimeInterval)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+        let frameCount = CGImageSourceGetCount(source)
+        guard frameCount > 0 else {
+            return nil
+        }
+
+        var width = 0
+        var height = 0
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any] {
+            width = (props[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue ?? 0
+            height = (props[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue ?? 0
+        }
+        if (width <= 0 || height <= 0),
+           let firstImage = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            width = firstImage.width
+            height = firstImage.height
+        }
+        guard width > 0, height > 0 else {
+            return nil
+        }
+
+        var totalDuration: TimeInterval = 0
+        for index in 0..<frameCount {
+            totalDuration += Self.gifFrameDelay(source: source, index: index)
+        }
+        return (width, height, frameCount, totalDuration)
+    }
+
+    private static func gifFrameDelay(source: CGImageSource, index: Int) -> TimeInterval {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any],
+              let gifDict = properties[kCGImagePropertyGIFDictionary as String] as? [String: Any] else {
+            return 0.1
+        }
+        if let unclamped = (gifDict[kCGImagePropertyGIFUnclampedDelayTime as String] as? NSNumber)?.doubleValue,
+           unclamped.isFinite,
+           unclamped >= 0.02 {
+            return unclamped
+        }
+        if let clamped = (gifDict[kCGImagePropertyGIFDelayTime as String] as? NSNumber)?.doubleValue,
+           clamped.isFinite,
+           clamped >= 0.02 {
+            return clamped
+        }
+        return 0.1
+    }
+
+    private func resolveVideoDuration(fallbackDuration: TimeInterval?, mediaURL: URL) async -> TimeInterval {
+        let asset = AVURLAsset(url: mediaURL)
+        let assetDuration = (try? await asset.load(.duration).seconds) ?? 0
+        if assetDuration.isFinite && assetDuration > 0 {
+            return assetDuration
+        }
+        if let recordedDuration = fallbackDuration, recordedDuration.isFinite, recordedDuration > 0 {
+            return recordedDuration
+        }
+        return 0
+    }
+
+    private func resolveMediaFileSizeBytes(for record: HistoryRecord, mediaPath: String) -> Int? {
+        if let recordedSize = record.mediaFileSizeBytes, recordedSize > 0 {
+            return Int(clamping: recordedSize)
+        }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: mediaPath),
+           let sizeNum = attrs[.size] as? NSNumber,
+           sizeNum.intValue > 0 {
+            return sizeNum.intValue
+        }
+        return nil
+    }
+
+    private func resolveMotionDiagnostics(
+        for mediaURL: URL,
+        range: VideoTrimRange,
+        totalDuration: TimeInterval,
+        hasCustomWindow: Bool,
+        useExternalCache: Bool
+    ) async throws -> RecordingMotionDiagnostics {
+        if totalDuration <= 20.0 || !hasCustomWindow {
+            if let cached = reader.loadCachedMotionDiagnostics(for: mediaURL, isExternal: useExternalCache) {
+                return cached
+            }
+            let computed = try await VideoStoryboardGenerator.analyzeMotionDiagnostics(sourceURL: mediaURL)
+            reader.saveCachedMotionDiagnostics(computed, for: mediaURL, isExternal: useExternalCache)
+            return computed
+        }
+        return try await VideoStoryboardGenerator.analyzeMotionDiagnostics(
+            sourceURL: mediaURL,
+            range: range
         )
     }
 

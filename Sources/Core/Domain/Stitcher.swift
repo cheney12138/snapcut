@@ -43,6 +43,8 @@ enum Stitcher {
         var signatureSamples: Int = 64
         /// 运动估计选项
         var estimatorOptions: TileMotionEstimator.Options = TileMotionEstimator.Options()
+        /// 是否允许首帧异常（如淡入/瞬态帧）在未滚动前由后续稳定帧自动重置基线（流式场景可开启）
+        var allowInitialRebaseline: Bool = false
     }
 
     /// 增量会话单帧推送结论
@@ -114,6 +116,9 @@ enum Stitcher {
         private let maxKeyframes = 12
         /// 是否发生过向下扩展（Append）：为 true 时向上越界必须由顶锚点高置信度确认才放行 Prepend
         private var hasAppendedDownward = false
+        /// 仅首帧阶段用于异常首帧自愈的待定基线帧
+        private var pendingRebaselineFrame: TileMotionEstimator.PreparedFrame?
+        private var pendingRebaselineImage: CGImage?
         /// 最近一次 `push` 的诊断信息（供实时日志排查）
         private(set) var lastEstimate: TileMotionEstimator.Estimate?
         private(set) var lastPrepMs: Int = 0
@@ -129,6 +134,10 @@ enum Stitcher {
         @discardableResult
         func push(_ frame: CGImage) -> PushStatus {
             pushedCount += 1
+            return pushFrame(frame, canRebaseline: true)
+        }
+
+        private func pushFrame(_ frame: CGImage, canRebaseline: Bool) -> PushStatus {
             lastEstimate = nil
             lastPrepMs = 0
             lastEstMs = 0
@@ -138,26 +147,11 @@ enum Stitcher {
                 guard frame.width > 8, frame.height > options.minOverlap,
                       let prepared = TileMotionEstimator.PreparedFrame(
                           cgImage: frame, downsample: options.estimatorOptions.downsample),
-                      let initialRGBA = prepared.rgbaBand(yStart: 0, height: prepared.height) else {
+                      replaceFirstFrame(with: prepared, image: frame) else {
                     lastPrepMs = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
                     return .skipped
                 }
                 lastPrepMs = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
-                canvasWidth = prepared.width
-                canvasHeight = prepared.height
-                viewportHeight = prepared.height
-                viewportPosition = 0
-                maxViewportPosition = 0
-                contributingFrameCount = 1
-                firstFrameImage = frame
-                canvasPixels = Data(capacity: initialRGBA.count * 3)
-                canvasPixels.append(initialRGBA)
-                referenceFrame = prepared
-                keyframes = [KeyframeAnchor(offsetY: 0, frame: prepared)]
-                hasAppendedDownward = false
-                seams = [SeamInfo(
-                    frameIndex: 0, overlapRows: 0,
-                    contributedRows: prepared.height, offsetY: 0)]
                 return .firstFrame
             }
 
@@ -175,6 +169,8 @@ enum Stitcher {
             // C memcmp 精确静止快判（始终对比最近原始帧，8MB < 0.4ms）+ 采样近静止快判
             if rawRef.height == cur.height && (rawRef.fullGray == cur.fullGray || Self.fastFramesIdentical(ref: rawRef, cur: cur)) {
                 lastEstMs = Int((DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000)
+                pendingRebaselineFrame = nil
+                pendingRebaselineImage = nil
                 return .staticFrame
             }
 
@@ -183,6 +179,8 @@ enum Stitcher {
             if let hit = matchCapturedKeyframe(cur: cur) {
                 referenceFrame = cur
                 lastEstMs = Int((DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000)
+                pendingRebaselineFrame = nil
+                pendingRebaselineImage = nil
                 if abs(viewportPosition - hit.offsetY) <= 2 {
                     return .staticFrame
                 }
@@ -195,13 +193,15 @@ enum Stitcher {
             guard let rawEstimate = TileMotionEstimator.estimateShift(
                 ref: rawRef, cur: cur, options: options.estimatorOptions) else {
                 lastEstMs = Int((DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000)
-                return .skipped
+                return canRebaseline ? handlePreScrollSkip(cur: cur, frame: frame) : .skipped
             }
             lastEstimate = rawEstimate
 
             switch rawEstimate.outcome {
             case .noMotion:
                 lastEstMs = Int((DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000)
+                pendingRebaselineFrame = nil
+                pendingRebaselineImage = nil
                 return .staticFrame
             case .indeterminate:
                 // 兜底重定位：高速扇屏/跳帧后恰好落回已采关键帧附近时直接锚回已拼区域
@@ -210,19 +210,23 @@ enum Stitcher {
                 if let anchored {
                     referenceFrame = cur
                     viewportPosition = anchored
+                    pendingRebaselineFrame = nil
+                    pendingRebaselineImage = nil
                     return .contained(positionY: anchored, totalHeight: canvasHeight)
                 }
-                return .skipped
+                return canRebaseline ? handlePreScrollSkip(cur: cur, frame: frame) : .skipped
             case .motion(let dy):
                 guard dy != 0 else {
                     lastEstMs = Int((DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000)
+                    pendingRebaselineFrame = nil
+                    pendingRebaselineImage = nil
                     return .staticFrame
                 }
                 let minH = min(rawRef.height, cur.height)
                 let overlap = minH - abs(dy)
                 guard overlap >= options.minOverlap else {
                     lastEstMs = Int((DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000)
-                    return .skipped
+                    return canRebaseline ? handlePreScrollSkip(cur: cur, frame: frame) : .skipped
                 }
 
                 let curH = cur.height
@@ -263,6 +267,8 @@ enum Stitcher {
                     recordKeyframe(offsetY: candidate, frame: cur)
                     hasAppendedDownward = true
                     contributingFrameCount += 1
+                    pendingRebaselineFrame = nil
+                    pendingRebaselineImage = nil
 
                     let seamOverlap = curH - growth
                     seams.append(SeamInfo(
@@ -276,6 +282,8 @@ enum Stitcher {
                     // 在已合成画布范围内回弹/回滚（Contained）：不破坏画布，靠关键帧档案保持零漂移
                     viewportPosition = candidate
                     referenceFrame = cur
+                    pendingRebaselineFrame = nil
+                    pendingRebaselineImage = nil
                     return .contained(positionY: candidate, totalHeight: canvasHeight)
                 } else {
                     // 向上超出画布顶部（Prepend）
@@ -301,6 +309,8 @@ enum Stitcher {
                     shiftKeyframes(deltaY: growth)
                     recordKeyframe(offsetY: 0, frame: cur)
                     contributingFrameCount += 1
+                    pendingRebaselineFrame = nil
+                    pendingRebaselineImage = nil
 
                     seams = seams.map { seam in
                         SeamInfo(
@@ -318,6 +328,63 @@ enum Stitcher {
                     ), at: 0)
                     return .prepended(growthRows: growth, totalHeight: canvasHeight)
                 }
+            }
+        }
+
+        private func replaceFirstFrame(with prepared: TileMotionEstimator.PreparedFrame, image: CGImage) -> Bool {
+            guard prepared.width > 8, prepared.height > options.minOverlap,
+                  let initialRGBA = prepared.rgbaBand(yStart: 0, height: prepared.height) else {
+                return false
+            }
+            canvasWidth = prepared.width
+            canvasHeight = prepared.height
+            viewportHeight = prepared.height
+            viewportPosition = 0
+            maxViewportPosition = 0
+            contributingFrameCount = 1
+            firstFrameImage = image
+            canvasPixels = Data(capacity: initialRGBA.count * 3)
+            canvasPixels.append(initialRGBA)
+            referenceFrame = prepared
+            keyframes = [KeyframeAnchor(offsetY: 0, frame: prepared)]
+            hasAppendedDownward = false
+            seams = [SeamInfo(
+                frameIndex: 0, overlapRows: 0,
+                contributedRows: prepared.height, offsetY: 0)]
+            pendingRebaselineFrame = nil
+            pendingRebaselineImage = nil
+            return true
+        }
+
+        private func handlePreScrollSkip(
+            cur: TileMotionEstimator.PreparedFrame,
+            frame: CGImage
+        ) -> PushStatus {
+            guard options.allowInitialRebaseline, contributingFrameCount == 1 else {
+                return .skipped
+            }
+            if let pending = pendingRebaselineFrame, let pendingImg = pendingRebaselineImage {
+                if pending.height == cur.height
+                    && (pending.fullGray == cur.fullGray || Self.fastFramesIdentical(ref: pending, cur: cur)) {
+                    return replaceFirstFrame(with: cur, image: frame) ? .firstFrame : .skipped
+                }
+                if let est = TileMotionEstimator.estimateShift(
+                    ref: pending, cur: cur, options: options.estimatorOptions),
+                   case .motion(let dy) = est.outcome,
+                   dy != 0,
+                   min(pending.height, cur.height) - abs(dy) >= options.minOverlap {
+                    if replaceFirstFrame(with: pending, image: pendingImg) {
+                        return pushFrame(frame, canRebaseline: false)
+                    }
+                    return .skipped
+                }
+                pendingRebaselineFrame = cur
+                pendingRebaselineImage = frame
+                return .skipped
+            } else {
+                pendingRebaselineFrame = cur
+                pendingRebaselineImage = frame
+                return .skipped
             }
         }
 
@@ -453,8 +520,8 @@ enum Stitcher {
             let rawImage = referenceFrame?.cgImage
             let topKF = keyframes.first(where: { $0.offsetY == 0 })
 
-            // 1) 顶边界核验（同一 prepared frame 直接跳过，不做冗余计算）
-            if pos < curH / 2, let topKF, topKF.frame.cgImage !== rawImage,
+            // 1) 顶边界核验（同一 prepared frame 直接跳过，平滑向下滚动远离顶部时不做冗余计算）
+            if (pos < viewportPosition || pos < 0), pos < curH / 2, let topKF, topKF.frame.cgImage !== rawImage,
                let estimate = TileMotionEstimator.estimateShift(
                    ref: topKF.frame, cur: cur, options: options.estimatorOptions) {
                 topEst = estimate

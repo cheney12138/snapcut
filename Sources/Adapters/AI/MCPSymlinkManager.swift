@@ -167,6 +167,7 @@ enum MCPSymlinkManager {
 
         let standardizedHelper = URL(fileURLWithPath: helperPath).standardizedFileURL.path
         let stablePath = stableSymlinkPath
+        let homeURL = fm.homeDirectoryForCurrentUser
 
         switch inspectSymlink() {
         case .occupiedByRegularFile:
@@ -176,7 +177,6 @@ enum MCPSymlinkManager {
                 _ = try? ensureStableSymlink()
             }
         case .missing:
-            let homeURL = fm.homeDirectoryForCurrentUser
             let standardizedStable = URL(fileURLWithPath: stablePath).standardizedFileURL.path
             let referencedByClient = MCPClientKind.allCases.contains { client in
                 let configURL = homeURL.appendingPathComponent(client.relativeConfigPath)
@@ -198,6 +198,22 @@ enum MCPSymlinkManager {
             }
             if referencedByClient {
                 _ = try? ensureStableSymlink()
+            }
+        }
+
+        for client in MCPClientKind.allCases {
+            let configURL = homeURL.appendingPathComponent(client.relativeConfigPath)
+            guard let contents = try? String(contentsOf: configURL, encoding: .utf8) else {
+                continue
+            }
+            let status = MCPClientConfigurator.inspectStatus(
+                client: client,
+                fileContents: contents,
+                expectedStablePath: stablePath,
+                commandFileExists: { fm.fileExists(atPath: $0) }
+            )
+            if case .configured = status {
+                syncCompanionSkill(for: client)
             }
         }
     }
@@ -268,6 +284,7 @@ enum MCPSymlinkManager {
         try Data(updated.utf8).write(to: configURL, options: .atomic)
 
         Log.event(.app, "mcp.client.configured", ["client": client.id])
+        syncCompanionSkill(for: client)
         return stablePath
     }
 
@@ -275,7 +292,10 @@ enum MCPSymlinkManager {
     static func remove(client: MCPClientKind) throws {
         let fm = FileManager.default
         let configURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(client.relativeConfigPath)
-        guard fm.fileExists(atPath: configURL.path) else { return }
+        guard fm.fileExists(atPath: configURL.path) else {
+            removeCompanionSkillIfManaged(for: client)
+            return
+        }
 
         let existing = try String(contentsOf: configURL, encoding: .utf8)
         let updated = try MCPClientConfigurator.removeSnapcutConfig(
@@ -290,5 +310,71 @@ enum MCPSymlinkManager {
         try Data(updated.utf8).write(to: configURL, options: .atomic)
 
         Log.event(.app, "mcp.client.removed", ["client": client.id])
+        removeCompanionSkillIfManaged(for: client)
+    }
+
+    @discardableResult
+    static func syncCompanionSkill(for client: MCPClientKind) -> Bool {
+        let fm = FileManager.default
+        let skillURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(client.relativeSkillPath)
+        let hasExistingFile = fm.fileExists(atPath: skillURL.path)
+
+        let existing: String?
+        if hasExistingFile {
+            guard let decoded = try? String(contentsOf: skillURL, encoding: .utf8) else {
+                Log.event(.app, "mcp.skill.skipped_unreadable", ["client": client.id])
+                return false
+            }
+            existing = decoded
+        } else {
+            existing = nil
+        }
+
+        guard MCPClientConfigurator.shouldWriteManagedSkill(existingContents: existing) else {
+            Log.event(.app, "mcp.skill.skipped_custom", ["client": client.id])
+            return false
+        }
+
+        let targetMarkdown = MCPClientConfigurator.companionSkillMarkdown
+        if existing == targetMarkdown {
+            return true
+        }
+
+        do {
+            try fm.createDirectory(at: skillURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(targetMarkdown.utf8).write(to: skillURL, options: .atomic)
+            Log.event(.app, "mcp.skill.synced", ["client": client.id])
+            return true
+        } catch {
+            Log.event(.app, "mcp.skill.sync_failed", [
+                "client": client.id,
+                "error": error.localizedDescription,
+            ])
+            return false
+        }
+    }
+
+    static func removeCompanionSkillIfManaged(for client: MCPClientKind) {
+        let fm = FileManager.default
+        let skillURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(client.relativeSkillPath)
+        guard fm.fileExists(atPath: skillURL.path),
+              let existing = try? String(contentsOf: skillURL, encoding: .utf8),
+              MCPClientConfigurator.shouldRemoveManagedSkill(existingContents: existing) else {
+            return
+        }
+
+        do {
+            try fm.removeItem(at: skillURL)
+            let skillDirURL = skillURL.deletingLastPathComponent()
+            if let contents = try? fm.contentsOfDirectory(atPath: skillDirURL.path), contents.isEmpty {
+                try? fm.removeItem(at: skillDirURL)
+            }
+            Log.event(.app, "mcp.skill.removed", ["client": client.id])
+        } catch {
+            Log.event(.app, "mcp.skill.remove_failed", [
+                "client": client.id,
+                "error": error.localizedDescription,
+            ])
+        }
     }
 }

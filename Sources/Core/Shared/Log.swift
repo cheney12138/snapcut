@@ -25,6 +25,15 @@ enum Log {
         logger(category).info("evt=\(evt, privacy: .public) \(suffix, privacy: .public)")
     }
 
+    /// 关键事件打点（notice/default 级，macOS Unified Log 会持久化落盘，不会 3 分钟被内存环冲掉）
+    static func notice(_ category: LogCategory, _ evt: String, _ fields: [String: String] = [:]) {
+        let suffix = fields
+            .map { "\($0.key)=\($0.value)" }
+            .sorted()
+            .joined(separator: " ")
+        logger(category).notice("evt=\(evt, privacy: .public) \(suffix, privacy: .public)")
+    }
+
     /// 错误事件（error 级）
     static func error(_ category: LogCategory, _ evt: String, _ fields: [String: String] = [:]) {
         let suffix = fields

@@ -17,11 +17,13 @@ SRC_FILES=(
     Sources/Core/Domain/OrthogonalTableGridAnalyzer.swift
     Sources/Core/Domain/RGBAColor.swift
     Sources/Core/Domain/RecordingModel.swift
+    Sources/Core/Domain/MultiDisplayRecordingModel.swift
     Sources/Core/Domain/SensitiveTextDetector.swift
     Sources/Core/Domain/SmartSelectionModel.swift
     Sources/Core/Domain/StructuredOCR.swift
     Sources/Core/Domain/AIExportPolicy.swift
     Sources/Core/Domain/AgentHostModel.swift
+    Sources/Core/Domain/RecordingMotionDiagnostics.swift
     Sources/Core/Domain/RecordingTimelineModel.swift
     Sources/Core/Ports/Ports.swift
     Sources/Core/Shared/Log.swift

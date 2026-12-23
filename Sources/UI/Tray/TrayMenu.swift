@@ -1,23 +1,1212 @@
 import AppKit
+import Combine
 import SwiftUI
 
-/// MenuBarExtra 快捷面板内容（`.menuBarExtraStyle(.window)`，遵循 DesignTokens 规范；
-/// NSMenu 版本保留在 StatusItemController，服务 ⌥⌘H 光标兜底菜单，两处动作语义保持一致）
+/// MenuBarExtra 快捷面板入口（保留 SwiftUI MenuBarExtra 状态栏图标承载能力，
+/// 但将实际内容迁移至自主托管的透明 `TrayPopoverPanel`，使液态玻璃底框、双层光学投影
+/// 与 SwiftUI 菜单内容作为同一 GPU 刚体单层同步缩放展开，彻底消除 macOS 26 原生
+/// `MenuBarExtraWindow` 窗框层与内容层分离入场的穿帮；NSMenu 兜底版保留在 StatusItemController）
 @MainActor
 struct TrayMenuContent: View {
     @Environment(\.dismiss) private var dismiss
 
-    /// 权限门禁与运行态镜像（UserDefaults 响应式桥）
-    @AppStorage("app.perm.granted") private var permissionGranted: Bool = false
-    @AppStorage("app.recording.active") private var isRecordingActive: Bool = false
-    @AppStorage("app.clipboard.hasImage") private var hasClipboardImage: Bool = false
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .background(TrayMenuTriggerBridge { dismiss() })
+    }
+}
 
-    /// 每次弹窗打开时从协调器实时刷新，彻底避免旧快照不同步
-    @State private var currentSettings: AppSettings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
-    @State private var colorHistory: [ColorHistoryEntry] = ColorHistoryStore.entries()
-    @State private var colorCopyFormat: ColorCopyFormat = ColorCopyFormat.persisted
-    @State private var hostingWindow: NSWindow?
-    @State private var isClosingPopover: Bool = false
+// MARK: - 舞台与动效度量
+
+private enum TrayMotionMetrics {
+    static let cardWidth: CGFloat = 300
+    static let topGap: CGFloat = 10
+    static let screenMargin: CGFloat = 10
+    static let cornerRadius: CGFloat = 14
+    static let stageInsets = NSEdgeInsets(top: 10, left: 18, bottom: 26, right: 18)
+
+    static let entranceScale: CGFloat = 0.92
+    static let entranceLiftY: CGFloat = 6
+    static let exitScale: CGFloat = 0.95
+    static let exitLiftY: CGFloat = 5
+
+    static let springMass: CGFloat = 1.0
+    static let springStiffness: CGFloat = 440
+    static let springDamping: CGFloat = 39
+    static let entranceFadeDuration: CFTimeInterval = 0.14
+    static let exitTransformDuration: CFTimeInterval = 0.11
+    static let exitFadeDuration: CFTimeInterval = 0.11
+}
+
+// MARK: - MenuBarExtra 隐形触发桥（首击与自愈兜底）
+
+private struct TrayMenuTriggerBridge: NSViewRepresentable {
+    let onDismissHost: @MainActor () -> Void
+
+    @MainActor
+    final class Coordinator {
+        var onDismissHost: @MainActor () -> Void
+        private weak var observedWindow: NSWindow?
+        nonisolated(unsafe) private var visibilityObservation: NSKeyValueObservation?
+        private var lastVisibleState: Bool = false
+
+        init(onDismissHost: @escaping @MainActor () -> Void) {
+            self.onDismissHost = onDismissHost
+        }
+
+        deinit {
+            visibilityObservation?.invalidate()
+        }
+
+        func attach(to window: NSWindow) {
+            configureInvisibleHost(window)
+            TrayPopoverController.shared.installStatusBarHookIfNeeded()
+            guard observedWindow !== window else { return }
+
+            visibilityObservation?.invalidate()
+            observedWindow = window
+            lastVisibleState = false
+
+            visibilityObservation = window.observe(\.isVisible, options: [.initial, .new]) { [weak self] win, _ in
+                MainActor.assumeIsolated {
+                    self?.handleHostVisibilityChanged(win)
+                }
+            }
+        }
+
+        private func configureInvisibleHost(_ window: NSWindow) {
+            window.alphaValue = 0
+            window.hasShadow = false
+            window.ignoresMouseEvents = true
+            window.animationBehavior = .none
+            window.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        }
+
+        private func handleHostVisibilityChanged(_ window: NSWindow) {
+            let visible = window.isVisible
+            guard visible != lastVisibleState else { return }
+            lastVisibleState = visible
+
+            guard visible else { return }
+
+            // 同步置零透明度并移出屏幕；先异步彻底关闭 MenuBarExtra 宿主并挂接直连 Hook，
+            // 再呈现自管 TrayPopoverPanel，杜绝 5bfa 延迟 orderFront/orderOut 与 5bfb 互相踩踏。
+            configureInvisibleHost(window)
+
+            let dismissHost = onDismissHost
+            DispatchQueue.main.async { [weak self, weak window] in
+                MainActor.assumeIsolated {
+                    if let window {
+                        self?.configureInvisibleHost(window)
+                    }
+                    dismissHost()
+                    if let window, window.isVisible {
+                        window.orderOut(nil)
+                    }
+                    TrayPopoverController.shared.handleBridgeTriggerIfNeeded()
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onDismissHost: onDismissHost)
+    }
+
+    func makeNSView(context: Context) -> NSView {
+        let view = TriggerBridgeProbeView()
+        view.onWindowResolved = { [weak coordinator = context.coordinator] window in
+            coordinator?.attach(to: window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.onDismissHost = onDismissHost
+        if let window = nsView.window {
+            context.coordinator.attach(to: window)
+        }
+    }
+}
+
+@MainActor
+private final class TriggerBridgeProbeView: NSView {
+    var onWindowResolved: ((NSWindow) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            onWindowResolved?(window)
+        }
+    }
+}
+
+// MARK: - 响应式状态 ViewModel
+
+@MainActor
+final class TrayMenuViewModel: ObservableObject {
+    @Published var permissionGranted: Bool = false
+    @Published var isRecordingActive: Bool = false
+    @Published var hasClipboardImage: Bool = false
+    @Published var currentSettings: AppSettings = AppSettings.defaultSettings
+    @Published var colorHistory: [ColorHistoryEntry] = []
+    @Published var colorCopyFormat: ColorCopyFormat = .hex
+
+    init() {
+        refreshLiveState()
+    }
+
+    /// 同步从协调器与持久化存储刷新运行态；返回 true 表示影响面板高度的区块发生增减
+    @discardableResult
+    func refreshLiveState() -> Bool {
+        var layoutChanged = false
+
+        let latestSettings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+        if currentSettings != latestSettings {
+            if currentSettings.textClipboardEnabled != latestSettings.textClipboardEnabled {
+                layoutChanged = true
+            }
+            currentSettings = latestSettings
+        }
+
+        let liveClip: Bool
+        if AppCoordinatorShared.coordinator != nil {
+            liveClip = ClipboardImageReader.hasImageInPasteboard()
+        } else if UserDefaults.standard.object(forKey: "app.clipboard.hasImage") != nil {
+            liveClip = UserDefaults.standard.bool(forKey: "app.clipboard.hasImage")
+        } else {
+            liveClip = ClipboardImageReader.hasImageInPasteboard()
+        }
+        if hasClipboardImage != liveClip {
+            hasClipboardImage = liveClip
+            layoutChanged = true
+        }
+
+        let granted = AppCoordinatorShared.deps?.permission.isGranted()
+            ?? UserDefaults.standard.bool(forKey: "app.perm.granted")
+        if permissionGranted != granted {
+            permissionGranted = granted
+            layoutChanged = true
+        }
+
+        let active = AppCoordinatorShared.coordinator?.isRecordingActive
+            ?? UserDefaults.standard.bool(forKey: "app.recording.active")
+        if isRecordingActive != active {
+            isRecordingActive = active
+            layoutChanged = true
+        }
+
+        let liveColors = ColorHistoryStore.entries()
+        if colorHistory != liveColors {
+            if colorHistory.isEmpty != liveColors.isEmpty {
+                layoutChanged = true
+            }
+            colorHistory = liveColors
+        }
+
+        let persistedFormat = ColorCopyFormat.persisted
+        if colorCopyFormat != persistedFormat {
+            colorCopyFormat = persistedFormat
+        }
+
+        return layoutChanged
+    }
+}
+
+// MARK: - 自主托管透明面板与统一单层控制器
+
+/// 类名包含 `TrayPopover` 供 SettingsWindowController / OverlayController 识别托盘浮窗身份
+@MainActor
+private final class TrayPopoverPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(
+            contentRect: .zero,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        becomesKeyOnlyIfNeeded = false
+        autorecalculatesKeyViewLoop = false
+        initialFirstResponder = nil
+        hidesOnDeactivate = false
+        isMovableByWindowBackground = false
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        animationBehavior = .none
+        isReleasedWhenClosed = false
+        level = .popUpMenu
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+    }
+}
+
+@MainActor
+private final class TrayPopoverOuterView: NSView {
+    weak var stageContainer: NSView?
+    weak var cardClipView: NSView?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let stageContainer, let cardClipView else { return super.hitTest(point) }
+        let localInStage = stageContainer.convert(point, from: superview)
+        return cardClipView.frame.contains(localInStage) ? super.hitTest(point) : nil
+    }
+}
+
+/// 纯 GPU 半透明卡片底板与顶缘 1pt 镜面高光（无 CABackdropLayer，100% 跟随 stageLayer 刚体缩放与淡入淡出）
+@MainActor
+private final class TrayCardSurfaceView: NSView {
+    private let specularLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+
+        specularLayer.zPosition = 10
+        specularLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        specularLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        specularLayer.locations = [0, 0.12, 0.88, 1]
+        layer?.addSublayer(specularLayer)
+
+        refreshAppearanceColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("TrayCardSurfaceView 只走代码创建") }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let yPos = isFlipped ? 0.5 : max(0, bounds.height - 1.5)
+        specularLayer.frame = CGRect(x: 0, y: yPos, width: bounds.width, height: 1)
+        CATransaction.commit()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceColors()
+    }
+
+    func refreshAppearanceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.isDark
+            layer?.backgroundColor = DesignTokens.trayPopoverFill.cgColor
+            let hiAlpha = isDark ? DesignTokens.Inset.hiAlpha.0 : DesignTokens.Inset.hiAlpha.1
+            specularLayer.colors = [
+                NSColor.white.withAlphaComponent(0).cgColor,
+                NSColor.white.withAlphaComponent(hiAlpha).cgColor,
+                NSColor.white.withAlphaComponent(hiAlpha).cgColor,
+                NSColor.white.withAlphaComponent(0).cgColor,
+            ]
+        }
+    }
+}
+
+/// 顶层非裁切描边层：在 cardClipView 之外绘制 0.5pt `.continuous` 描边，避免四角圆弧处被半裁
+@MainActor
+private final class TrayBorderOverlayView: NSView {
+    private let cornerRadius: CGFloat
+    private let strokeLayer = CAShapeLayer()
+
+    init(cornerRadius: CGFloat) {
+        self.cornerRadius = cornerRadius
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = false
+
+        strokeLayer.fillColor = nil
+        strokeLayer.lineWidth = 0.5
+        layer?.addSublayer(strokeLayer)
+
+        refreshAppearanceColors()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("TrayBorderOverlayView 只走代码创建") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        refreshGeometry()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceColors()
+    }
+
+    func refreshGeometry() {
+        guard bounds.width > 2, bounds.height > 2 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        strokeLayer.frame = bounds
+        strokeLayer.path = DesignTokens.Mat.continuousRoundedPath(in: bounds, cornerRadius: cornerRadius)
+        CATransaction.commit()
+    }
+
+    func refreshAppearanceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            strokeLayer.strokeColor = DesignTokens.stroke.cgColor
+        }
+    }
+}
+
+@MainActor
+final class TrayPopoverController: NSObject {
+    static let shared = TrayPopoverController()
+
+    private enum AnimKey {
+        static let transform = "tray.stage.transform"
+        static let opacity = "tray.stage.opacity"
+    }
+
+    private let viewModel = TrayMenuViewModel()
+    private var panel: TrayPopoverPanel?
+    private var outerView: TrayPopoverOuterView?
+    private var stageContainer: NSView?
+    private var outerShadowView: OuterShadowView?
+    private var cardClipView: NSView?
+    private var surfaceView: TrayCardSurfaceView?
+    private var borderOverlayView: TrayBorderOverlayView?
+    private var hostingView: NSHostingView<TrayPopoverBodyView>?
+
+    private var isPresented: Bool = false
+    private var isClosing: Bool = false
+    private var isHandlingTrigger: Bool = false
+    private var startupHookScheduled: Bool = false
+    private var animationGeneration: Int = 0
+    private var currentCardHeight: CGFloat = 0
+    private var currentCardX: CGFloat = 0
+    private var currentCardY: CGFloat = 0
+    private var currentLocalAnchorX: CGFloat = TrayMotionMetrics.cardWidth * 0.5
+    private var lastAnchorGlobalX: CGFloat?
+    private weak var lastAnchorScreen: NSScreen?
+    private weak var highlightedStatusBarButton: NSStatusBarButton?
+
+    nonisolated(unsafe) private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var localEventMonitor: Any?
+    nonisolated(unsafe) private var spaceObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var appActivateObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var colorHistoryObserver: NSObjectProtocol?
+
+    private override init() {
+        super.init()
+    }
+
+    deinit {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+        }
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+        }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+        }
+        if let appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivateObserver)
+        }
+        if let colorHistoryObserver {
+            NotificationCenter.default.removeObserver(colorHistoryObserver)
+        }
+    }
+
+    /// 启动后有限次延迟探测（无常驻轮询定时器），确保首击前即挂接 NSStatusBarButton
+    func scheduleStartupStatusBarHook() {
+        guard !startupHookScheduled else { return }
+        startupHookScheduled = true
+
+        installStatusBarHookIfNeeded()
+        guard !hasHookedStatusBarButton() else { return }
+
+        for delay in [0.3, 0.8, 1.5] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.hasHookedStatusBarButton() else { return }
+                    self.installStatusBarHookIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func hasHookedStatusBarButton() -> Bool {
+        let selector = #selector(handleStatusBarButtonClick(_:))
+        return statusBarWindows().contains { window in
+            guard let contentView = window.contentView,
+                  let button = findStatusBarButton(in: contentView) else { return false }
+            return button.target === self && button.action == selector
+        }
+    }
+
+    /// 将 MenuBarExtra 创建的 StatusBarWindow 内 NSStatusBarButton 直接挂接到自管控制器，
+    /// 绕过 SwiftUI MenuBarExtraWindow 二次点击开关状态失步与 orderFront 竞态。
+    func installStatusBarHookIfNeeded() {
+        var newlyHooked = 0
+        for window in statusBarWindows() {
+            guard let contentView = window.contentView,
+                  let button = findStatusBarButton(in: contentView) else { continue }
+            let selector = #selector(handleStatusBarButtonClick(_:))
+            if button.target !== self || button.action != selector {
+                button.target = self
+                button.action = selector
+                button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+                newlyHooked += 1
+            }
+        }
+        if newlyHooked > 0 {
+            Log.notice(.tray, "tray.hook.installed", ["buttons": "\(newlyHooked)"])
+        }
+    }
+
+    @objc private func handleStatusBarButtonClick(_ sender: Any?) {
+        guard !isHandlingTrigger else { return }
+        isHandlingTrigger = true
+        defer { isHandlingTrigger = false }
+
+        let senderButton = sender as? NSStatusBarButton
+        Log.notice(.tray, "tray.trigger", [
+            "source": "button",
+            "wasPresented": "\(isPresented)",
+            "isClosing": "\(isClosing)",
+        ])
+        if isPresented && !isClosing {
+            dismiss(animated: true, reason: "toggle")
+        } else {
+            present(preferredButton: senderButton)
+        }
+    }
+
+    func handleBridgeTriggerIfNeeded() {
+        guard !isHandlingTrigger else { return }
+        isHandlingTrigger = true
+        defer { isHandlingTrigger = false }
+
+        installStatusBarHookIfNeeded()
+        guard !isPresented, !isClosing else { return }
+        Log.notice(.tray, "tray.trigger", [
+            "source": "bridge",
+            "wasPresented": "\(isPresented)",
+            "isClosing": "\(isClosing)",
+        ])
+        present(preferredButton: nil)
+    }
+
+    func present(preferredButton: NSStatusBarButton? = nil) {
+        installStatusBarHookIfNeeded()
+        ensurePanelBuilt()
+        guard let panel,
+              let outerView,
+              let stageContainer,
+              let outerShadowView,
+              let cardClipView,
+              let surfaceView,
+              let borderOverlayView,
+              let hostingView else { return }
+
+        animationGeneration &+= 1
+        let generation = animationGeneration
+        isClosing = false
+        isPresented = true
+
+        viewModel.refreshLiveState()
+        hostingView.rootView = makeBodyView()
+        hostingView.invalidateIntrinsicContentSize()
+
+        let insets = TrayMotionMetrics.stageInsets
+        let cardWidth = TrayMotionMetrics.cardWidth
+        hostingView.frame = CGRect(x: 0, y: 0, width: cardWidth, height: max(120, hostingView.frame.height))
+        hostingView.layoutSubtreeIfNeeded()
+        let cardHeight = ceil(max(120, hostingView.fittingSize.height))
+
+        let anchor = resolveAnchorGeometry()
+        syncStatusBarHighlight(true, preferredButton: preferredButton ?? anchor.button)
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.animationGeneration == generation, self.isPresented, !self.isClosing else { return }
+                self.syncStatusBarHighlight(true, preferredButton: self.highlightedStatusBarButton ?? anchor.button)
+            }
+        }
+        let visible = anchor.screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let minCardX = visible.minX + TrayMotionMetrics.screenMargin
+        let maxCardX = visible.maxX - cardWidth - TrayMotionMetrics.screenMargin
+        let rawCardX = (anchor.anchorX - cardWidth * 0.5).rounded()
+        let cardX = maxCardX >= minCardX ? min(max(rawCardX, minCardX), maxCardX) : minCardX
+        let cardY = (visible.maxY - TrayMotionMetrics.topGap - cardHeight).rounded()
+        let localAnchorX = min(max(anchor.anchorX - cardX, 44), cardWidth - 44)
+
+        currentCardX = cardX
+        currentCardY = cardY
+        currentCardHeight = cardHeight
+        currentLocalAnchorX = localAnchorX
+        lastAnchorGlobalX = anchor.anchorX
+        lastAnchorScreen = anchor.screen
+
+        let panelOrigin = CGPoint(x: cardX - insets.left, y: cardY - insets.bottom)
+        let panelSize = CGSize(
+            width: cardWidth + insets.left + insets.right,
+            height: cardHeight + insets.top + insets.bottom
+        )
+
+        panel.alphaValue = 1
+        panel.setFrame(CGRect(origin: panelOrigin, size: panelSize), display: false)
+        outerView.frame = CGRect(origin: .zero, size: panelSize)
+        stageContainer.frame = outerView.bounds
+        outerShadowView.frame = stageContainer.bounds
+        cardClipView.frame = CGRect(x: insets.left, y: insets.bottom, width: cardWidth, height: cardHeight)
+        surfaceView.frame = cardClipView.bounds
+        hostingView.frame = cardClipView.bounds
+        borderOverlayView.frame = cardClipView.frame
+
+        surfaceView.refreshAppearanceColors()
+        borderOverlayView.refreshAppearanceColors()
+        outerShadowView.refreshGeometry()
+        borderOverlayView.refreshGeometry()
+        hostingView.layoutSubtreeIfNeeded()
+        outerView.layoutSubtreeIfNeeded()
+
+        installMonitorsIfNeeded()
+
+        guard let stageLayer = stageContainer.layer else {
+            panel.displayIfNeeded()
+            panel.orderFrontRegardless()
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(nil)
+            Log.notice(.tray, "tray.present", [
+                "granted": "\(viewModel.permissionGranted)",
+                "height": "\(Int(cardHeight))",
+                "anchorX": "\(Int(anchor.anchorX))",
+            ])
+            return
+        }
+
+        let currentTransform = stageLayer.presentation()?.transform ?? stageLayer.transform
+        let currentOpacity = stageLayer.presentation()?.opacity ?? stageLayer.opacity
+        let wasMidTransition = panel.isVisible && (currentOpacity < 0.99 || !CATransform3DEqualToTransform(currentTransform, CATransform3DIdentity))
+
+        let pivotX = insets.left + localAnchorX
+        let pivotY = insets.bottom + cardHeight
+        let startTransform = wasMidTransition
+            ? currentTransform
+            : makePivotTransform(
+                in: stageLayer,
+                pivotX: pivotX,
+                pivotY: pivotY,
+                scale: TrayMotionMetrics.entranceScale,
+                translateY: TrayMotionMetrics.entranceLiftY
+            )
+        let startOpacity: Float = wasMidTransition ? currentOpacity : 0
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        stageLayer.allowsGroupOpacity = true
+        stageLayer.removeAnimation(forKey: AnimKey.transform)
+        stageLayer.removeAnimation(forKey: AnimKey.opacity)
+        stageLayer.transform = CATransform3DIdentity
+        stageLayer.opacity = 1
+        panel.displayIfNeeded()
+        CATransaction.commit()
+
+        if !DesignTokens.Motion.reduceMotion {
+            CATransaction.begin()
+            let spring = CASpringAnimation(keyPath: "transform")
+            spring.fromValue = NSValue(caTransform3D: startTransform)
+            spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+            spring.mass = TrayMotionMetrics.springMass
+            spring.stiffness = TrayMotionMetrics.springStiffness
+            spring.damping = TrayMotionMetrics.springDamping
+            spring.initialVelocity = 0
+            spring.duration = spring.settlingDuration
+            spring.fillMode = .backwards
+
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = NSNumber(value: startOpacity)
+            fade.toValue = NSNumber(value: 1.0)
+            fade.duration = TrayMotionMetrics.entranceFadeDuration
+            fade.timingFunction = DesignTokens.Motion.easeOutStrong
+            fade.fillMode = .backwards
+
+            stageLayer.add(spring, forKey: AnimKey.transform)
+            stageLayer.add(fade, forKey: AnimKey.opacity)
+            CATransaction.commit()
+        }
+
+        CATransaction.flush()
+        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(nil)
+
+        Log.notice(.tray, "tray.present", [
+            "granted": "\(viewModel.permissionGranted)",
+            "height": "\(Int(cardHeight))",
+            "anchorX": "\(Int(anchor.anchorX))",
+        ])
+    }
+
+    func dismiss(animated: Bool, reason: String = "unspecified") {
+        removeMonitors()
+        syncStatusBarHighlight(false, preferredButton: nil)
+
+        guard let panel else {
+            isPresented = false
+            isClosing = false
+            return
+        }
+
+        if !animated {
+            animationGeneration &+= 1
+            isClosing = false
+            isPresented = false
+            if let stageLayer = stageContainer?.layer {
+                stageLayer.removeAnimation(forKey: AnimKey.transform)
+                stageLayer.removeAnimation(forKey: AnimKey.opacity)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                stageLayer.transform = CATransform3DIdentity
+                stageLayer.opacity = 1
+                CATransaction.commit()
+            }
+            panel.orderOut(nil)
+            panel.alphaValue = 1
+            Log.notice(.tray, "tray.dismiss", ["reason": reason, "animated": "false"])
+            return
+        }
+
+        guard isPresented || panel.isVisible else {
+            isPresented = false
+            isClosing = false
+            return
+        }
+        guard !isClosing else { return }
+
+        isClosing = true
+        isPresented = false
+        animationGeneration &+= 1
+        let generation = animationGeneration
+
+        Log.notice(.tray, "tray.dismiss", ["reason": reason, "animated": "true"])
+
+        guard let stageLayer = stageContainer?.layer else {
+            isClosing = false
+            panel.orderOut(nil)
+            panel.alphaValue = 1
+            return
+        }
+
+        let currentTransform = stageLayer.presentation()?.transform ?? stageLayer.transform
+        let currentOpacity = stageLayer.presentation()?.opacity ?? stageLayer.opacity
+        stageLayer.removeAnimation(forKey: AnimKey.transform)
+        stageLayer.removeAnimation(forKey: AnimKey.opacity)
+
+        let reduceMotion = DesignTokens.Motion.reduceMotion
+        if reduceMotion {
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.finishAnimatedDismiss(generation: generation)
+                }
+            }
+            CATransaction.setDisableActions(true)
+            stageLayer.opacity = 0
+            let fadeOut = CABasicAnimation(keyPath: "opacity")
+            fadeOut.fromValue = NSNumber(value: currentOpacity)
+            fadeOut.toValue = NSNumber(value: 0.0)
+            fadeOut.duration = 0.08
+            fadeOut.timingFunction = DesignTokens.Motion.easeOutStrong
+            stageLayer.add(fadeOut, forKey: AnimKey.opacity)
+            CATransaction.commit()
+            return
+        }
+
+        let insets = TrayMotionMetrics.stageInsets
+        let pivotX = insets.left + currentLocalAnchorX
+        let pivotY = insets.bottom + currentCardHeight
+        let endTransform = makePivotTransform(
+            in: stageLayer,
+            pivotX: pivotX,
+            pivotY: pivotY,
+            scale: TrayMotionMetrics.exitScale,
+            translateY: TrayMotionMetrics.exitLiftY
+        )
+
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            MainActor.assumeIsolated {
+                self?.finishAnimatedDismiss(generation: generation)
+            }
+        }
+        CATransaction.setDisableActions(true)
+        stageLayer.allowsGroupOpacity = true
+        stageLayer.transform = endTransform
+        stageLayer.opacity = 0
+
+        let scaleOut = CABasicAnimation(keyPath: "transform")
+        scaleOut.fromValue = NSValue(caTransform3D: currentTransform)
+        scaleOut.toValue = NSValue(caTransform3D: endTransform)
+        scaleOut.duration = TrayMotionMetrics.exitTransformDuration
+        scaleOut.timingFunction = DesignTokens.Motion.easeOutStrong
+
+        let fadeOut = CABasicAnimation(keyPath: "opacity")
+        fadeOut.fromValue = NSNumber(value: currentOpacity)
+        fadeOut.toValue = NSNumber(value: 0.0)
+        fadeOut.duration = TrayMotionMetrics.exitFadeDuration
+        fadeOut.timingFunction = DesignTokens.Motion.easeOutStrong
+
+        stageLayer.add(scaleOut, forKey: AnimKey.transform)
+        stageLayer.add(fadeOut, forKey: AnimKey.opacity)
+        CATransaction.commit()
+    }
+
+    private func finishAnimatedDismiss(generation: Int) {
+        guard animationGeneration == generation else { return }
+        isClosing = false
+        isPresented = false
+        panel?.orderOut(nil)
+        panel?.alphaValue = 1
+        if let stageLayer = stageContainer?.layer {
+            stageLayer.removeAnimation(forKey: AnimKey.transform)
+            stageLayer.removeAnimation(forKey: AnimKey.opacity)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            stageLayer.transform = CATransform3DIdentity
+            stageLayer.opacity = 1
+            CATransaction.commit()
+        }
+        removeMonitors()
+    }
+
+    func relayoutPreservingTopEdge() {
+        guard isPresented, !isClosing else { return }
+        if stageContainer?.layer?.animation(forKey: AnimKey.transform) != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.relayoutPreservingTopEdge()
+                }
+            }
+            return
+        }
+        applyRelayoutPreservingTopEdge()
+        // SwiftUI @Published 更新有时延后到下一个 runloop 周期才反映到 fittingSize，补做一次幂等对齐
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.stageContainer?.layer?.animation(forKey: AnimKey.transform) == nil else { return }
+                self.applyRelayoutPreservingTopEdge()
+            }
+        }
+    }
+
+    private func applyRelayoutPreservingTopEdge() {
+        guard isPresented,
+              !isClosing,
+              let panel,
+              panel.isVisible,
+              let outerView,
+              let stageContainer,
+              let outerShadowView,
+              let cardClipView,
+              let surfaceView,
+              let borderOverlayView,
+              let hostingView else { return }
+
+        let insets = TrayMotionMetrics.stageInsets
+        let cardWidth = TrayMotionMetrics.cardWidth
+        hostingView.invalidateIntrinsicContentSize()
+        hostingView.frame.size.width = cardWidth
+        hostingView.layoutSubtreeIfNeeded()
+        let newCardHeight = ceil(max(120, hostingView.fittingSize.height))
+        guard abs(newCardHeight - currentCardHeight) > 0.5 else { return }
+
+        let currentCardTopY = currentCardY + currentCardHeight
+        let newCardY = (currentCardTopY - newCardHeight).rounded()
+
+        currentCardHeight = newCardHeight
+        currentCardY = newCardY
+
+        let panelOrigin = CGPoint(x: currentCardX - insets.left, y: newCardY - insets.bottom)
+        let panelSize = CGSize(
+            width: cardWidth + insets.left + insets.right,
+            height: newCardHeight + insets.top + insets.bottom
+        )
+
+        panel.setFrame(CGRect(origin: panelOrigin, size: panelSize), display: true)
+        outerView.frame = CGRect(origin: .zero, size: panelSize)
+        stageContainer.frame = outerView.bounds
+        outerShadowView.frame = stageContainer.bounds
+        cardClipView.frame = CGRect(x: insets.left, y: insets.bottom, width: cardWidth, height: newCardHeight)
+        surfaceView.frame = cardClipView.bounds
+        hostingView.frame = cardClipView.bounds
+        borderOverlayView.frame = cardClipView.frame
+        outerShadowView.refreshGeometry()
+        borderOverlayView.refreshGeometry()
+        hostingView.layoutSubtreeIfNeeded()
+    }
+
+    func runCaptureAction(_ action: @escaping @MainActor () -> Void) {
+        dismiss(animated: true, reason: "captureAction")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.135) {
+            MainActor.assumeIsolated {
+                action()
+            }
+        }
+    }
+
+    func runImmediateAction(_ action: @escaping @MainActor () -> Void) {
+        dismiss(animated: false, reason: "immediateAction")
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                action()
+            }
+        }
+    }
+
+    // MARK: - 面板构建与定位
+
+    private func ensurePanelBuilt() {
+        guard panel == nil else { return }
+
+        let panel = TrayPopoverPanel()
+        let outer = TrayPopoverOuterView(frame: .zero)
+        outer.wantsLayer = true
+
+        let stage = NSView(frame: .zero)
+        stage.wantsLayer = true
+        stage.layer?.masksToBounds = false
+        stage.layer?.allowsGroupOpacity = true
+        stage.autoresizingMask = [.width, .height]
+
+        let shadow = OuterShadowView(
+            spec: .popover,
+            insets: TrayMotionMetrics.stageInsets,
+            cornerRadius: TrayMotionMetrics.cornerRadius
+        )
+        shadow.autoresizingMask = [.width, .height]
+
+        let clip = NSView(frame: .zero)
+        clip.wantsLayer = true
+        clip.layer?.cornerRadius = TrayMotionMetrics.cornerRadius
+        clip.layer?.cornerCurve = .continuous
+        clip.layer?.masksToBounds = true
+
+        let surface = TrayCardSurfaceView(frame: .zero)
+        surface.autoresizingMask = [.width, .height]
+
+        let hosting = NSHostingView(rootView: makeBodyView())
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.autoresizingMask = [.width, .height]
+
+        let borderOverlay = TrayBorderOverlayView(cornerRadius: TrayMotionMetrics.cornerRadius)
+
+        clip.addSubview(surface)
+        clip.addSubview(hosting)
+        stage.addSubview(shadow)
+        stage.addSubview(clip)
+        stage.addSubview(borderOverlay)
+        outer.addSubview(stage)
+        outer.stageContainer = stage
+        outer.cardClipView = clip
+
+        panel.contentView = outer
+
+        self.panel = panel
+        self.outerView = outer
+        self.stageContainer = stage
+        self.outerShadowView = shadow
+        self.cardClipView = clip
+        self.surfaceView = surface
+        self.borderOverlayView = borderOverlay
+        self.hostingView = hosting
+    }
+
+    private func makeBodyView() -> TrayPopoverBodyView {
+        TrayPopoverBodyView(
+            viewModel: viewModel,
+            onCloseAnimated: { [weak self] in
+                self?.dismiss(animated: true, reason: "bodyClose")
+            },
+            onDismissImmediate: { [weak self] in
+                self?.dismiss(animated: false, reason: "bodyAction")
+            },
+            onRunCapture: { [weak self] action in
+                self?.runCaptureAction(action)
+            },
+            onClearColors: { [weak self] in
+                self?.relayoutPreservingTopEdge()
+            }
+        )
+    }
+
+    private func statusBarWindows() -> [NSWindow] {
+        NSApp.windows.filter { w in
+            guard w !== panel, w.isVisible else { return false }
+            let className = NSStringFromClass(type(of: w))
+            guard !className.contains("MenuBarExtra") else { return false }
+            let isStatusClass = className.contains("StatusBarWindow")
+            let isStatusGeometry = w.level.rawValue >= NSWindow.Level.statusBar.rawValue
+                && w.frame.height > 0 && w.frame.height <= 44
+                && w.frame.width > 0 && w.frame.width <= 80
+            return isStatusClass || isStatusGeometry
+        }
+    }
+
+    private func isStatusBarWindow(_ window: NSWindow) -> Bool {
+        guard window !== panel else { return false }
+        let className = NSStringFromClass(type(of: window))
+        guard !className.contains("MenuBarExtra") else { return false }
+        if className.contains("StatusBarWindow") {
+            return true
+        }
+        return window.level.rawValue >= NSWindow.Level.statusBar.rawValue
+            && window.frame.height > 0 && window.frame.height <= 44
+            && window.frame.width > 0 && window.frame.width <= 80
+    }
+
+    private func findStatusBarButton(in view: NSView) -> NSStatusBarButton? {
+        if let button = view as? NSStatusBarButton {
+            return button
+        }
+        for subview in view.subviews {
+            if let found = findStatusBarButton(in: subview) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func syncStatusBarHighlight(_ highlighted: Bool, preferredButton: NSStatusBarButton?) {
+        if highlighted {
+            let targetButton = preferredButton ?? resolveAnchorGeometry().button
+            if let existing = highlightedStatusBarButton, existing !== targetButton {
+                existing.highlight(false)
+            }
+            highlightedStatusBarButton = targetButton
+            targetButton?.highlight(true)
+        } else {
+            highlightedStatusBarButton?.highlight(false)
+            highlightedStatusBarButton = nil
+            for window in statusBarWindows() {
+                if let contentView = window.contentView,
+                   let button = findStatusBarButton(in: contentView) {
+                    button.highlight(false)
+                }
+            }
+        }
+    }
+
+    private func resolveAnchorGeometry() -> (screen: NSScreen?, anchorX: CGFloat, button: NSStatusBarButton?) {
+        let mouse = NSEvent.mouseLocation
+        let mouseScreen = DisplayRegistry.screenAtMouse() ?? NSScreen.main ?? NSScreen.screens.first
+        let statusCandidates = statusBarWindows()
+
+        if let mouseScreen,
+           let onMouseScreen = statusCandidates.first(where: {
+               abs($0.frame.maxY - mouseScreen.frame.maxY) <= 8 || mouseScreen.frame.intersects($0.frame)
+           }) {
+            let button = onMouseScreen.contentView.flatMap { findStatusBarButton(in: $0) }
+            return (mouseScreen, onMouseScreen.frame.midX, button)
+        }
+
+        if let mouseScreen,
+           mouseScreen.frame.contains(mouse),
+           mouse.y >= mouseScreen.visibleFrame.maxY - 6 {
+            return (mouseScreen, mouse.x, nil)
+        }
+
+        if let fallbackStatus = statusCandidates.first {
+            let button = fallbackStatus.contentView.flatMap { findStatusBarButton(in: $0) }
+            return (fallbackStatus.screen ?? mouseScreen, fallbackStatus.frame.midX, button)
+        }
+
+        let fallbackX = lastAnchorGlobalX
+            ?? mouseScreen.map { $0.visibleFrame.maxX - 180 }
+            ?? 1200
+        return (mouseScreen, fallbackX, nil)
+    }
+
+    private func makePivotTransform(
+        in layer: CALayer,
+        pivotX: CGFloat,
+        pivotY: CGFloat,
+        scale: CGFloat,
+        translateY: CGFloat
+    ) -> CATransform3D {
+        let b = layer.bounds
+        let originX = b.minX + b.width * layer.anchorPoint.x
+        let originY = b.minY + b.height * layer.anchorPoint.y
+        let relX = pivotX - originX
+        let relY = pivotY - originY
+
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, relX, relY + translateY, 0)
+        t = CATransform3DScale(t, scale, scale, 1)
+        t = CATransform3DTranslate(t, -relX, -relY, 0)
+        return t
+    }
+
+    // MARK: - 监听与点击竞争抑制（零空闲开销：仅打开期挂载）
+
+    private func installMonitorsIfNeeded() {
+        removeMonitors()
+
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPresented, !self.isClosing else { return }
+                let mouse = NSEvent.mouseLocation
+                if self.statusBarWindows().contains(where: { $0.frame.contains(mouse) }) {
+                    return
+                }
+                self.dismiss(animated: true, reason: "clickOutsideGlobal")
+            }
+        }
+
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .keyDown]
+        ) { [weak self] event in
+            let consumed = MainActor.assumeIsolated {
+                guard let self else { return false }
+                return self.handleLocalEvent(event)
+            }
+            return consumed ? nil : event
+        }
+
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPresented else { return }
+                self.dismiss(animated: true, reason: "spaceChange")
+            }
+        }
+
+        appActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            MainActor.assumeIsolated {
+                guard let self, self.isPresented else { return }
+                if let pid, pid == ProcessInfo.processInfo.processIdentifier {
+                    return
+                }
+                self.dismiss(animated: true, reason: "appDeactivate")
+            }
+        }
+
+        colorHistoryObserver = NotificationCenter.default.addObserver(
+            forName: ColorHistoryStore.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isPresented else { return }
+                let liveColors = ColorHistoryStore.entries()
+                if self.viewModel.colorHistory != liveColors {
+                    let emptyChanged = self.viewModel.colorHistory.isEmpty != liveColors.isEmpty
+                    self.viewModel.colorHistory = liveColors
+                    if emptyChanged {
+                        self.relayoutPreservingTopEdge()
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeMonitors() {
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+            self.localEventMonitor = nil
+        }
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+            self.spaceObserver = nil
+        }
+        if let appActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(appActivateObserver)
+            self.appActivateObserver = nil
+        }
+        if let colorHistoryObserver {
+            NotificationCenter.default.removeObserver(colorHistoryObserver)
+            self.colorHistoryObserver = nil
+        }
+    }
+
+    /// 返回 true 表示事件已消费（不继续派发）
+    private func handleLocalEvent(_ event: NSEvent) -> Bool {
+        guard isPresented, !isClosing, let panel else { return false }
+
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown:
+            if event.window !== panel {
+                if let eventWindow = event.window, isStatusBarWindow(eventWindow) {
+                    // 透传给 StatusBarWindow 内已挂接的 NSStatusBarButton，由 handleStatusBarButtonClick 单源切换
+                    return false
+                }
+                dismiss(animated: true, reason: "clickOutsideLocal")
+            }
+            return false
+
+        case .keyDown:
+            guard panel.isVisible, panel.isKeyWindow else { return false }
+            let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let key = event.charactersIgnoringModifiers?.lowercased()
+
+            if event.keyCode == 53 && modifiers.isEmpty {
+                dismiss(animated: true, reason: "escape")
+                return true
+            }
+            if modifiers == .command && key == "w" {
+                dismiss(animated: true, reason: "cmdW")
+                return true
+            }
+            if modifiers == .command && key == "," {
+                if viewModel.permissionGranted {
+                    runImmediateAction {
+                        Log.event(.tray, "tray.action", ["item": "openSettings"])
+                        SettingsWindowController.shared.show(store: UserDefaultsSettingsStore())
+                    }
+                    return true
+                }
+                return false
+            }
+            if modifiers == .command && key == "q" {
+                runImmediateAction {
+                    Log.event(.tray, "tray.action", ["item": "quit"])
+                    SnapcutQuitController.quit()
+                }
+                return true
+            }
+            return false
+
+        default:
+            return false
+        }
+    }
+}
+
+// MARK: - 菜单面板 SwiftUI 内容（完整保留原视觉与交互语义）
+
+@MainActor
+private struct TrayPopoverBodyView: View {
+    @ObservedObject var viewModel: TrayMenuViewModel
+    let onCloseAnimated: @MainActor () -> Void
+    let onDismissImmediate: @MainActor () -> Void
+    let onRunCapture: @MainActor (@escaping @MainActor () -> Void) -> Void
+    let onClearColors: @MainActor () -> Void
 
     private var appVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
@@ -27,7 +1216,7 @@ struct TrayMenuContent: View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.s2) {
             headerBar
 
-            if !permissionGranted {
+            if !viewModel.permissionGranted {
                 permissionCard
                 hairDivider
                 footerBar(showSettings: false)
@@ -36,37 +1225,8 @@ struct TrayMenuContent: View {
             }
         }
         .padding(10)
-        .frame(width: 300)
-        .background(
-            ZStack {
-                escapeKeyDismissButton
-                MenuWindowAccessor(
-                    onResolve: { window in
-                        if hostingWindow !== window {
-                            hostingWindow = window
-                        }
-                    },
-                    onVisibilityChanged: { visible in
-                        handlePanelVisibilityChanged(visible)
-                    }
-                )
-            }
-        )
-        .onAppear {
-            refreshLiveState()
-            Log.event(.tray, "tray.menu.built", ["granted": "\(permissionGranted)"])
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
-            if let window = note.object as? NSWindow, window === hostingWindow {
-                refreshLiveState()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: ColorHistoryStore.didChangeNotification)) { _ in
-            let liveColors = ColorHistoryStore.entries()
-            if colorHistory != liveColors {
-                colorHistory = liveColors
-            }
-        }
+        .frame(width: TrayMotionMetrics.cardWidth)
+        .focusEffectDisabled()
     }
 
     // MARK: - 顶部品牌栏
@@ -114,16 +1274,16 @@ struct TrayMenuContent: View {
 
     @ViewBuilder
     private var authorizedContent: some View {
-        if isRecordingActive {
+        if viewModel.isRecordingActive {
             recordingBanner
-        } else if hasClipboardImage {
+        } else if viewModel.hasClipboardImage {
             clipboardBanner
         }
 
         captureGrid
         hairDivider
         secondaryList
-        if !colorHistory.isEmpty {
+        if !viewModel.colorHistory.isEmpty {
             recentColorsBar
         }
         hairDivider
@@ -282,10 +1442,10 @@ struct TrayMenuContent: View {
             TrayTileButton(
                 title: "截取区域",
                 systemImage: "viewfinder",
-                hotkeyCombo: currentSettings.hotkeyRegion,
-                isPrimary: true
+                hotkeyCombo: viewModel.currentSettings.hotkeyRegion,
+                isPrimary: false
             ) {
-                runCaptureAction {
+                onRunCapture {
                     Log.event(.tray, "tray.action", ["item": "captureRegion"])
                     AppCoordinatorShared.coordinator?.beginRegionCapture(source: "tray")
                 }
@@ -294,10 +1454,10 @@ struct TrayMenuContent: View {
             TrayTileButton(
                 title: "截取全屏",
                 systemImage: "rectangle.inset.filled",
-                hotkeyCombo: currentSettings.hotkeyFullScreen,
+                hotkeyCombo: viewModel.currentSettings.hotkeyFullScreen,
                 isPrimary: false
             ) {
-                runCaptureAction {
+                onRunCapture {
                     Log.event(.tray, "tray.action", ["item": "captureFullScreen"])
                     AppCoordinatorShared.coordinator?.beginFullScreenCapture()
                 }
@@ -306,10 +1466,10 @@ struct TrayMenuContent: View {
             TrayTileButton(
                 title: "录制视频",
                 systemImage: "video",
-                hotkeyCombo: currentSettings.hotkeyRecordVideo,
+                hotkeyCombo: viewModel.currentSettings.hotkeyRecordVideo,
                 isPrimary: false
             ) {
-                runCaptureAction {
+                onRunCapture {
                     Log.event(.tray, "tray.action", ["item": "recordVideo"])
                     AppCoordinatorShared.coordinator?.beginRegionRecording(format: .mp4)
                 }
@@ -318,10 +1478,10 @@ struct TrayMenuContent: View {
             TrayTileButton(
                 title: "录制 GIF",
                 systemImage: "play.square.stack",
-                hotkeyCombo: currentSettings.hotkeyRecordGIF,
+                hotkeyCombo: viewModel.currentSettings.hotkeyRecordGIF,
                 isPrimary: false
             ) {
-                runCaptureAction {
+                onRunCapture {
                     Log.event(.tray, "tray.action", ["item": "recordGIF"])
                     AppCoordinatorShared.coordinator?.beginRegionRecording(format: .gif)
                 }
@@ -336,7 +1496,7 @@ struct TrayMenuContent: View {
             TrayMenuRowButton(
                 title: "视觉记忆",
                 systemImage: "clock.arrow.circlepath",
-                hotkeyCombo: currentSettings.hotkeyHistorySpotlight,
+                hotkeyCombo: viewModel.currentSettings.hotkeyHistorySpotlight,
                 showsDisclosure: false
             ) {
                 runImmediateAction {
@@ -346,18 +1506,20 @@ struct TrayMenuContent: View {
             }
             .help("搜索截图与录屏视觉记忆")
 
-            TrayMenuRowButton(
-                title: "文本历史",
-                systemImage: "doc.on.clipboard",
-                hotkeyCombo: currentSettings.hotkeyTextClipboard,
-                showsDisclosure: false
-            ) {
-                runImmediateAction {
-                    Log.event(.tray, "tray.action", ["item": "textClipboard"])
-                    AppCoordinatorShared.coordinator?.toggleTextClipboardSpotlight()
+            if viewModel.currentSettings.textClipboardEnabled {
+                TrayMenuRowButton(
+                    title: "文本历史",
+                    systemImage: "doc.on.clipboard",
+                    hotkeyCombo: viewModel.currentSettings.hotkeyTextClipboard,
+                    showsDisclosure: false
+                ) {
+                    runImmediateAction {
+                        Log.event(.tray, "tray.action", ["item": "textClipboard"])
+                        AppCoordinatorShared.coordinator?.toggleTextClipboardSpotlight()
+                    }
                 }
+                .help("搜索复制的文字与取字历史")
             }
-            .help("搜索复制的文字与取字历史")
 
             TrayMenuRowButton(
                 title: "延时 3 秒截图",
@@ -365,7 +1527,7 @@ struct TrayMenuContent: View {
                 hotkeyCombo: nil,
                 showsDisclosure: false
             ) {
-                runCaptureAction {
+                onRunCapture {
                     Log.event(.tray, "tray.action", ["item": "captureDelayed"])
                     AppCoordinatorShared.coordinator?.beginDelayedCapture(seconds: 3)
                 }
@@ -403,9 +1565,9 @@ struct TrayMenuContent: View {
             .fixedSize(horizontal: true, vertical: false)
 
             HStack(spacing: 5) {
-                ForEach(Array(colorHistory.prefix(ColorHistoryStack.defaultCapacity)), id: \.hexString) { entry in
-                    let formatted = ColorHistoryStore.formatted(entry, format: colorCopyFormat)
-                    let secondary = colorCopyFormat == .hex
+                ForEach(Array(viewModel.colorHistory.prefix(ColorHistoryStack.defaultCapacity)), id: \.hexString) { entry in
+                    let formatted = ColorHistoryStore.formatted(entry, format: viewModel.colorCopyFormat)
+                    let secondary = viewModel.colorCopyFormat == .hex
                         ? "RGB(\(entry.r), \(entry.g), \(entry.b))"
                         : entry.hexString
                     TrayColorSwatchButton(entry: entry, formatted: formatted) {
@@ -420,7 +1582,7 @@ struct TrayMenuContent: View {
                             CaptureSoundPlayer.play()
                             Log.event(.tray, "tray.action", [
                                 "item": "copyRecentColor",
-                                "format": colorCopyFormat.rawValue,
+                                "format": viewModel.colorCopyFormat.rawValue,
                                 "value": formatted,
                             ])
                             CaptureToast.showColorCopied(
@@ -439,8 +1601,9 @@ struct TrayMenuContent: View {
 
             TrayClearColorsButton {
                 ColorHistoryStore.clear()
-                colorHistory = []
+                viewModel.colorHistory = []
                 Log.event(.tray, "tray.action", ["item": "clearColorHistory"])
+                onClearColors()
             }
         }
         .padding(.horizontal, 9)
@@ -478,7 +1641,6 @@ struct TrayMenuContent: View {
                         SettingsWindowController.shared.show(store: UserDefaultsSettingsStore())
                     }
                 }
-                .keyboardShortcut(",", modifiers: [.command])
             }
 
             Spacer(minLength: DesignTokens.Spacing.s2)
@@ -494,306 +1656,15 @@ struct TrayMenuContent: View {
                     SnapcutQuitController.quit()
                 }
             }
-            .keyboardShortcut("q", modifiers: [.command])
         }
-    }
-
-    // MARK: - 防穿帮关闭与实时同步
-
-    private var escapeKeyDismissButton: some View {
-        ZStack {
-            Button("") {
-                closePopover()
-            }
-            .keyboardShortcut(.escape, modifiers: [])
-
-            Button("") {
-                closePopover()
-            }
-            .keyboardShortcut("w", modifiers: [.command])
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .accessibilityHidden(true)
-    }
-
-    private func handlePanelVisibilityChanged(_ visible: Bool) {
-        isClosingPopover = false
-        if visible {
-            refreshLiveState()
-        }
-    }
-
-    private func closePopover() {
-        guard !isClosingPopover else { return }
-        guard let window = hostingWindow, window.isVisible else {
-            dismiss()
-            return
-        }
-        isClosingPopover = true
-        let exitDuration: TimeInterval = DesignTokens.Motion.reduceMotion ? 0.07 : 0.095
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = exitDuration
-            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-            window.animator().alphaValue = 0
-        }, completionHandler: { [weak window] in
-            MainActor.assumeIsolated {
-                dismiss()
-                if let window {
-                    if window.isVisible {
-                        window.close()
-                    }
-                    window.alphaValue = 0
-                }
-                isClosingPopover = false
-            }
-        })
-    }
-
-    private func refreshLiveState() {
-        let latestSettings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
-        if currentSettings != latestSettings {
-            currentSettings = latestSettings
-        }
-        let liveClip = ClipboardImageReader.hasImageInPasteboard()
-        if hasClipboardImage != liveClip {
-            hasClipboardImage = liveClip
-        }
-        if let granted = AppCoordinatorShared.deps?.permission.isGranted(), permissionGranted != granted {
-            permissionGranted = granted
-        }
-        if let active = AppCoordinatorShared.coordinator?.isRecordingActive, isRecordingActive != active {
-            isRecordingActive = active
-        }
-        let liveColors = ColorHistoryStore.entries()
-        if colorHistory != liveColors {
-            colorHistory = liveColors
-        }
-        let persistedFormat = ColorCopyFormat.persisted
-        if colorCopyFormat != persistedFormat {
-            colorCopyFormat = persistedFormat
-        }
-    }
-
-    private func runCaptureAction(_ action: @escaping @MainActor () -> Void) {
-        closePopover()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-            MainActor.assumeIsolated {
-                action()
-            }
-        }
-    }
-
-    private func dismissPopoverImmediately() {
-        dismiss()
-        if let window = hostingWindow {
-            window.orderOut(nil)
-            window.alphaValue = 0
-        }
-        isClosingPopover = false
     }
 
     private func runImmediateAction(_ action: @escaping @MainActor () -> Void) {
-        dismissPopoverImmediately()
+        onDismissImmediate()
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 action()
             }
-        }
-    }
-}
-
-private struct MenuWindowAccessor: NSViewRepresentable {
-    let onResolve: @MainActor (NSWindow) -> Void
-    let onVisibilityChanged: @MainActor (Bool) -> Void
-
-    @MainActor
-    final class Coordinator {
-        var onResolve: @MainActor (NSWindow) -> Void
-        var onVisibilityChanged: @MainActor (Bool) -> Void
-        private weak var observedWindow: NSWindow?
-        private var visibilityObservation: NSKeyValueObservation?
-        private var resizeObserver: NSObjectProtocol?
-        private var lastVisibleState: Bool = false
-        private var animationGeneration: Int = 0
-        private var isAnimatingEntrance: Bool = false
-        private var currentSessionAnchorX: CGFloat?
-
-        init(
-            onResolve: @escaping @MainActor (NSWindow) -> Void,
-            onVisibilityChanged: @escaping @MainActor (Bool) -> Void
-        ) {
-            self.onResolve = onResolve
-            self.onVisibilityChanged = onVisibilityChanged
-        }
-
-        isolated deinit {
-            visibilityObservation?.invalidate()
-            if let resizeObserver {
-                NotificationCenter.default.removeObserver(resizeObserver)
-            }
-        }
-
-        func attach(to window: NSWindow) {
-            onResolve(window)
-            guard observedWindow !== window else { return }
-            visibilityObservation?.invalidate()
-            if let resizeObserver {
-                NotificationCenter.default.removeObserver(resizeObserver)
-                self.resizeObserver = nil
-            }
-            observedWindow = window
-            window.animationBehavior = .none
-            if !window.isVisible {
-                window.alphaValue = 0
-            }
-            lastVisibleState = false
-            isAnimatingEntrance = false
-
-            visibilityObservation = window.observe(\.isVisible, options: [.initial, .new]) { [weak self] win, _ in
-                MainActor.assumeIsolated {
-                    self?.handleWindowVisibility(win)
-                }
-            }
-
-            resizeObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didResizeNotification,
-                object: window,
-                queue: .main
-            ) { [weak self, weak window] _ in
-                MainActor.assumeIsolated {
-                    guard let self, let window, window.isVisible else { return }
-                    let target = self.desiredOrigin(for: window)
-                    let current = window.frame.origin
-                    if abs(current.x - target.x) > 0.5 || abs(current.y - target.y) > 0.5 {
-                        window.setFrameOrigin(target)
-                    }
-                }
-            }
-        }
-
-        private func handleWindowVisibility(_ window: NSWindow) {
-            let visible = window.isVisible
-            guard visible != lastVisibleState else { return }
-            lastVisibleState = visible
-            animationGeneration &+= 1
-            let generation = animationGeneration
-
-            if visible {
-                currentSessionAnchorX = nil
-                onVisibilityChanged(true)
-                animateWindowEntrance(window, generation: generation)
-            } else {
-                isAnimatingEntrance = false
-                currentSessionAnchorX = nil
-                window.alphaValue = 0
-                onVisibilityChanged(false)
-            }
-        }
-
-        private func desiredOrigin(for window: NSWindow) -> CGPoint {
-            guard let screen = window.screen ?? DisplayRegistry.screenAtMouse() ?? NSScreen.main else {
-                return window.frame.origin
-            }
-            let topGap: CGFloat = 10
-            let targetY = (screen.visibleFrame.maxY - window.frame.height - topGap).rounded()
-
-            let statusCandidates = NSApp.windows.filter { w in
-                guard w !== window, w.isVisible else { return false }
-                let isStatusClass = NSStringFromClass(type(of: w)).contains("StatusBarWindow")
-                let isStatusGeometry = w.level.rawValue >= NSWindow.Level.statusBar.rawValue
-                    && w.frame.height > 0 && w.frame.height <= 44
-                    && w.frame.width > 0 && w.frame.width <= 80
-                guard isStatusClass || isStatusGeometry else { return false }
-                return abs(w.frame.maxY - screen.frame.maxY) <= 8 || screen.frame.intersects(w.frame)
-            }
-            let statusWin = statusCandidates.first(where: { screen.frame.intersects($0.frame) }) ?? statusCandidates.first
-
-            let anchorX: CGFloat? = {
-                if let statusWin {
-                    currentSessionAnchorX = statusWin.frame.midX
-                    return statusWin.frame.midX
-                }
-                if let cached = currentSessionAnchorX {
-                    return cached
-                }
-                let mouse = NSEvent.mouseLocation
-                if screen.frame.contains(mouse), mouse.y >= screen.visibleFrame.maxY - 6 {
-                    currentSessionAnchorX = mouse.x
-                    return mouse.x
-                }
-                return nil
-            }()
-
-            let rawX: CGFloat = if let anchorX {
-                (anchorX - window.frame.width * 0.5).rounded()
-            } else {
-                window.frame.origin.x
-            }
-            let minX = screen.visibleFrame.minX + 10
-            let maxX = screen.visibleFrame.maxX - window.frame.width - 10
-            let targetX = maxX >= minX ? min(max(rawX, minX), maxX) : minX
-            return CGPoint(x: targetX, y: targetY)
-        }
-
-        /// 菜单栏面板纯 GPU 合成淡入：直接落定居中终态坐标（避免 NSWindow 整点步进移动掉帧），
-        /// 从 alpha 0.01 起步预热液态玻璃缓冲，整窗 0.14s 强缓出丝滑浮现
-        private func animateWindowEntrance(_ window: NSWindow, generation: Int) {
-            let reduceMotion = DesignTokens.Motion.reduceMotion
-            let targetOrigin = desiredOrigin(for: window)
-
-            isAnimatingEntrance = true
-            window.setFrameOrigin(targetOrigin)
-            window.alphaValue = 0.01
-
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = reduceMotion ? 0.09 : 0.14
-                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-                window.animator().alphaValue = 1
-            }, completionHandler: { [weak self, weak window] in
-                MainActor.assumeIsolated {
-                    guard let self, let window, self.animationGeneration == generation else { return }
-                    self.isAnimatingEntrance = false
-                    guard window.isVisible else { return }
-                    window.alphaValue = 1
-                    let settledOrigin = self.desiredOrigin(for: window)
-                    if abs(window.frame.origin.x - settledOrigin.x) > 0.5 || abs(window.frame.origin.y - settledOrigin.y) > 0.5 {
-                        window.setFrameOrigin(settledOrigin)
-                    }
-                }
-            })
-        }
-    }
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onResolve: onResolve, onVisibilityChanged: onVisibilityChanged)
-    }
-
-    func makeNSView(context: Context) -> NSView {
-        let view = MenuWindowHostProbeView()
-        view.onWindowResolved = { [weak coordinator = context.coordinator] window in
-            coordinator?.attach(to: window)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        context.coordinator.onResolve = onResolve
-        context.coordinator.onVisibilityChanged = onVisibilityChanged
-        if let window = nsView.window {
-            context.coordinator.attach(to: window)
-        }
-    }
-}
-
-@MainActor
-private final class MenuWindowHostProbeView: NSView {
-    var onWindowResolved: ((NSWindow) -> Void)?
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if let window {
-            onWindowResolved?(window)
         }
     }
 }

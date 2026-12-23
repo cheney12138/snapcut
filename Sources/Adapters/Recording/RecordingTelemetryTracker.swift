@@ -23,6 +23,7 @@ final class RecordingTelemetryTracker {
     private var isActive = false
     private var isPaused = false
     private var regionGlobal: CGRect = .zero
+    private var multiDisplayLayout: MultiDisplayRecordingLayout?
     private var startMonotonic: TimeInterval = 0
     private var accumulatedPausedDuration: TimeInterval = 0
     private var pauseBeganAt: TimeInterval?
@@ -43,6 +44,7 @@ final class RecordingTelemetryTracker {
         resetState()
 
         self.isActive = true
+        self.multiDisplayLayout = nil
         self.regionGlobal = regionGlobal
         self.startMonotonic = ProcessInfo.processInfo.systemUptime
 
@@ -52,6 +54,27 @@ final class RecordingTelemetryTracker {
             "axTrusted": AXIsProcessTrusted() ? "1" : "0",
             "regionW": String(format: "%.0f", regionGlobal.width),
             "regionH": String(format: "%.0f", regionGlobal.height),
+        ])
+    }
+
+    /// 开始双屏静默采集；重复调用会先清理旧状态并重置计时器
+    func start(multiDisplayLayout: MultiDisplayRecordingLayout) {
+        removeMonitors()
+        resetState()
+
+        self.isActive = true
+        self.multiDisplayLayout = multiDisplayLayout
+        self.regionGlobal = .zero
+        self.startMonotonic = ProcessInfo.processInfo.systemUptime
+
+        installMonitors()
+
+        Log.event(.recording, "recording.telemetry.start", [
+            "mode": "multiDisplay",
+            "axTrusted": AXIsProcessTrusted() ? "1" : "0",
+            "canvasW": "\(multiDisplayLayout.canvasPixelWidth)",
+            "canvasH": "\(multiDisplayLayout.canvasPixelHeight)",
+            "displays": "\(multiDisplayLayout.slots.count)",
         ])
     }
 
@@ -178,6 +201,7 @@ final class RecordingTelemetryTracker {
         isActive = false
         isPaused = false
         regionGlobal = .zero
+        multiDisplayLayout = nil
         startMonotonic = 0
         accumulatedPausedDuration = 0
         pauseBeganAt = nil
@@ -189,12 +213,20 @@ final class RecordingTelemetryTracker {
 
     private func handleMouseDown(type: NSEvent.EventType, globalLocation: CGPoint) {
         guard isActive, !isPaused else { return }
-        guard regionGlobal.contains(globalLocation) else { return }
 
-        let rawNX = (globalLocation.x - regionGlobal.minX) / max(1, regionGlobal.width)
-        let rawNY = (regionGlobal.maxY - globalLocation.y) / max(1, regionGlobal.height)
-        let nx = min(max(0.0, Double(rawNX)), 1.0)
-        let ny = min(max(0.0, Double(rawNY)), 1.0)
+        let nx: Double
+        let ny: Double
+        if let layout = multiDisplayLayout {
+            guard let mapped = layout.mapGlobalPointToNormalizedCanvas(globalLocation) else { return }
+            nx = Double(mapped.x)
+            ny = Double(mapped.y)
+        } else {
+            guard regionGlobal.contains(globalLocation) else { return }
+            let rawNX = (globalLocation.x - regionGlobal.minX) / max(1, regionGlobal.width)
+            let rawNY = (regionGlobal.maxY - globalLocation.y) / max(1, regionGlobal.height)
+            nx = min(max(0.0, Double(rawNX)), 1.0)
+            ny = min(max(0.0, Double(rawNY)), 1.0)
+        }
 
         let timestamp = effectiveTimestamp()
         let kind: RecordingTelemetryEvent.Kind = type == .rightMouseDown ? .rightClick : .leftClick

@@ -37,6 +37,15 @@ public enum RecordingQuality: String, Codable, Sendable, CaseIterable {
         case .compact: return .high
         }
     }
+
+    /// 双屏合画 MP4 的画布长边像素上限（偶数，防止双 4K 超出 H.264 4K 编码上限与体积爆炸）
+    public var dualDisplayMaxLongEdge: Int {
+        switch self {
+        case .high: return 3840
+        case .standard: return 2560
+        case .compact: return 1920
+        }
+    }
 }
 
 /// 录制会话偏好与运行参数（纯领域模型，支持持久化记忆）
@@ -59,12 +68,21 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
     public var quality: RecordingQuality = .standard
     /// 录前倒计时秒数（`0` = 立即开录，`3` = 3 秒倒计时）。旧版 JSON 缺字段时回落 `0`
     public var countdownSeconds: Int = 0
+    /// 双屏同时录制 MP4 目标帧率（独立于单屏 `mp4FPS`，仅支持 30 / 60，默认 30）
+    public var dualDisplayMP4FPS: Int = 30
 
     public var effectiveFPS: Int {
         switch format {
         case .mp4: return [30, 60].contains(mp4FPS) ? mp4FPS : 60
         case .gif: return min(24, max(10, gifFPS))
         }
+    }
+
+    public func effectiveFPS(isDualDisplay: Bool) -> Int {
+        if isDualDisplay {
+            return [30, 60].contains(dualDisplayMP4FPS) ? dualDisplayMP4FPS : 30
+        }
+        return effectiveFPS
     }
 
     public init(
@@ -78,7 +96,8 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         showClickRipple: Bool = false,
         showKeystrokeHUD: Bool = false,
         quality: RecordingQuality = .standard,
-        countdownSeconds: Int = 0
+        countdownSeconds: Int = 0,
+        dualDisplayMP4FPS: Int = 30
     ) {
         self.format = format
         self.mp4FPS = mp4FPS
@@ -91,6 +110,7 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         self.showKeystrokeHUD = showKeystrokeHUD
         self.quality = quality
         self.countdownSeconds = max(0, countdownSeconds)
+        self.dualDisplayMP4FPS = dualDisplayMP4FPS
     }
 
     public init(from decoder: Decoder) throws {
@@ -108,6 +128,7 @@ public struct RecordingOptions: Equatable, Codable, Sendable {
         // 旧版存档同样没有画质与倒计时键：回落「标准画质 + 立即开录」
         quality = (try? c.decodeIfPresent(RecordingQuality.self, forKey: .quality)) ?? .standard
         countdownSeconds = max(0, (try? c.decodeIfPresent(Int.self, forKey: .countdownSeconds)) ?? 0)
+        dualDisplayMP4FPS = (try? c.decodeIfPresent(Int.self, forKey: .dualDisplayMP4FPS)) ?? 30
     }
 }
 

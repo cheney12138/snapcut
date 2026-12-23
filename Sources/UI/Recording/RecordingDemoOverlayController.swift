@@ -59,20 +59,45 @@ final class RecordingDemoOverlayController {
 
     // MARK: - 输入
 
-    /// 录制选区（AppKit 全局坐标）
-    private let regionGlobal: CGRect
+    /// 每块参与录制的屏幕区域（AppKit 全局坐标；单屏模式使用 displayID = 0）
+    private let regionsByDisplay: [CGDirectDisplayID: CGRect]
+    private let primaryDisplayID: CGDirectDisplayID
+    private let orderedDisplayIDs: [CGDirectDisplayID]
     private let showClickRipple: Bool
     private let showKeystrokeHUD: Bool
 
     // MARK: - 窗口与图层
 
-    private var window: RecordingDemoOverlayWindow?
-    private var rootView: RecordingDemoOverlayRootView?
-    private var hudStack: NSStackView?
-    private var hudCapsules: [UUID: KeystrokeHUDCapsuleView] = [:]
-    private var rippleRecords: [(layer: CAShapeLayer, bornAt: TimeInterval)] = []
-    private var dragDotLayer: CAShapeLayer?
-    private var dragHaloLayer: CAShapeLayer?
+    @MainActor
+    private final class DisplayOverlaySurface {
+        let displayID: CGDirectDisplayID
+        let regionGlobal: CGRect
+        let window: RecordingDemoOverlayWindow
+        let rootView: RecordingDemoOverlayRootView
+        var hudStack: NSStackView?
+        var hudCapsules: [UUID: KeystrokeHUDCapsuleView] = [:]
+        var rippleRecords: [(layer: CAShapeLayer, bornAt: TimeInterval)] = []
+        var dragDotLayer: CAShapeLayer?
+        var dragHaloLayer: CAShapeLayer?
+
+        init(
+            displayID: CGDirectDisplayID,
+            regionGlobal: CGRect,
+            window: RecordingDemoOverlayWindow,
+            rootView: RecordingDemoOverlayRootView,
+            hudStack: NSStackView?
+        ) {
+            self.displayID = displayID
+            self.regionGlobal = regionGlobal
+            self.window = window
+            self.rootView = rootView
+            self.hudStack = hudStack
+        }
+    }
+
+    private var surfaces: [CGDirectDisplayID: DisplayOverlaySurface] = [:]
+    private var activeDragDisplayID: CGDirectDisplayID?
+    private var activeHUDDisplayID: CGDirectDisplayID?
 
     // MARK: - 运行状态
 
@@ -83,8 +108,31 @@ final class RecordingDemoOverlayController {
     private var isStopped = false
     private var didLogSecureInputSuppression = false
 
-    init(regionGlobal: CGRect, showClickRipple: Bool, showKeystrokeHUD: Bool) {
-        self.regionGlobal = regionGlobal
+    convenience init(regionGlobal: CGRect, showClickRipple: Bool, showKeystrokeHUD: Bool) {
+        self.init(
+            regionsByDisplay: [0: regionGlobal],
+            primaryDisplayID: 0,
+            showClickRipple: showClickRipple,
+            showKeystrokeHUD: showKeystrokeHUD
+        )
+    }
+
+    init(
+        regionsByDisplay: [CGDirectDisplayID: CGRect],
+        primaryDisplayID: CGDirectDisplayID,
+        showClickRipple: Bool,
+        showKeystrokeHUD: Bool
+    ) {
+        self.regionsByDisplay = regionsByDisplay
+        let resolvedPrimary = regionsByDisplay[primaryDisplayID] != nil
+            ? primaryDisplayID
+            : (regionsByDisplay.keys.sorted().first ?? primaryDisplayID)
+        self.primaryDisplayID = resolvedPrimary
+        self.orderedDisplayIDs = regionsByDisplay.keys.sorted { lhs, rhs in
+            if lhs == resolvedPrimary { return true }
+            if rhs == resolvedPrimary { return false }
+            return lhs < rhs
+        }
         self.showClickRipple = showClickRipple
         self.showKeystrokeHUD = showKeystrokeHUD
     }
@@ -100,30 +148,77 @@ final class RecordingDemoOverlayController {
     /// 重复调用返回同一个窗口 ID（幂等）。
     @discardableResult
     func start() -> CGWindowID? {
-        if isStopped { return nil }
-        if let existing = window, existing.windowNumber > 0 {
-            return CGWindowID(existing.windowNumber)
+        let windowIDs = startMultiDisplay()
+        return windowIDs[primaryDisplayID] ?? windowIDs.values.first
+    }
+
+    /// 多屏上屏并返回各屏幕对应的 `[displayID: CGWindowID]`，可传给多屏白名单采集
+    ///
+    /// 重复调用幂等返回既有窗口 ID；两开关都关闭或已停止时返回空字典。
+    @discardableResult
+    func startMultiDisplay() -> [CGDirectDisplayID: CGWindowID] {
+        if isStopped { return [:] }
+        if !surfaces.isEmpty {
+            return currentWindowIDs()
         }
         guard showClickRipple || showKeystrokeHUD else {
             Log.event(.recording, "recording.demoOverlay.skip", ["reason": "bothDisabled"])
-            return nil
+            return [:]
         }
 
-        buildWindow()
-        // 先上屏再读 windowNumber：SCK 只能列举到已经在屏幕上的窗口
-        window?.orderFrontRegardless()
+        for displayID in orderedDisplayIDs {
+            guard let rect = regionsByDisplay[displayID],
+                  rect.origin.x.isFinite, rect.origin.y.isFinite,
+                  rect.width.isFinite, rect.height.isFinite,
+                  rect.width > 0, rect.height > 0 else {
+                continue
+            }
+            let surface = buildSurface(displayID: displayID, regionGlobal: rect)
+            // 先上屏再读 windowNumber：SCK 只能列举到已经在屏幕上的窗口
+            surface.window.orderFrontRegardless()
+            surfaces[displayID] = surface
+        }
+
+        guard !surfaces.isEmpty else {
+            Log.event(.recording, "recording.demoOverlay.skip", ["reason": "emptyRegions"])
+            return [:]
+        }
+
         installMonitors()
         startTicker()
 
-        let windowID = window.map { CGWindowID($0.windowNumber) } ?? 0
-        Log.event(.recording, "recording.demoOverlay.start", [
-            "windowID": "\(windowID)",
-            "ripple": showClickRipple ? "1" : "0",
-            "keystrokeHUD": showKeystrokeHUD ? "1" : "0",
-            "regionW": String(format: "%.0f", regionGlobal.width),
-            "regionH": String(format: "%.0f", regionGlobal.height),
-        ])
-        return windowID > 0 ? windowID : nil
+        let windowIDs = currentWindowIDs()
+        if surfaces.count == 1, let onlySurface = surfaces.values.first {
+            let windowID = windowIDs[onlySurface.displayID] ?? 0
+            Log.event(.recording, "recording.demoOverlay.start", [
+                "windowID": "\(windowID)",
+                "ripple": showClickRipple ? "1" : "0",
+                "keystrokeHUD": showKeystrokeHUD ? "1" : "0",
+                "regionW": String(format: "%.0f", onlySurface.regionGlobal.width),
+                "regionH": String(format: "%.0f", onlySurface.regionGlobal.height),
+            ])
+        } else {
+            let summary = orderedDisplayIDs.compactMap { id -> String? in
+                guard let winID = windowIDs[id] else { return nil }
+                return "\(id):\(winID)"
+            }.joined(separator: ",")
+            Log.event(.recording, "recording.demoOverlay.start", [
+                "mode": "multiDisplay",
+                "displayCount": "\(surfaces.count)",
+                "windowIDs": summary,
+                "ripple": showClickRipple ? "1" : "0",
+                "keystrokeHUD": showKeystrokeHUD ? "1" : "0",
+            ])
+        }
+        return windowIDs
+    }
+
+    private func currentWindowIDs() -> [CGDirectDisplayID: CGWindowID] {
+        var result: [CGDirectDisplayID: CGWindowID] = [:]
+        for (displayID, surface) in surfaces where surface.window.windowNumber > 0 {
+            result[displayID] = CGWindowID(surface.window.windowNumber)
+        }
+        return result
     }
 
     /// 暂停期静默：不再处理任何新事件，HUD 与拖拽光点立即收起（已在飞的涟漪自然淡完）
@@ -131,10 +226,15 @@ final class RecordingDemoOverlayController {
         guard !isStopped, isPaused != paused else { return }
         isPaused = paused
         if paused {
-            endDragDot(removeImmediately: true)
-            hudStack?.isHidden = true
-        } else {
-            hudStack?.isHidden = false
+            activeDragDisplayID = nil
+        }
+        for surface in surfaces.values {
+            if paused {
+                endDragDot(on: surface, removeImmediately: true)
+                surface.hudStack?.isHidden = true
+            } else {
+                surface.hudStack?.isHidden = false
+            }
         }
     }
 
@@ -147,32 +247,28 @@ final class RecordingDemoOverlayController {
         ticker?.invalidate()
         ticker = nil
 
-        dragDotLayer?.removeFromSuperlayer()
-        dragHaloLayer?.removeFromSuperlayer()
-        dragDotLayer = nil
-        dragHaloLayer = nil
-
-        for (_, capsule) in hudCapsules {
-            capsule.removeFromSuperview()
+        for surface in surfaces.values {
+            removeDragLayers(on: surface)
+            clearHUD(on: surface)
+            for record in surface.rippleRecords {
+                record.layer.removeFromSuperlayer()
+            }
+            surface.rippleRecords.removeAll()
+            surface.window.orderOut(nil)
+            surface.window.close()
+            surface.hudStack = nil
         }
-        hudCapsules.removeAll()
-        rippleRecords.removeAll()
+        surfaces.removeAll()
+        activeDragDisplayID = nil
+        activeHUDDisplayID = nil
         timeline = KeystrokeHUDTimeline()
-
-        if let window {
-            window.orderOut(nil)
-            window.close()
-        }
-        window = nil
-        rootView = nil
-        hudStack = nil
 
         Log.event(.recording, "recording.demoOverlay.stop")
     }
 
     // MARK: - 构建
 
-    private func buildWindow() {
+    private func buildSurface(displayID: CGDirectDisplayID, regionGlobal: CGRect) -> DisplayOverlaySurface {
         let win = RecordingDemoOverlayWindow(
             contentRect: regionGlobal,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -196,15 +292,18 @@ final class RecordingDemoOverlayController {
         root.layer?.backgroundColor = NSColor.clear.cgColor
         root.autoresizingMask = [.width, .height]
         win.contentView = root
-        rootView = root
 
-        if showKeystrokeHUD {
-            buildHUD(in: root)
-        }
-        window = win
+        let hudStack = showKeystrokeHUD ? buildHUD(in: root) : nil
+        return DisplayOverlaySurface(
+            displayID: displayID,
+            regionGlobal: regionGlobal,
+            window: win,
+            rootView: root,
+            hudStack: hudStack
+        )
     }
 
-    private func buildHUD(in root: NSView) {
+    private func buildHUD(in root: NSView) -> NSStackView {
         let stack = NSStackView()
         stack.orientation = .horizontal
         stack.alignment = .centerY
@@ -217,7 +316,7 @@ final class RecordingDemoOverlayController {
             // 非翻转坐标系里 bottomAnchor + 正向 inset = 距底 18pt
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: Style.hudBottomInset),
         ])
-        hudStack = stack
+        return stack
     }
 
     // MARK: - 事件监听
@@ -295,53 +394,102 @@ final class RecordingDemoOverlayController {
 
     // MARK: - 鼠标 → 点击涟漪
 
-    private func handleMouse(type: NSEvent.EventType, globalLocation: CGPoint) {
-        guard !isPaused, showClickRipple, rootView != nil else { return }
-        // 只呈现落在录制选区内的操作：区外点击与视频无关，不得干扰画面
-        let isInside = regionGlobal.contains(globalLocation)
-        let localPoint = CGPoint(
-            x: globalLocation.x - regionGlobal.minX,
-            y: globalLocation.y - regionGlobal.minY
+    private func surfaceContaining(_ globalPoint: CGPoint) -> DisplayOverlaySurface? {
+        guard globalPoint.x.isFinite, globalPoint.y.isFinite else { return nil }
+        for displayID in orderedDisplayIDs {
+            if let surface = surfaces[displayID], surface.regionGlobal.contains(globalPoint) {
+                return surface
+            }
+        }
+        for displayID in orderedDisplayIDs {
+            guard let surface = surfaces[displayID] else { continue }
+            let f = surface.regionGlobal
+            if globalPoint.x >= f.minX
+                && globalPoint.x <= f.maxX
+                && globalPoint.y >= f.minY
+                && globalPoint.y <= f.maxY {
+                return surface
+            }
+        }
+        return nil
+    }
+
+    private func localPoint(in surface: DisplayOverlaySurface, from globalLocation: CGPoint) -> CGPoint {
+        CGPoint(
+            x: globalLocation.x - surface.regionGlobal.minX,
+            y: globalLocation.y - surface.regionGlobal.minY
         )
+    }
+
+    private func handleMouse(type: NSEvent.EventType, globalLocation: CGPoint) {
+        guard !isPaused, showClickRipple, !surfaces.isEmpty else { return }
 
         switch type {
         case .leftMouseDown:
-            guard isInside else { return }
-            emitRipple(at: localPoint, tint: DesignTokens.accent)
-            beginDragDot(at: localPoint, tint: DesignTokens.accent)
+            // 只呈现落在录制选区内的操作：区外点击与视频无关，不得干扰画面
+            guard let surface = surfaceContaining(globalLocation) else { return }
+            let local = localPoint(in: surface, from: globalLocation)
+            if let prevID = activeDragDisplayID, prevID != surface.displayID, let prevSurface = surfaces[prevID] {
+                removeDragLayers(on: prevSurface)
+            }
+            emitRipple(on: surface, at: local, tint: DesignTokens.accent)
+            beginDragDot(on: surface, at: local, tint: DesignTokens.accent)
+            activeDragDisplayID = surface.displayID
         case .rightMouseDown, .otherMouseDown:
-            guard isInside else { return }
+            guard let surface = surfaceContaining(globalLocation) else { return }
+            let local = localPoint(in: surface, from: globalLocation)
             // 琥珀橙区分右键菜单操作，演示右键交互时一目了然
-            emitRipple(at: localPoint, tint: DesignTokens.statusWarn)
+            emitRipple(on: surface, at: local, tint: DesignTokens.statusWarn)
         case .leftMouseDragged:
-            guard dragDotLayer != nil else { return }
-            // 拖到选区外时把光点贴边钳制，避免"光点消失又突然出现"的闪烁
-            moveDragDot(to: clampedToRegion(localPoint))
+            guard let activeID = activeDragDisplayID,
+                  let activeSurface = surfaces[activeID],
+                  activeSurface.dragDotLayer != nil else {
+                return
+            }
+            // 拖到选区外时把光点贴边钳制到当前活跃拖拽屏（或最近屏），避免"光点消失又突然出现"的闪烁
+            let targetSurface = surfaceContaining(globalLocation)
+                ?? activeSurface
+            let local = localPoint(in: targetSurface, from: globalLocation)
+            let clamped = clampedToRegion(local, size: targetSurface.regionGlobal.size)
+            if targetSurface.displayID != activeID {
+                removeDragLayers(on: activeSurface)
+                beginDragDot(on: targetSurface, at: clamped, tint: DesignTokens.accent)
+                activeDragDisplayID = targetSurface.displayID
+            } else {
+                moveDragDot(on: targetSurface, to: clamped)
+            }
         case .leftMouseUp:
-            endDragDot(removeImmediately: false)
+            if let activeID = activeDragDisplayID, let surface = surfaces[activeID] {
+                endDragDot(on: surface, removeImmediately: false)
+            } else {
+                for surface in surfaces.values where surface.dragDotLayer != nil {
+                    endDragDot(on: surface, removeImmediately: false)
+                }
+            }
+            activeDragDisplayID = nil
         default:
             break
         }
     }
 
-    private func clampedToRegion(_ point: CGPoint) -> CGPoint {
+    private func clampedToRegion(_ point: CGPoint, size: CGSize) -> CGPoint {
         let inset: CGFloat = Style.dragHaloDiameter / 2
         return CGPoint(
-            x: min(max(point.x, inset), max(inset, regionGlobal.width - inset)),
-            y: min(max(point.y, inset), max(inset, regionGlobal.height - inset))
+            x: min(max(point.x, inset), max(inset, size.width - inset)),
+            y: min(max(point.y, inset), max(inset, size.height - inset))
         )
     }
 
     /// 画一次柔光涟漪：路径从 14pt 圆环扩散到 46pt，同时整层淡出（0.36s ease-out）
-    private func emitRipple(at point: CGPoint, tint: NSColor) {
-        guard let hostLayer = rootView?.layer else { return }
+    private func emitRipple(on surface: DisplayOverlaySurface, at point: CGPoint, tint: NSColor) {
+        guard let hostLayer = surface.rootView.layer else { return }
 
-        if rippleRecords.count >= Style.maxRipples {
-            let overflow = rippleRecords.count - Style.maxRipples + 1
-            for record in rippleRecords.prefix(overflow) {
+        if surface.rippleRecords.count >= Style.maxRipples {
+            let overflow = surface.rippleRecords.count - Style.maxRipples + 1
+            for record in surface.rippleRecords.prefix(overflow) {
                 record.layer.removeFromSuperlayer()
             }
-            rippleRecords.removeFirst(overflow)
+            surface.rippleRecords.removeFirst(overflow)
         }
 
         let maxD = Style.rippleMaxDiameter
@@ -390,12 +538,12 @@ final class RecordingDemoOverlayController {
         CATransaction.commit()
         layer.add(group, forKey: "ripple")
 
-        rippleRecords.append((layer: layer, bornAt: now))
+        surface.rippleRecords.append((layer: layer, bornAt: now))
     }
 
-    private func beginDragDot(at point: CGPoint, tint: NSColor) {
-        guard let hostLayer = rootView?.layer else { return }
-        removeDragLayers()
+    private func beginDragDot(on surface: DisplayOverlaySurface, at point: CGPoint, tint: NSColor) {
+        guard let hostLayer = surface.rootView.layer else { return }
+        removeDragLayers(on: surface)
 
         let halo = CAShapeLayer()
         halo.frame = CGRect(
@@ -430,12 +578,12 @@ final class RecordingDemoOverlayController {
         hostLayer.addSublayer(halo)
         hostLayer.addSublayer(dot)
         CATransaction.commit()
-        dragHaloLayer = halo
-        dragDotLayer = dot
+        surface.dragHaloLayer = halo
+        surface.dragDotLayer = dot
     }
 
-    private func moveDragDot(to point: CGPoint) {
-        guard let dot = dragDotLayer, let halo = dragHaloLayer else { return }
+    private func moveDragDot(on surface: DisplayOverlaySurface, to point: CGPoint) {
+        guard let dot = surface.dragDotLayer, let halo = surface.dragHaloLayer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         dot.frame = CGRect(
@@ -453,13 +601,13 @@ final class RecordingDemoOverlayController {
         CATransaction.commit()
     }
 
-    private func endDragDot(removeImmediately: Bool) {
-        guard let dot = dragDotLayer, let halo = dragHaloLayer else {
-            removeDragLayers()
+    private func endDragDot(on surface: DisplayOverlaySurface, removeImmediately: Bool) {
+        guard let dot = surface.dragDotLayer, let halo = surface.dragHaloLayer else {
+            removeDragLayers(on: surface)
             return
         }
-        dragDotLayer = nil
-        dragHaloLayer = nil
+        surface.dragDotLayer = nil
+        surface.dragHaloLayer = nil
         if removeImmediately {
             dot.removeFromSuperlayer()
             halo.removeFromSuperlayer()
@@ -477,15 +625,15 @@ final class RecordingDemoOverlayController {
             fade.isRemovedOnCompletion = false
             shape.opacity = 0
             shape.add(fade, forKey: "dragFade")
-            rippleRecords.append((layer: shape, bornAt: stamp))
+            surface.rippleRecords.append((layer: shape, bornAt: stamp))
         }
     }
 
-    private func removeDragLayers() {
-        dragDotLayer?.removeFromSuperlayer()
-        dragHaloLayer?.removeFromSuperlayer()
-        dragDotLayer = nil
-        dragHaloLayer = nil
+    private func removeDragLayers(on surface: DisplayOverlaySurface) {
+        surface.dragDotLayer?.removeFromSuperlayer()
+        surface.dragHaloLayer?.removeFromSuperlayer()
+        surface.dragDotLayer = nil
+        surface.dragHaloLayer = nil
     }
 
     // MARK: - 键盘 → Keystroke HUD
@@ -496,7 +644,7 @@ final class RecordingDemoOverlayController {
         characters: String?,
         isRepeat: Bool
     ) {
-        guard !isPaused, showKeystrokeHUD, hudStack != nil else { return }
+        guard !isPaused, showKeystrokeHUD, !surfaces.isEmpty else { return }
 
         // 安全输入态（密码框 / 系统认证）：一个字符都不许上屏
         if IsSecureEventInputEnabled() {
@@ -514,8 +662,23 @@ final class RecordingDemoOverlayController {
             isRepeat: isRepeat
         )
         guard let token = KeystrokeFormatter.format(input, shortcutsOnly: true) else { return }
+
+        let mouseLocation = NSEvent.mouseLocation
+        guard let targetSurface = surfaceContaining(mouseLocation)
+            ?? surfaces[primaryDisplayID]
+            ?? orderedDisplayIDs.compactMap({ surfaces[$0] }).first,
+              targetSurface.hudStack != nil else {
+            return
+        }
+
+        // 防重复：若此前在另一块屏显示过浮标，立刻清除另一块屏的浮标，确保双屏画面中最多只有 1 处按键浮标
+        for (displayID, surface) in surfaces where displayID != targetSurface.displayID {
+            clearHUD(on: surface)
+        }
+        activeHUDDisplayID = targetSurface.displayID
+
         timeline.push(label: token.label, at: now)
-        syncHUD()
+        syncHUD(on: targetSurface)
     }
 
     private static func hotkeyModifiers(from flags: NSEvent.ModifierFlags) -> HotkeyModifiers {
@@ -543,56 +706,71 @@ final class RecordingDemoOverlayController {
         let stamp = now
 
         // 1. 回收已经淡完的涟漪图层（动画末态已是不可见，这里只是别让图层无限堆积）
-        if !rippleRecords.isEmpty {
+        for surface in surfaces.values where !surface.rippleRecords.isEmpty {
             var kept: [(layer: CAShapeLayer, bornAt: TimeInterval)] = []
-            for record in rippleRecords {
+            for record in surface.rippleRecords {
                 if stamp - record.bornAt >= Style.rippleLifetime {
                     record.layer.removeFromSuperlayer()
                 } else {
                     kept.append(record)
                 }
             }
-            rippleRecords = kept
+            surface.rippleRecords = kept
         }
 
         // 2. HUD 过期：静止 1.4s 后柔和淡出并移除
         guard showKeystrokeHUD else { return }
         let changed = timeline.pruneExpired(at: stamp, ttl: Style.hudTTL)
-        if changed || !hudCapsules.isEmpty {
-            syncHUD(now: stamp)
+        for surface in surfaces.values {
+            let isTarget = surface.displayID == activeHUDDisplayID
+            if (isTarget && changed) || !surface.hudCapsules.isEmpty {
+                syncHUD(on: surface, now: stamp)
+            }
         }
     }
 
     // MARK: - HUD 视图同步
 
-    private func syncHUD(now stamp: TimeInterval? = nil) {
-        guard let stack = hudStack else { return }
+    private func clearHUD(on surface: DisplayOverlaySurface) {
+        guard !surface.hudCapsules.isEmpty else { return }
+        for (_, capsule) in surface.hudCapsules {
+            surface.hudStack?.removeArrangedSubview(capsule)
+            capsule.removeFromSuperview()
+        }
+        surface.hudCapsules.removeAll()
+    }
+
+    private func syncHUD(on surface: DisplayOverlaySurface, now stamp: TimeInterval? = nil) {
+        guard let stack = surface.hudStack else { return }
         let time = stamp ?? now
         let liveIDs = Set(timeline.items.map(\.id))
 
         // 过期项：开始淡出，并在淡出时长后真正移除
-        for (id, capsule) in hudCapsules where !liveIDs.contains(id) {
+        for (id, capsule) in surface.hudCapsules where !liveIDs.contains(id) {
             if capsule.fadeOutStartedAt == nil {
                 capsule.startFadeOut(duration: Style.hudFadeOutDuration)
                 capsule.fadeOutStartedAt = time
             } else if time - (capsule.fadeOutStartedAt ?? time) >= Style.hudFadeOutDuration {
                 stack.removeArrangedSubview(capsule)
                 capsule.removeFromSuperview()
-                hudCapsules.removeValue(forKey: id)
+                surface.hudCapsules.removeValue(forKey: id)
             }
         }
 
+        // 仅在当前活跃 HUD 屏新增或更新胶囊，避免非目标屏误创建
+        guard surface.displayID == activeHUDDisplayID else { return }
+
         // 新增项：入场淡入 + 轻微上浮
-        for item in timeline.items where hudCapsules[item.id] == nil {
+        for item in timeline.items where surface.hudCapsules[item.id] == nil {
             let capsule = KeystrokeHUDCapsuleView(item: item)
-            hudCapsules[item.id] = capsule
+            surface.hudCapsules[item.id] = capsule
             stack.addArrangedSubview(capsule)
             capsule.playEnterAnimation()
         }
 
         // 计数更新（同键连击 ×N）
         for item in timeline.items {
-            hudCapsules[item.id]?.update(item)
+            surface.hudCapsules[item.id]?.update(item)
         }
     }
 }

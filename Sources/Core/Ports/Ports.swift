@@ -177,6 +177,12 @@ public struct ScreenRecordingRequest: Sendable {
     /// 这里列出的窗口 ID 会作为 `SCContentFilter(exceptingWindows:)` 重新放回画面，
     /// 从而做到「录制者肉眼所见 = 视频所见」，且 MP4 / GIF 天然同源，零逐帧合成开销。
     public let includedOverlayWindowIDs: [CGWindowID]
+    /// 双屏同时录制合画布局（为 `nil` 时走单屏/选区录制路径）
+    public let multiDisplayLayout: MultiDisplayRecordingLayout?
+    /// 双屏录制时按显示器维度分组的白名单入镜叠加窗口 ID
+    public let includedOverlayWindowIDsByDisplay: [CGDirectDisplayID: [CGWindowID]]
+
+    public var isMultiDisplay: Bool { multiDisplayLayout != nil }
 
     public init(
         regionGlobal: CGRect,
@@ -187,7 +193,9 @@ public struct ScreenRecordingRequest: Sendable {
         options: RecordingOptions,
         outputURL: URL,
         isTemporaryFile: Bool = false,
-        includedOverlayWindowIDs: [CGWindowID] = []
+        includedOverlayWindowIDs: [CGWindowID] = [],
+        multiDisplayLayout: MultiDisplayRecordingLayout? = nil,
+        includedOverlayWindowIDsByDisplay: [CGDirectDisplayID: [CGWindowID]] = [:]
     ) {
         self.regionGlobal = regionGlobal
         self.displayID = displayID
@@ -198,6 +206,8 @@ public struct ScreenRecordingRequest: Sendable {
         self.outputURL = outputURL
         self.isTemporaryFile = isTemporaryFile
         self.includedOverlayWindowIDs = includedOverlayWindowIDs
+        self.multiDisplayLayout = multiDisplayLayout
+        self.includedOverlayWindowIDsByDisplay = includedOverlayWindowIDsByDisplay
     }
 }
 
@@ -210,6 +220,8 @@ public enum ScreenRecordingEvent: Sendable {
     case paused(elapsed: TimeInterval)
     case resumed
     case failed(String)
+    /// 录制期间发生设备中断（如外接显示器断开）但已安全封包落盘
+    case interruptedAndSaved(RecordingResult, reason: String)
 }
 
 /// 屏幕录制端口。适配器：`SCKScreenRecorder`（SCStream + AVAssetWriter / CGImageDestination）
@@ -225,6 +237,12 @@ public protocol ScreenRecording: AnyObject {
     func resume() async
     func stop() async throws -> RecordingResult
     func cancel() async
+    /// 通知录制器有显示器在录制过程中断开（双屏录制据此执行降级收尾或安全落盘）
+    func handleDisplayDisconnected(_ displayID: CGDirectDisplayID, reason: String) async
+}
+
+public extension ScreenRecording {
+    func handleDisplayDisconnected(_ displayID: CGDirectDisplayID, reason: String) async {}
 }
 
 // MARK: - 录屏后处理（头尾裁剪 / MP4 → GIF）
@@ -283,7 +301,9 @@ public protocol VideoPostProcessing: Sendable {
         precomputedDeltas: [VideoFrameDeltaSample]?,
         showClickMarkers: Bool,
         sourceApp: String?,
-        tier: AIImageQualityTier
+        tier: AIImageQualityTier,
+        autoCrop: Bool,
+        includeDiagnosticHeader: Bool
     ) async throws -> StoryboardOutput
 
     /// 将 GIF 动图关键帧抽取并拼合为标准 AI 分镜图（单帧 GIF 直出原帧）
@@ -346,9 +366,60 @@ public extension VideoPostProcessing {
         precomputedDeltas: [VideoFrameDeltaSample]?,
         showClickMarkers: Bool,
         sourceApp: String?,
-        tier: AIImageQualityTier
+        tier: AIImageQualityTier,
+        autoCrop: Bool,
+        includeDiagnosticHeader: Bool
     ) async throws -> StoryboardOutput {
         throw StoryboardNotImplementedError()
+    }
+
+    func generateStoryboard(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        maxFrames: Int,
+        events: [RecordingTelemetryEvent],
+        precomputedDeltas: [VideoFrameDeltaSample]?,
+        showClickMarkers: Bool,
+        sourceApp: String?,
+        tier: AIImageQualityTier
+    ) async throws -> StoryboardOutput {
+        try await generateStoryboard(
+            sourceURL: sourceURL,
+            range: range,
+            maxFrames: maxFrames,
+            events: events,
+            precomputedDeltas: precomputedDeltas,
+            showClickMarkers: showClickMarkers,
+            sourceApp: sourceApp,
+            tier: tier,
+            autoCrop: false,
+            includeDiagnosticHeader: false
+        )
+    }
+
+    func generateStoryboard(
+        sourceURL: URL,
+        range: VideoTrimRange,
+        maxFrames: Int,
+        events: [RecordingTelemetryEvent],
+        precomputedDeltas: [VideoFrameDeltaSample]?,
+        showClickMarkers: Bool,
+        sourceApp: String?,
+        tier: AIImageQualityTier,
+        autoCrop: Bool
+    ) async throws -> StoryboardOutput {
+        try await generateStoryboard(
+            sourceURL: sourceURL,
+            range: range,
+            maxFrames: maxFrames,
+            events: events,
+            precomputedDeltas: precomputedDeltas,
+            showClickMarkers: showClickMarkers,
+            sourceApp: sourceApp,
+            tier: tier,
+            autoCrop: autoCrop,
+            includeDiagnosticHeader: false
+        )
     }
 
     func generateGIFStoryboard(
@@ -520,6 +591,8 @@ public struct AgentDeliveryOutcome: Equatable, Sendable {
     public enum Status: Equatable, Sendable {
         /// 已写剪贴板、切回目标宿主并自动投递 ⌘V
         case pastedToHost
+        /// 已切到目标宿主并发送 ⌘V，但目标应用未读取剪贴板（例如焦点不在输入框）；载荷已保留在剪贴板待手动 ⌘V
+        case activatedPasteUnconfirmed
         /// 无辅助功能权限或关闭了自动粘贴：已写剪贴板并切窗，待用户按 ⌘V
         case copiedAndActivated
         /// 未检测到在线 Agent 宿主：已按 AI 标准压图写剪贴板并落盘短路径

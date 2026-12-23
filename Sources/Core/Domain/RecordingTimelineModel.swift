@@ -71,10 +71,16 @@ public struct VideoFrameDeltaSample: Equatable, Sendable {
     }
 }
 
+/// 分镜抽帧采样策略
+public enum StoryboardSamplingMode: String, Codable, Sendable, CaseIterable {
+    case event
+    case dense
+}
+
 /// 分镜抽帧规划结果项
 public struct StoryboardFramePlan: Equatable, Sendable {
     public enum Reason: String, Codable, Sendable {
-        case start, end, beforeClick, afterClick, shortcut, visualPeak, uniformFallback
+        case start, end, beforeClick, afterClick, shortcut, visualPeak, uniformFallback, hitchStart, hitchEnd
     }
 
     public let index: Int              // 1-based
@@ -141,6 +147,8 @@ public struct StoryboardOutput: Sendable {
     public let layout: StoryboardGridLayout
     public let timelineSummary: String
     public let deltaSamples: [VideoFrameDeltaSample]
+    public let diagnostics: RecordingMotionDiagnostics?
+    public let appliedCropROI: NormalizedCropROI?
 
     public init(
         image: CGImage,
@@ -148,7 +156,9 @@ public struct StoryboardOutput: Sendable {
         hadVisualMotion: Bool,
         layout: StoryboardGridLayout,
         timelineSummary: String,
-        deltaSamples: [VideoFrameDeltaSample]
+        deltaSamples: [VideoFrameDeltaSample],
+        diagnostics: RecordingMotionDiagnostics? = nil,
+        appliedCropROI: NormalizedCropROI? = nil
     ) {
         self.image = image
         self.frames = frames
@@ -156,6 +166,8 @@ public struct StoryboardOutput: Sendable {
         self.layout = layout
         self.timelineSummary = timelineSummary
         self.deltaSamples = deltaSamples
+        self.diagnostics = diagnostics
+        self.appliedCropROI = appliedCropROI
     }
 }
 
@@ -170,16 +182,19 @@ public enum StoryboardPlanner {
         let clickPoint: CGPoint?
         let keyLabel: String?
         let deltaPercent: Int?
+        let hitchPairID: Int?
     }
 
-    /// 混合抽帧算法：首尾锚点 + 点击/快捷键锚点 + 视觉突变峰值 + NMS 去重 + Top-K 预算精选 + 静止均匀兜底
+    /// 混合抽帧算法：支持 `.event`（首尾 + 卡顿起止 + 点击/快捷键 + 视觉峰值 + NMS）与 `.dense`（最高 16 帧均匀密采）
     public static func planFrames(
         range: VideoTrimRange,
         maxFrames: Int,
         events: [RecordingTelemetryEvent],
-        deltaSamples: [VideoFrameDeltaSample]
+        deltaSamples: [VideoFrameDeltaSample],
+        samplingMode: StoryboardSamplingMode = .event,
+        hitches: [MotionHitchEvent] = []
     ) -> (frames: [StoryboardFramePlan], hadVisualMotion: Bool) {
-        let clampedMax = min(12, max(2, maxFrames))
+        let clampedMax = min(16, max(2, maxFrames))
         let start = max(0, range.start)
         let end = max(start, range.end)
         let duration = end - start
@@ -190,6 +205,9 @@ public enum StoryboardPlanner {
         let filteredSamples = deltaSamples
             .filter { $0.timestamp.isFinite && $0.deltaScore.isFinite && $0.timestamp >= start && $0.timestamp <= end }
             .sorted { $0.timestamp < $1.timestamp }
+        let filteredHitches = hitches.filter {
+            $0.start.isFinite && $0.end.isFinite && $0.end >= start && $0.start <= end
+        }
 
         if duration < 0.05 {
             let label = formatLabel(
@@ -206,18 +224,107 @@ public enum StoryboardPlanner {
                 reason: .start,
                 label: label
             )
-            return (frames: [single], hadVisualMotion: !filteredEvents.isEmpty)
+            return (frames: [single], hadVisualMotion: !filteredEvents.isEmpty || !filteredHitches.isEmpty)
         }
 
-        let hadVisualMotion = !filteredEvents.isEmpty || filteredSamples.contains { $0.deltaScore >= motionThreshold }
+        let hadVisualMotion = !filteredEvents.isEmpty
+            || !filteredHitches.isEmpty
+            || filteredSamples.contains { $0.deltaScore >= motionThreshold }
         let endTimestamp = max(start, end - min(0.02, duration * 0.05))
 
         func clampToRange(_ timestamp: TimeInterval) -> TimeInterval {
             min(max(start, timestamp), end)
         }
 
+        if samplingMode == .dense {
+            let step = (endTimestamp - start) / Double(max(1, clampedMax - 1))
+            let matchWindow = max(0.08, step * 0.5)
+            let plans: [StoryboardFramePlan] = (0..<clampedMax).map { idx in
+                let timestamp: TimeInterval
+                if idx == 0 {
+                    timestamp = start
+                } else if idx == clampedMax - 1 {
+                    timestamp = endTimestamp
+                } else {
+                    timestamp = start + step * Double(idx)
+                }
+
+                let reason: StoryboardFramePlan.Reason
+                if idx == 0 {
+                    reason = .start
+                } else if idx == clampedMax - 1 {
+                    reason = .end
+                } else {
+                    reason = .uniformFallback
+                }
+
+                let nearestSample = filteredSamples.min {
+                    abs($0.timestamp - timestamp) < abs($1.timestamp - timestamp)
+                }
+                let deltaPercent: Int?
+                if let nearestSample, abs(nearestSample.timestamp - timestamp) <= matchWindow {
+                    let clampedScore = max(0.0, min(1.0, nearestSample.deltaScore))
+                    deltaPercent = Int((clampedScore * 100.0).rounded())
+                } else {
+                    deltaPercent = nil
+                }
+
+                let clickPoint = filteredEvents
+                    .filter { $0.kind == .leftClick || $0.kind == .rightClick }
+                    .min { abs($0.timestamp - timestamp) < abs($1.timestamp - timestamp) }
+                    .flatMap { event -> CGPoint? in
+                        guard abs(event.timestamp - timestamp) <= matchWindow,
+                              let nx = event.normalizedX, let ny = event.normalizedY,
+                              nx.isFinite, ny.isFinite else {
+                            return nil
+                        }
+                        return CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
+                    }
+
+                let oneBasedIndex = idx + 1
+                let label = formatLabel(
+                    index: oneBasedIndex,
+                    timestamp: timestamp,
+                    rangeStart: start,
+                    reason: reason,
+                    keyLabel: nil,
+                    deltaPercent: deltaPercent
+                )
+                return StoryboardFramePlan(
+                    index: oneBasedIndex,
+                    timestamp: timestamp,
+                    reason: reason,
+                    label: label,
+                    clickNormalizedPoint: clickPoint,
+                    deltaPercent: deltaPercent
+                )
+            }
+            return (frames: plans, hadVisualMotion: hadVisualMotion)
+        }
+
         var candidates: [Candidate] = []
-        candidates.reserveCapacity(filteredEvents.count * 3 + filteredSamples.count)
+        candidates.reserveCapacity(filteredHitches.count * 2 + filteredEvents.count * 3 + filteredSamples.count)
+
+        for (pairID, hitch) in filteredHitches.enumerated() {
+            candidates.append(Candidate(
+                timestamp: clampToRange(hitch.start),
+                reason: .hitchStart,
+                weight: 0.96,
+                clickPoint: nil,
+                keyLabel: nil,
+                deltaPercent: nil,
+                hitchPairID: pairID
+            ))
+            candidates.append(Candidate(
+                timestamp: clampToRange(hitch.end),
+                reason: .hitchEnd,
+                weight: 0.96,
+                clickPoint: nil,
+                keyLabel: nil,
+                deltaPercent: nil,
+                hitchPairID: pairID
+            ))
+        }
 
         for event in filteredEvents {
             switch event.kind {
@@ -234,7 +341,8 @@ public enum StoryboardPlanner {
                     weight: 0.85,
                     clickPoint: clickPoint,
                     keyLabel: nil,
-                    deltaPercent: nil
+                    deltaPercent: nil,
+                    hitchPairID: nil
                 ))
                 candidates.append(Candidate(
                     timestamp: clampToRange(event.timestamp + 0.12),
@@ -242,7 +350,8 @@ public enum StoryboardPlanner {
                     weight: 0.95,
                     clickPoint: clickPoint,
                     keyLabel: nil,
-                    deltaPercent: nil
+                    deltaPercent: nil,
+                    hitchPairID: nil
                 ))
                 candidates.append(Candidate(
                     timestamp: clampToRange(event.timestamp + 0.35),
@@ -250,7 +359,8 @@ public enum StoryboardPlanner {
                     weight: 0.72,
                     clickPoint: nil,
                     keyLabel: nil,
-                    deltaPercent: nil
+                    deltaPercent: nil,
+                    hitchPairID: nil
                 ))
             case .shortcut:
                 candidates.append(Candidate(
@@ -259,7 +369,8 @@ public enum StoryboardPlanner {
                     weight: 0.88,
                     clickPoint: nil,
                     keyLabel: event.keyLabel,
-                    deltaPercent: nil
+                    deltaPercent: nil,
+                    hitchPairID: nil
                 ))
             }
         }
@@ -280,14 +391,15 @@ public enum StoryboardPlanner {
                 weight: weight,
                 clickPoint: nil,
                 keyLabel: nil,
-                deltaPercent: deltaPct
+                deltaPercent: deltaPct,
+                hitchPairID: nil
             ))
         }
 
         let minGap = max(0.06, duration / Double(clampedMax * 3))
         var selected: [Candidate] = [
-            Candidate(timestamp: start, reason: .start, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil),
-            Candidate(timestamp: endTimestamp, reason: .end, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil),
+            Candidate(timestamp: start, reason: .start, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil, hitchPairID: nil),
+            Candidate(timestamp: endTimestamp, reason: .end, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil, hitchPairID: nil),
         ]
 
         let prioritized = candidates.sorted { lhs, rhs in
@@ -299,7 +411,13 @@ public enum StoryboardPlanner {
 
         for candidate in prioritized {
             guard selected.count < clampedMax else { break }
-            let satisfiesNMS = selected.allSatisfy { abs($0.timestamp - candidate.timestamp) >= minGap }
+            let satisfiesNMS = selected.allSatisfy { existing in
+                let gap = abs(existing.timestamp - candidate.timestamp)
+                if let pairA = existing.hitchPairID, let pairB = candidate.hitchPairID, pairA == pairB {
+                    return gap >= 0.03
+                }
+                return gap >= minGap
+            }
             if satisfiesNMS {
                 selected.append(candidate)
             }
@@ -325,7 +443,8 @@ public enum StoryboardPlanner {
                 weight: 0.0,
                 clickPoint: nil,
                 keyLabel: nil,
-                deltaPercent: nil
+                deltaPercent: nil,
+                hitchPairID: nil
             )
             selected.insert(fallback, at: insertAfter + 1)
         }
@@ -551,6 +670,10 @@ public enum StoryboardPlanner {
             return "变化 Δ\(deltaPercent ?? 0)%"
         case .uniformFallback:
             return "采样"
+        case .hitchStart:
+            return "卡顿开始"
+        case .hitchEnd:
+            return "卡顿恢复"
         }
     }
 }

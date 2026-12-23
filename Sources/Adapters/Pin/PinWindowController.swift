@@ -557,7 +557,7 @@ final class PinWindowController {
         }
         if Self.matchesSendToAIMenuHotkey(event) {
             if let gid = PinMagnetRegistry.shared.groupID(for: self) {
-                PinMagnetRegistry.shared.presentSendGroupToAIMenu(groupID: gid, anchoredTo: contentView)
+                PinMagnetRegistry.shared.notifyUnmergedGroupCannotSendToAI(groupID: gid)
             } else {
                 let singleImage = image
                 AppCoordinatorShared.coordinator?.presentSendToAIMenu(
@@ -1117,9 +1117,14 @@ final class PinWindowController {
         return mods == [.command, .option] && (keyCode == kVK_Return || keyCode == kVK_ANSI_KeypadEnter)
     }
 
+    func assembleCurrentGroup() {
+        guard let gid = PinMagnetRegistry.shared.groupID(for: self) else { return }
+        PinMagnetRegistry.shared.assemble(groupID: gid)
+    }
+
     func sendToAI(preferGroup: Bool = true) {
         if preferGroup, let gid = PinMagnetRegistry.shared.groupID(for: self) {
-            PinMagnetRegistry.shared.sendGroupToAI(groupID: gid)
+            PinMagnetRegistry.shared.notifyUnmergedGroupCannotSendToAI(groupID: gid)
             return
         }
         AppCoordinatorShared.coordinator?.deliverImagesToAI([image])
@@ -1149,11 +1154,11 @@ final class PinWindowController {
     static func handleActiveSendToAIShortcut() -> Bool {
         guard NSApp.isActive, !areAllPinsHidden else { return false }
         if let border = NSApp.keyWindow as? GroupBorderPanel {
-            border.onSendToAI?()
+            border.onBlockedSendToAI?()
             return true
         }
         if let backdrop = NSApp.keyWindow as? GroupBackdropPanel {
-            backdrop.onSendToAI?()
+            backdrop.onBlockedSendToAI?()
             return true
         }
         if let keyPin = live.first(where: { $0.window === NSApp.keyWindow && !$0.isHiddenForEditing }) {
@@ -1169,7 +1174,7 @@ final class PinWindowController {
         if let hoveredBorder = NSApp.windows.compactMap({ $0 as? GroupBorderPanel }).last(where: {
             $0.isVisible && PinMagnetRegistry.shared.memberCount($0.groupID) >= 2 && NSMouseInRect(mouse, $0.frame, false)
         }) {
-            hoveredBorder.onSendToAI?()
+            hoveredBorder.onBlockedSendToAI?()
             return true
         }
         if let hoveredPin = live.last(where: {
@@ -1181,7 +1186,7 @@ final class PinWindowController {
         if let hoveredBackdrop = NSApp.windows.compactMap({ $0 as? GroupBackdropPanel }).last(where: {
             $0.isVisible && PinMagnetRegistry.shared.memberCount($0.groupID) >= 2 && NSMouseInRect(mouse, $0.frame, false)
         }) {
-            hoveredBackdrop.onSendToAI?()
+            hoveredBackdrop.onBlockedSendToAI?()
             return true
         }
         guard let fallback = live.last(where: { !$0.isHiddenForEditing && $0.window.isVisible }) else {

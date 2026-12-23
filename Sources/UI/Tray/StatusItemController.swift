@@ -28,6 +28,7 @@ final class StatusItemController: NSObject {
     func setup(coordinator: AppCoordinator) {
         self.coordinator = coordinator
         _ = buildMenu()
+        TrayPopoverController.shared.scheduleStartupStatusBarHook()
         Log.event(.tray, "tray.setup.menuOnly", [:])
     }
 
@@ -170,6 +171,7 @@ final class StatusItemController: NSObject {
         )
         textClipboardItem.image = Self.symbolIcon("doc.on.clipboard", accessibilityDescription: "文本历史")
         textClipboardItem.target = self
+        textClipboardItem.isHidden = !settings.textClipboardEnabled
         self.textClipboardItem = textClipboardItem
         menu.addItem(textClipboardItem)
 
@@ -256,6 +258,7 @@ final class StatusItemController: NSObject {
             recordGIFItem?.title = "录制 GIF  \(HotkeySpec.display(settings.hotkeyRecordGIF))"
             recordVideoItem?.title = "录制视频  \(HotkeySpec.display(settings.hotkeyRecordVideo))"
             historySpotlightItem?.title = "搜索视觉记忆  \(HotkeySpec.display(settings.hotkeyHistorySpotlight))"
+            textClipboardItem?.isHidden = !settings.textClipboardEnabled
             textClipboardItem?.title = Self.textClipboardMenuTitle(hotkey: settings.hotkeyTextClipboard)
         }
         guard let rootMenu else { return }

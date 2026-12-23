@@ -25,8 +25,7 @@ final class GroupBackdropPanel: NSPanel {
     var onDragEnd: (() -> Void)?
     var onCloseGroup: (() -> Void)?
     var onQuickCopy: (() -> Void)?
-    var onSendToAI: (() -> Void)?
-    var onSendToAIContextMenu: ((NSView) -> Void)?
+    var onBlockedSendToAI: (() -> Void)?
 
     private var backdropView: GroupBackdropView {
         contentView as! GroupBackdropView
@@ -67,12 +66,9 @@ final class GroupBackdropPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if PinWindowController.matchesSendToAIHotkey(event) {
-            onSendToAI?()
-            return true
-        }
-        if PinWindowController.matchesSendToAIMenuHotkey(event) {
-            onSendToAIContextMenu?(backdropView)
+        if PinWindowController.matchesSendToAIHotkey(event)
+            || PinWindowController.matchesSendToAIMenuHotkey(event) {
+            onBlockedSendToAI?()
             return true
         }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -212,10 +208,10 @@ private final class GroupBackdropView: NSView {
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
             panel?.onCloseGroup?()
-        } else if PinWindowController.matchesSendToAIHotkey(event) {
-            panel?.onSendToAI?()
-        } else if PinWindowController.matchesSendToAIMenuHotkey(event) {
-            panel?.onSendToAIContextMenu?(self)
+        } else if PinWindowController.matchesSendToAIHotkey(event)
+            || PinWindowController.matchesSendToAIMenuHotkey(event) {
+            panel?.onBlockedSendToAI?()
+            return
         } else {
             super.keyDown(with: event)
         }
@@ -236,7 +232,7 @@ private final class GroupBackdropView: NSView {
 /// 拼贴组顶栏覆盖窗（Apple Liquid Glass 单枚居中悬浮胶囊，仅占胶囊自身区域，绝不遮挡下方卡片）：
 ///
 /// - 距磨砂托盘顶缘 10pt 独立悬空：
-///   [ ⊞ 已拼贴 · N 张（抓手可整组拖） | 合并拼图 | 复制 | 拆分 | × 关闭整组 ]
+///   [ ⊞ 已拼贴 · N 张 | 合并拼图 | 复制 | 拆分 | × ]
 /// - 允许成为 key 窗口并响应 Esc 关闭整组。
 @MainActor
 final class GroupBorderPanel: NSPanel {
@@ -250,10 +246,8 @@ final class GroupBorderPanel: NSPanel {
 
     /// 「合并拼图」回调
     var onAssemble: (() -> Void)?
-    /// 「发给 AI」回调
-    var onSendToAI: (() -> Void)?
-    /// 「发给 AI」右键切宿主菜单回调
-    var onSendToAIContextMenu: ((NSView) -> Void)?
+    /// 未合并拼贴组禁止直接发给 AI 时的提示回调
+    var onBlockedSendToAI: (() -> Void)?
     /// 「直接复制拼图」回调
     var onQuickCopy: (() -> Void)?
     /// 「拆分」回调
@@ -295,16 +289,18 @@ final class GroupBorderPanel: NSPanel {
     }
 
     @objc func handleAssemble() { onAssemble?() }
-    @objc func handleSendToAI() { onSendToAI?() }
     @objc func handleQuickCopy() { onQuickCopy?() }
     @objc func handleUngroup() { onUngroup?() }
     @objc func handleCloseGroup() { onCloseGroup?() }
+
+    func pulseAssembleButton() {
+        borderView.pulseAssembleButton()
+    }
 
     /// 按成员 union rect（全局 Y-up）刷新顶栏悬浮胶囊的位置与计数
     func refresh(count: Int, union: CGRect) {
         borderView.memberCount = count
         borderView.refreshStatusText()
-        borderView.refreshSendToAITooltip()
         let pillW = borderView.preferredPillWidth()
         let pillH = Self.pillHeight
         let m = Self.shadowMargin
@@ -342,12 +338,9 @@ final class GroupBorderPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if PinWindowController.matchesSendToAIHotkey(event) {
-            onSendToAI?()
-            return true
-        }
-        if PinWindowController.matchesSendToAIMenuHotkey(event) {
-            borderView.presentSendToAIMenu()
+        if PinWindowController.matchesSendToAIHotkey(event)
+            || PinWindowController.matchesSendToAIMenuHotkey(event) {
+            onBlockedSendToAI?()
             return true
         }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -382,10 +375,10 @@ final class GroupBorderPanel: NSPanel {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if event.keyCode == 53 {
             onCloseGroup?()
-        } else if PinWindowController.matchesSendToAIHotkey(event) {
-            onSendToAI?()
-        } else if PinWindowController.matchesSendToAIMenuHotkey(event) {
-            borderView.presentSendToAIMenu()
+        } else if PinWindowController.matchesSendToAIHotkey(event)
+            || PinWindowController.matchesSendToAIMenuHotkey(event) {
+            onBlockedSendToAI?()
+            return
         } else if (event.keyCode == 36 || event.keyCode == 76), mods.isEmpty, triggerPrimaryAction() {
             return
         } else {
@@ -447,7 +440,6 @@ final class GroupBorderView: NSView {
     private let statusLabel = NSTextField(labelWithString: "")
     private let divider = GroupHairlineView()
     private let assembleButton = CollageActionButton(title: "合并拼图", symbol: "rectangle.stack", primary: true)
-    private let sendToAIButton = CollageSecondaryButton(title: "发给 AI", image: TBIcon.image(.sendToAI, pointSize: 10.5))
     private let quickCopyButton = CollageSecondaryButton(title: "复制", symbol: "doc.on.doc")
     private let ungroupButton = CollageSecondaryButton(title: "拆分")
     private let closeGroupButton = CollageIconCloseButton()
@@ -500,10 +492,6 @@ final class GroupBorderView: NSView {
         divider.widthAnchor.constraint(equalToConstant: 0.5).isActive = true
         divider.heightAnchor.constraint(equalToConstant: 14).isActive = true
 
-        sendToAIButton.dynamicTooltipProvider = {
-            AppCoordinatorShared.coordinator?.aiTargetTooltipText() ?? "发给 AI · ⌘↩（右键切目标）"
-        }
-        refreshSendToAITooltip()
         quickCopyButton.toolTip = "直接复制拼图"
         ungroupButton.toolTip = "拆分拼贴组"
         closeGroupButton.toolTip = "关闭整组 (Esc)"
@@ -515,7 +503,6 @@ final class GroupBorderView: NSView {
         pillStack.addArrangedSubview(dragCluster)
         pillStack.addArrangedSubview(divider)
         pillStack.addArrangedSubview(assembleButton)
-        pillStack.addArrangedSubview(sendToAIButton)
         pillStack.addArrangedSubview(quickCopyButton)
         pillStack.addArrangedSubview(ungroupButton)
         pillStack.addArrangedSubview(closeGroupButton)
@@ -528,11 +515,6 @@ final class GroupBorderView: NSView {
     func connectActions(to panel: GroupBorderPanel) {
         assembleButton.target = panel
         assembleButton.action = #selector(GroupBorderPanel.handleAssemble)
-        sendToAIButton.target = panel
-        sendToAIButton.action = #selector(GroupBorderPanel.handleSendToAI)
-        sendToAIButton.onRightClick = { [weak panel] anchor in
-            panel?.onSendToAIContextMenu?(anchor)
-        }
         quickCopyButton.target = panel
         quickCopyButton.action = #selector(GroupBorderPanel.handleQuickCopy)
         ungroupButton.target = panel
@@ -541,13 +523,29 @@ final class GroupBorderView: NSView {
         closeGroupButton.action = #selector(GroupBorderPanel.handleCloseGroup)
     }
 
-    func refreshSendToAITooltip() {
-        sendToAIButton.toolTip = AppCoordinatorShared.coordinator?.aiTargetTooltipText()
-            ?? "发给 AI · ⌘↩（右键切目标）"
-    }
+    func pulseAssembleButton() {
+        guard !DesignTokens.Motion.reduceMotion else { return }
+        assembleButton.wantsLayer = true
+        guard let layer = assembleButton.layer else { return }
+        let b = layer.bounds
+        guard b.width > 0, b.height > 0 else { return }
+        let anchor = layer.anchorPoint
+        let dx = b.midX - (b.minX + b.width * anchor.x)
+        let dy = b.midY - (b.minY + b.height * anchor.y)
+        var fromTransform = CATransform3DIdentity
+        fromTransform = CATransform3DTranslate(fromTransform, dx, dy, 0)
+        fromTransform = CATransform3DScale(fromTransform, 1.08, 1.08, 1)
+        fromTransform = CATransform3DTranslate(fromTransform, -dx, -dy, 0)
 
-    func presentSendToAIMenu() {
-        panel?.onSendToAIContextMenu?(sendToAIButton)
+        layer.removeAnimation(forKey: "assemble.pulse")
+        let spring = CASpringAnimation(keyPath: "transform")
+        spring.fromValue = NSValue(caTransform3D: fromTransform)
+        spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+        spring.mass = 1.0
+        spring.stiffness = 360
+        spring.damping = 20
+        spring.duration = spring.settlingDuration
+        layer.add(spring, forKey: "assemble.pulse")
     }
 
     func refreshStatusText() {
@@ -595,7 +593,6 @@ final class GroupBorderView: NSView {
         let local = convert(point, from: superview)
         if let hit = super.hitTest(point) {
             if hit === assembleButton || hit.isDescendant(of: assembleButton) { return assembleButton }
-            if hit === sendToAIButton || hit.isDescendant(of: sendToAIButton) { return sendToAIButton }
             if hit === quickCopyButton || hit.isDescendant(of: quickCopyButton) { return quickCopyButton }
             if hit === ungroupButton || hit.isDescendant(of: ungroupButton) { return ungroupButton }
             if hit === closeGroupButton || hit.isDescendant(of: closeGroupButton) { return closeGroupButton }
@@ -614,10 +611,10 @@ final class GroupBorderView: NSView {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         if event.keyCode == 53 {
             panel?.onCloseGroup?()
-        } else if PinWindowController.matchesSendToAIHotkey(event) {
-            panel?.onSendToAI?()
-        } else if PinWindowController.matchesSendToAIMenuHotkey(event) {
-            presentSendToAIMenu()
+        } else if PinWindowController.matchesSendToAIHotkey(event)
+            || PinWindowController.matchesSendToAIMenuHotkey(event) {
+            panel?.onBlockedSendToAI?()
+            return
         } else if (event.keyCode == 36 || event.keyCode == 76), mods.isEmpty,
                   panel?.triggerPrimaryAction() == true {
             return

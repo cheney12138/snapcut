@@ -39,6 +39,7 @@ final class SCKScreenRecorder: ScreenRecording {
     private var cancelRequestedDuringStart = false
 
     private var session: ActiveSession?
+    private var multiSession: MultiDisplayScreenRecorderSession?
     private var progressTimer: Timer?
     /// 实时音频电平轮询（15Hz）：只在 MP4 且启用系统声/麦克风时存在，随录制生命周期释放
     private var audioMeterTimer: Timer?
@@ -60,7 +61,8 @@ final class SCKScreenRecorder: ScreenRecording {
         self.onEvent = onEvent
 
         var effectiveOptions = request.options
-        if effectiveOptions.format == .mp4 && effectiveOptions.captureMicrophone {
+        let isDual = request.isMultiDisplay
+        if (isDual || effectiveOptions.format == .mp4) && effectiveOptions.captureMicrophone {
             let micOK = await Self.ensureMicrophonePermission()
             if cancelRequestedDuringStart { throw CancellationError() }
             if !micOK {
@@ -79,6 +81,7 @@ final class SCKScreenRecorder: ScreenRecording {
             }
         }
 
+        let effectiveFPS = effectiveOptions.effectiveFPS(isDualDisplay: isDual)
         let effectiveRequest = ScreenRecordingRequest(
             regionGlobal: request.regionGlobal,
             displayID: request.displayID,
@@ -88,33 +91,76 @@ final class SCKScreenRecorder: ScreenRecording {
             options: effectiveOptions,
             outputURL: request.outputURL,
             isTemporaryFile: request.isTemporaryFile,
-            includedOverlayWindowIDs: request.includedOverlayWindowIDs
+            includedOverlayWindowIDs: request.includedOverlayWindowIDs,
+            multiDisplayLayout: request.multiDisplayLayout,
+            includedOverlayWindowIDsByDisplay: request.includedOverlayWindowIDsByDisplay
         )
 
-        let active = ActiveSession(request: effectiveRequest) { [weak self] message in
-            Task { @MainActor [weak self] in
-                guard let self, self.isRecording else { return }
-                self.stopProgressTimer()
-                self.stopAudioMeterTimer()
-                self.isRecording = false
-                self.isPaused = false
-                self.session = nil
-                self.onEvent?(.failed(message))
+        if let layout = effectiveRequest.multiDisplayLayout {
+            let active = MultiDisplayScreenRecorderSession(
+                request: effectiveRequest,
+                layout: layout,
+                onInterruptedAndSaved: { [weak self] result, reason in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRecording else { return }
+                        self.stopProgressTimer()
+                        self.stopAudioMeterTimer()
+                        self.isRecording = false
+                        self.isPaused = false
+                        self.multiSession = nil
+                        self.startedWallTime = nil
+                        self.accumulatedActiveBeforePause = 0
+                        self.onEvent?(.interruptedAndSaved(result, reason: reason))
+                    }
+                },
+                onAsyncError: { [weak self] message in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isRecording else { return }
+                        self.stopProgressTimer()
+                        self.stopAudioMeterTimer()
+                        self.isRecording = false
+                        self.isPaused = false
+                        self.multiSession = nil
+                        self.startedWallTime = nil
+                        self.accumulatedActiveBeforePause = 0
+                        self.onEvent?(.failed(message))
+                    }
+                }
+            )
+
+            try await active.start()
+            if cancelRequestedDuringStart {
+                await active.cancel()
+                throw CancellationError()
             }
+            self.multiSession = active
+        } else {
+            let active = ActiveSession(request: effectiveRequest) { [weak self] message in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRecording else { return }
+                    self.stopProgressTimer()
+                    self.stopAudioMeterTimer()
+                    self.isRecording = false
+                    self.isPaused = false
+                    self.session = nil
+                    self.onEvent?(.failed(message))
+                }
+            }
+
+            try await active.start()
+            if cancelRequestedDuringStart {
+                await active.cancel()
+                throw CancellationError()
+            }
+            self.session = active
         }
 
-        try await active.start()
-        if cancelRequestedDuringStart {
-            await active.cancel()
-            throw CancellationError()
-        }
-        self.session = active
         self.isRecording = true
         self.isPaused = false
         self.accumulatedActiveBeforePause = 0
         self.startedWallTime = Date()
         startProgressTimer()
-        if effectiveOptions.format == .mp4,
+        if (isDual || effectiveOptions.format == .mp4),
            effectiveOptions.captureSystemAudio || effectiveOptions.captureMicrophone {
             startAudioMeterTimer()
         }
@@ -122,7 +168,8 @@ final class SCKScreenRecorder: ScreenRecording {
 
         Log.event(.recording, "recording.start", [
             "format": effectiveOptions.format.rawValue,
-            "fps": "\(effectiveOptions.effectiveFPS)",
+            "fps": "\(effectiveFPS)",
+            "multiDisplay": "\(isDual)",
             "sysAudio": "\(effectiveOptions.captureSystemAudio)",
             "mic": "\(effectiveOptions.captureMicrophone)",
             "cursor": "\(effectiveOptions.showCursor)",
@@ -130,13 +177,17 @@ final class SCKScreenRecorder: ScreenRecording {
     }
 
     func pause() async {
-        guard isRecording, !isPaused, let session else { return }
+        guard isRecording, !isPaused, (session != nil || multiSession != nil) else { return }
         isPaused = true
         if let started = startedWallTime {
             accumulatedActiveBeforePause += Date().timeIntervalSince(started)
             startedWallTime = nil
         }
-        await session.pause()
+        if let session {
+            await session.pause()
+        } else if let multiSession {
+            await multiSession.pause()
+        }
         // 暂停时立刻回平：不必等下一个轮询周期，UI 电平条立刻落零
         onEvent?(.audioLevels(system: 0, microphone: 0))
         onEvent?(.paused(elapsed: accumulatedActiveBeforePause))
@@ -146,24 +197,40 @@ final class SCKScreenRecorder: ScreenRecording {
     }
 
     func resume() async {
-        guard isRecording, isPaused, let session else { return }
+        guard isRecording, isPaused, (session != nil || multiSession != nil) else { return }
         isPaused = false
         startedWallTime = Date()
-        await session.resume()
+        if let session {
+            await session.resume()
+        } else if let multiSession {
+            await multiSession.resume()
+        }
         onEvent?(.resumed)
         Log.event(.recording, "recording.resume")
     }
 
     func stop() async throws -> RecordingResult {
-        guard isRecording, let session else { throw RecorderError.notRunning }
+        guard isRecording, (session != nil || multiSession != nil) else { throw RecorderError.notRunning }
         stopProgressTimer()
         stopAudioMeterTimer()
         let activeDuration = currentElapsed()
         isRecording = false
         isPaused = false
+        let currentSession = session
+        let currentMultiSession = multiSession
         self.session = nil
+        self.multiSession = nil
+        startedWallTime = nil
+        accumulatedActiveBeforePause = 0
 
-        let result = try await session.stop(fallbackDuration: activeDuration)
+        let result: RecordingResult
+        if let currentSession {
+            result = try await currentSession.stop(fallbackDuration: activeDuration)
+        } else if let currentMultiSession {
+            result = try await currentMultiSession.stop(fallbackDuration: activeDuration)
+        } else {
+            throw RecorderError.notRunning
+        }
         Log.event(.recording, "recording.stop.ok", [
             "format": result.format.rawValue,
             "px": "\(result.pixelWidth)x\(result.pixelHeight)",
@@ -183,13 +250,23 @@ final class SCKScreenRecorder: ScreenRecording {
         isRecording = false
         isPaused = false
         let currentSession = session
+        let currentMultiSession = multiSession
         session = nil
+        multiSession = nil
         startedWallTime = nil
         accumulatedActiveBeforePause = 0
         if let currentSession {
             await currentSession.cancel()
         }
+        if let currentMultiSession {
+            await currentMultiSession.cancel()
+        }
         Log.event(.recording, "recording.cancelled")
+    }
+
+    func handleDisplayDisconnected(_ displayID: CGDirectDisplayID, reason: String) async {
+        guard isRecording, let multiSession else { return }
+        await multiSession.handleDisplayDisconnected(displayID, reason: reason)
     }
 
     // MARK: - 计时器
@@ -221,13 +298,20 @@ final class SCKScreenRecorder: ScreenRecording {
         progressTimer = nil
     }
 
-    /// 启动音频电平轮询（~15Hz）：只读 `ActiveSession` 的无锁快照，绝不参与编码路径
+    /// 启动音频电平轮询（~15Hz）：只读当前会话的无锁快照，绝不参与编码路径
     private func startAudioMeterTimer() {
         stopAudioMeterTimer()
         let timer = Timer(timeInterval: 0.066, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.isRecording, !self.isPaused, let session = self.session else { return }
-                let levels = session.snapshotAudioLevels()
+                guard let self, self.isRecording, !self.isPaused else { return }
+                let levels: (system: Float, microphone: Float)
+                if let session = self.session {
+                    levels = session.currentAudioLevels()
+                } else if let multiSession = self.multiSession {
+                    levels = multiSession.currentAudioLevels()
+                } else {
+                    return
+                }
                 self.onEvent?(.audioLevels(system: levels.system, microphone: levels.microphone))
             }
         }
@@ -324,13 +408,7 @@ private final class ActiveSession: @unchecked Sendable {
 
     // 实时音频电平（媒体线程写、主线程 15Hz 读）：OSAllocatedUnfairLock 保证跨线程快照无数据竞态、
     // 且临界区只有几个浮点赋值，绝不阻塞 SCStream 采样回调
-    private struct AudioLevelState: Sendable {
-        var system: Float = 0
-        var microphone: Float = 0
-        var systemUpdatedAt: CFTimeInterval = 0
-        var micUpdatedAt: CFTimeInterval = 0
-    }
-    private let audioLevelLock = OSAllocatedUnfairLock(initialState: AudioLevelState())
+    private let audioLevelMeter = RecordingAudioLevelMeter()
 
     // GIF 写入器（仅 gifEncodeQueue 独占，纯 Swift 实时静止帧去重 + Median-Cut 全局调色板 + 脏矩形 LZW）
     private static let gifMaxLongEdge = 1280
@@ -538,7 +616,7 @@ private final class ActiveSession: @unchecked Sendable {
                 }
                 isPaused = true
                 // 暂停即清空电平，避免 UI 电平条卡在暂停前的瞬间值
-                resetAudioLevels()
+                audioLevelMeter.reset()
                 let nowHost = CMClockGetTime(CMClockGetHostTimeClock())
                 pauseBeganHostTime = nowHost
                 if request.options.format == .gif {
@@ -649,7 +727,7 @@ private final class ActiveSession: @unchecked Sendable {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             mediaQueue.async { [self] in
                 isStopped = true
-                resetAudioLevels()
+                audioLevelMeter.reset()
                 assetWriter?.cancelWriting()
                 assetWriter = nil
                 videoInput = nil
@@ -717,7 +795,7 @@ private final class ActiveSession: @unchecked Sendable {
             // （两条独立音轨播出去没有增益控制，重叠段会硬削顶；单轨也让播放器兼容性最好）
             let mixInput = AVAssetWriterInput(
                 mediaType: .audio,
-                outputSettings: makeStereoAACSettings(bitRate: 160_000)
+                outputSettings: RecordingAudioHelpers.makeStereoAACSettings(bitRate: 160_000)
             )
             mixInput.expectsMediaDataInRealTime = true
             if writer.canAdd(mixInput) {
@@ -730,7 +808,7 @@ private final class ActiveSession: @unchecked Sendable {
         } else {
             if request.options.captureSystemAudio {
                 // 系统声：48kHz 2ch，128kbps
-                let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: makeStereoAACSettings(bitRate: 128_000))
+                let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: RecordingAudioHelpers.makeStereoAACSettings(bitRate: 128_000))
                 aInput.expectsMediaDataInRealTime = true
                 if writer.canAdd(aInput) {
                     writer.add(aInput)
@@ -740,7 +818,7 @@ private final class ActiveSession: @unchecked Sendable {
 
             if request.options.captureMicrophone {
                 // 麦克风：同样按 48kHz 2ch 编码（归一化器会把单声道人声双耳居中），96kbps
-                let mInput = AVAssetWriterInput(mediaType: .audio, outputSettings: makeStereoAACSettings(bitRate: 96_000))
+                let mInput = AVAssetWriterInput(mediaType: .audio, outputSettings: RecordingAudioHelpers.makeStereoAACSettings(bitRate: 96_000))
                 mInput.expectsMediaDataInRealTime = true
                 if writer.canAdd(mInput) {
                     writer.add(mInput)
@@ -763,26 +841,6 @@ private final class ActiveSession: @unchecked Sendable {
             "mic": "\(request.options.captureMicrophone)",
             "audioMode": audioModeName,
         ])
-    }
-
-    /// 统一的双声道 AAC 配置：两条音轨都写死 48kHz / 2ch，杜绝声道或采样率不匹配导致 AVAssetWriter 失败
-    private func makeStereoAACSettings(bitRate: Int) -> [String: Any] {
-        [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 48_000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: bitRate,
-            AVChannelLayoutKey: Self.stereoChannelLayoutData(),
-        ]
-    }
-
-    /// Stereo 声道布局的序列化字节（AudioChannelLayout 头 12 字节，tag 型布局无附加描述）
-    private static func stereoChannelLayoutData() -> Data {
-        var layout = AudioChannelLayout()
-        layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
-        layout.mNumberChannelDescriptions = 0
-        let headerSize = MemoryLayout<UInt32>.size * 3
-        return withUnsafeBytes(of: &layout) { Data($0.prefix(headerSize)) }
     }
 
     /// GIF 最长边限制为 1280px（偶数对齐，最小 16px），由 SCStream 硬件等比缩放，
@@ -828,7 +886,7 @@ private final class ActiveSession: @unchecked Sendable {
 
         switch type {
         case .screen:
-            guard isCompleteVideoFrame(sampleBuffer),
+            guard RecordingSampleHelpers.isCompleteVideoFrame(sampleBuffer),
                   let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
             let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             // 跨暂停滞留帧（仅 MP4）：恢复前滞留在 SCStream 缓冲里的旧帧会让时间轴回退
@@ -872,7 +930,7 @@ private final class ActiveSession: @unchecked Sendable {
         mediaQueue.async { [self] in
             guard !isStopped else { return }
             isStopped = true
-            resetAudioLevels()
+            audioLevelMeter.reset()
             assetWriter?.cancelWriting()
             assetWriter = nil
             videoInput = nil
@@ -896,16 +954,6 @@ private final class ActiveSession: @unchecked Sendable {
         }
     }
 
-    private func isCompleteVideoFrame(_ sampleBuffer: CMSampleBuffer) -> Bool {
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let info = attachments.first,
-              let statusRaw = info[.status] as? Int,
-              let status = SCFrameStatus(rawValue: statusRaw) else {
-            return false
-        }
-        return status == .complete
-    }
-
     private func appendMP4VideoFrame(_ sampleBuffer: CMSampleBuffer, rawPTS: CMTime, adjustedPTS: CMTime) {
         guard let writer = assetWriter, let vInput = videoInput else { return }
         if !sessionStarted {
@@ -922,7 +970,7 @@ private final class ActiveSession: @unchecked Sendable {
         let adjustedSample: CMSampleBuffer
         if accumulatedPauseOffset == .zero {
             adjustedSample = sampleBuffer
-        } else if let shifted = shiftSampleBufferTime(sampleBuffer, offset: accumulatedPauseOffset) {
+        } else if let shifted = RecordingSampleHelpers.shiftSampleBufferTime(sampleBuffer, offset: accumulatedPauseOffset) {
             adjustedSample = shifted
         } else {
             return
@@ -984,7 +1032,10 @@ private final class ActiveSession: @unchecked Sendable {
         // 电平采集挂在归一化产物上（固定 48k/2ch/Float32，口径跨设备一致），且必须在混音**之前**：
         // 控制栏蓝（系统声）/ 绿（麦克风）两根波形条要各跳各的，不能被混音后的合信号污染。
         // 失败不影响写入主路径
-        recordAudioLevel(Self.computeNormalizedAudioLevel(from: normalized), track: track)
+        audioLevelMeter.record(
+            level: RecordingAudioLevelMeter.computeNormalizedAudioLevel(from: normalized),
+            isSystem: track == .system
+        )
 
         // 混音模式：两路都推给 mixer，由其按 PTS 对齐后吐出新的 chunk（过期包也在 mixer 内部丢弃）
         if let mixer = audioMixer, mixedAudioInput != nil {
@@ -1088,124 +1139,9 @@ private final class ActiveSession: @unchecked Sendable {
 
     // MARK: - 实时音频电平
 
-    /// 写入一包音频的感知电平：与上一快照做轻微平滑保留（`max` + 0.65 衰减），
-    /// 避免 15Hz 轮询漏掉短促音节（说话停顿/音节间隙不会瞬间闪成 0）。
-    private func recordAudioLevel(_ level: Float, track: AudioTrack) {
-        let now = CACurrentMediaTime()
-        // 临界区只捕获 Float/CFTimeInterval（均 Sendable）；枚举 switch 放锁外，不把 AudioTrack 带进 @Sendable 闭包
-        switch track {
-        case .system:
-            audioLevelLock.withLock { state in
-                state.system = max(level, state.system * 0.65)
-                state.systemUpdatedAt = now
-            }
-        case .microphone:
-            audioLevelLock.withLock { state in
-                state.microphone = max(level, state.microphone * 0.65)
-                state.micUpdatedAt = now
-            }
-        }
-    }
-
     /// 读取当前电平快照（线程安全，主线程 15Hz 轮询专用）
-    ///
-    /// - 某轨超过 0.25s 没有新包（系统静音 / 无声输出 / 麦克风静音）直接归零；
-    /// - 读完对内部峰值做一次轻微衰减，保证声音结束后迅速自然回落，不会卡在高位。
-    func snapshotAudioLevels() -> (system: Float, microphone: Float) {
-        let now = CACurrentMediaTime()
-        return audioLevelLock.withLock { state in
-            if now - state.systemUpdatedAt > 0.25 { state.system = 0 }
-            if now - state.micUpdatedAt > 0.25 { state.microphone = 0 }
-            let snapshot = (system: state.system, microphone: state.microphone)
-            state.system = Self.decayedLevel(state.system)
-            state.microphone = Self.decayedLevel(state.microphone)
-            return snapshot
-        }
-    }
-
-    /// 清空电平快照（暂停 / 收尾 / 失败清理）
-    private func resetAudioLevels() {
-        audioLevelLock.withLock { $0 = AudioLevelState() }
-    }
-
-    private static func decayedLevel(_ value: Float) -> Float {
-        let decayed = value * 0.72
-        return decayed < 0.02 ? 0 : decayed
-    }
-
-    /// 计算单个音频包的感知归一化电平（`0.0...1.0`）
-    ///
-    /// - 只接受 Float32 LPCM（归一化器产物），其它格式安全返回 0，不越界不崩溃；
-    /// - 步长 4 跨步抽样求 RMS，再以 dBFS 映射：低于 -54dB 的底噪压成 0，正常语音/音乐落在 0.25~0.90。
-    private static func computeNormalizedAudioLevel(from sampleBuffer: CMSampleBuffer) -> Float {
-        guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let asbdPointer = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription) else {
-            return 0
-        }
-        let asbd = asbdPointer.pointee
-        guard asbd.mFormatID == kAudioFormatLinearPCM,
-              (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0,
-              asbd.mBitsPerChannel == 32 else { return 0 }
-
-        // 先探长度再按需分配：AudioBufferList 是柔性数组，不能直接用栈上定长结构接收多平面数据
-        var neededSize = 0
-        let probeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: &neededSize,
-            bufferListOut: nil,
-            bufferListSize: 0,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: 0,
-            blockBufferOut: nil
-        )
-        guard probeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size else { return 0 }
-
-        let rawPointer = UnsafeMutableRawPointer.allocate(
-            byteCount: neededSize,
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { rawPointer.deallocate() }
-        let listPointer = rawPointer.bindMemory(to: AudioBufferList.self, capacity: 1)
-
-        var blockBuffer: CMBlockBuffer?
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: listPointer,
-            bufferListSize: neededSize,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: 0,
-            blockBufferOut: &blockBuffer
-        )
-        guard status == noErr else { return 0 }
-        // 保留的 block buffer 需活到读完样本：显式引用后随作用域由 ARC 释放
-        withExtendedLifetime(blockBuffer) {}
-
-        let buffers = UnsafeMutableAudioBufferListPointer(listPointer)
-        var sumOfSquares = 0.0
-        var sampleCount = 0.0
-        for buffer in buffers {
-            guard let data = buffer.mData else { continue }
-            let floatCount = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-            guard floatCount > 0 else { continue }
-            // 非交错双声道时每个平面单声道；交错时同平面多声道，两种布局都按 Float 顺序读
-            let samples = data.assumingMemoryBound(to: Float.self)
-            var index = 0
-            while index < floatCount {
-                let value = Double(samples[index])
-                sumOfSquares += value * value
-                sampleCount += 1
-                index += 4
-            }
-        }
-        guard sampleCount > 0 else { return 0 }
-
-        let rms = (sumOfSquares / sampleCount).squareRoot()
-        let db = 20.0 * log10(max(rms, 1e-6))
-        let normalized = (db + 54.0) / 50.0
-        return Float(min(1.0, max(0.0, normalized)))
+    func currentAudioLevels() -> (system: Float, microphone: Float) {
+        audioLevelMeter.snapshot()
     }
 
     private func appendGIFFrame(imageBuffer: CVImageBuffer, adjustedPTS: CMTime) {
@@ -1450,7 +1386,7 @@ private final class ActiveSession: @unchecked Sendable {
             continuation.resume(throwing: SCKScreenRecorder.RecorderError.emptyRecording)
             return
         }
-        resetAudioLevels()
+        audioLevelMeter.reset()
         guard sessionStarted, writtenFrames > 0 else {
             writer.cancelWriting()
             audioMixer?.reset()
@@ -1565,7 +1501,7 @@ private final class ActiveSession: @unchecked Sendable {
         nonisolated(unsafe) let finishedWriter = writer
         writer.finishWriting {
             if finishedWriter.status == .completed {
-                let bytes = Self.fileSize(at: url)
+                let bytes = RecordingSampleHelpers.fileSize(at: url)
                 Log.event(.recording, "recording.mp4.finalize", [
                     "frames": "\(frames)",
                     "duration": String(format: "%.2f", duration),
@@ -1697,8 +1633,60 @@ private final class ActiveSession: @unchecked Sendable {
             continuation.resume(throwing: SCKScreenRecorder.RecorderError.invalidWriter("GIF 封装失败：\(error.localizedDescription)"))
         }
     }
+}
 
-    private func shiftSampleBufferTime(_ sampleBuffer: CMSampleBuffer, offset: CMTime) -> CMSampleBuffer? {
+private final class StreamDelegateProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private weak var owner: ActiveSession?
+
+    init(owner: ActiveSession) {
+        self.owner = owner
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        owner?.handleSampleBuffer(sampleBuffer, of: type)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        owner?.handleStreamError(error)
+    }
+}
+
+// MARK: - 单屏与双屏共享内部辅助组件
+
+enum RecordingAudioHelpers {
+    /// 统一的双声道 AAC 配置：音轨写死 48kHz / 2ch，杜绝声道或采样率不匹配导致 AVAssetWriter 失败
+    static func makeStereoAACSettings(bitRate: Int) -> [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: bitRate,
+            AVChannelLayoutKey: stereoChannelLayoutData(),
+        ]
+    }
+
+    /// Stereo 声道布局的序列化字节（AudioChannelLayout 头 12 字节，tag 型布局无附加描述）
+    static func stereoChannelLayoutData() -> Data {
+        var layout = AudioChannelLayout()
+        layout.mChannelLayoutTag = kAudioChannelLayoutTag_Stereo
+        layout.mNumberChannelDescriptions = 0
+        let headerSize = MemoryLayout<UInt32>.size * 3
+        return withUnsafeBytes(of: &layout) { Data($0.prefix(headerSize)) }
+    }
+}
+
+enum RecordingSampleHelpers {
+    static func isCompleteVideoFrame(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let info = attachments.first,
+              let statusRaw = info[.status] as? Int,
+              let status = SCFrameStatus(rawValue: statusRaw) else {
+            return false
+        }
+        return status == .complete
+    }
+
+    static func shiftSampleBufferTime(_ sampleBuffer: CMSampleBuffer, offset: CMTime) -> CMSampleBuffer? {
         var count: CMItemCount = 0
         guard CMSampleBufferGetSampleTimingInfoArray(
             sampleBuffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count
@@ -1728,25 +1716,126 @@ private final class ActiveSession: @unchecked Sendable {
         return err == noErr ? copy : nil
     }
 
-    private static func fileSize(at url: URL) -> Int64 {
+    static func fileSize(at url: URL) -> Int64 {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
               let num = attrs[.size] as? NSNumber else { return 0 }
         return num.int64Value
     }
 }
 
-private final class StreamDelegateProxy: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private weak var owner: ActiveSession?
-
-    init(owner: ActiveSession) {
-        self.owner = owner
+/// 线程安全的实时音频电平计量器（媒体队列写入、主线程 15Hz 读取）
+final class RecordingAudioLevelMeter: @unchecked Sendable {
+    private struct State: Sendable {
+        var system: Float = 0
+        var microphone: Float = 0
+        var systemUpdatedAt: CFTimeInterval = 0
+        var micUpdatedAt: CFTimeInterval = 0
     }
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        owner?.handleSampleBuffer(sampleBuffer, of: type)
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    func record(level: Float, isSystem: Bool) {
+        let now = CACurrentMediaTime()
+        if isSystem {
+            lock.withLock { state in
+                state.system = max(level, state.system * 0.65)
+                state.systemUpdatedAt = now
+            }
+        } else {
+            lock.withLock { state in
+                state.microphone = max(level, state.microphone * 0.65)
+                state.micUpdatedAt = now
+            }
+        }
     }
 
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        owner?.handleStreamError(error)
+    func snapshot() -> (system: Float, microphone: Float) {
+        let now = CACurrentMediaTime()
+        return lock.withLock { state in
+            if now - state.systemUpdatedAt > 0.25 { state.system = 0 }
+            if now - state.micUpdatedAt > 0.25 { state.microphone = 0 }
+            let snapshot = (system: state.system, microphone: state.microphone)
+            state.system = Self.decayedLevel(state.system)
+            state.microphone = Self.decayedLevel(state.microphone)
+            return snapshot
+        }
+    }
+
+    func reset() {
+        lock.withLock { $0 = State() }
+    }
+
+    private static func decayedLevel(_ value: Float) -> Float {
+        let decayed = value * 0.72
+        return decayed < 0.02 ? 0 : decayed
+    }
+
+    /// 计算单个音频包的感知归一化电平（`0.0...1.0`）
+    static func computeNormalizedAudioLevel(from sampleBuffer: CMSampleBuffer) -> Float {
+        guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPointer = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription) else {
+            return 0
+        }
+        let asbd = asbdPointer.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM,
+              (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0,
+              asbd.mBitsPerChannel == 32 else { return 0 }
+
+        var neededSize = 0
+        let probeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: nil
+        )
+        guard probeStatus == noErr, neededSize >= MemoryLayout<AudioBufferList>.size else { return 0 }
+
+        let rawPointer = UnsafeMutableRawPointer.allocate(
+            byteCount: neededSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPointer.deallocate() }
+        let listPointer = rawPointer.bindMemory(to: AudioBufferList.self, capacity: 1)
+
+        var blockBuffer: CMBlockBuffer?
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: listPointer,
+            bufferListSize: neededSize,
+            blockBufferAllocator: kCFAllocatorDefault,
+            blockBufferMemoryAllocator: kCFAllocatorDefault,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return 0 }
+        withExtendedLifetime(blockBuffer) {}
+
+        let buffers = UnsafeMutableAudioBufferListPointer(listPointer)
+        var sumOfSquares = 0.0
+        var sampleCount = 0.0
+        for buffer in buffers {
+            guard let data = buffer.mData else { continue }
+            let floatCount = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
+            guard floatCount > 0 else { continue }
+            let samples = data.assumingMemoryBound(to: Float.self)
+            var index = 0
+            while index < floatCount {
+                let value = Double(samples[index])
+                sumOfSquares += value * value
+                sampleCount += 1
+                index += 4
+            }
+        }
+        guard sampleCount > 0 else { return 0 }
+
+        let rms = (sumOfSquares / sampleCount).squareRoot()
+        let db = 20.0 * log10(max(rms, 1e-6))
+        let normalized = (db + 54.0) / 50.0
+        return Float(min(1.0, max(0.0, normalized)))
     }
 }

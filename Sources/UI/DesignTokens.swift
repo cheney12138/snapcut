@@ -115,6 +115,11 @@ enum DesignTokens {
         ap.isDark ? NSColor.white.withAlphaComponent(0.045)
                   : NSColor.black.withAlphaComponent(0.04)
     }
+    /// 托盘浮窗纯 GPU 半透明底色（无 CABackdropLayer，确保整卡刚体入/退场零分层、零闪烁）
+    static let trayPopoverFill = NSColor(name: "dt.trayPopoverFill") { ap in
+        ap.isDark ? NSColor(srgbRed: 0.11, green: 0.11, blue: 0.13, alpha: 0.92)
+                  : NSColor(srgbRed: 0.97, green: 0.97, blue: 0.98, alpha: 0.94)
+    }
 
     // MARK: - 2. 玻璃材质三档（配方即最终值，不再手工叠色调灰）
 
@@ -720,18 +725,39 @@ final class OuterShadowView: NSView {
             ambientLightAlpha: 0.20,
             ambientDarkAlpha: 0.38
         )
+
+        /// 菜单栏快捷面板双层光学影（适配顶部 10pt / 左右 18pt / 底部 26pt 非对称舞台留白）
+        static let popover = Spec(
+            contactRadius: 1.1,
+            contactOffset: CGSize(width: 0, height: -0.5),
+            contactLightAlpha: 0.20,
+            contactDarkAlpha: 0.46,
+            ambientRadius: 11.5,
+            ambientOffset: CGSize(width: 0, height: -5.0),
+            ambientInset: CGSize(width: 2.0, height: 1.5),
+            ambientLightAlpha: 0.17,
+            ambientDarkAlpha: 0.36
+        )
     }
 
     private let spec: Spec
-    private let margin: CGFloat
+    private let insets: NSEdgeInsets
     private let cornerRadius: CGFloat
     private let ambientLayer = CALayer()
     private let contactLayer = CALayer()
     private let cutoutMask = CAShapeLayer()
 
-    init(spec: Spec, margin: CGFloat, cornerRadius: CGFloat) {
+    convenience init(spec: Spec, margin: CGFloat, cornerRadius: CGFloat) {
+        self.init(
+            spec: spec,
+            insets: NSEdgeInsets(top: margin, left: margin, bottom: margin, right: margin),
+            cornerRadius: cornerRadius
+        )
+    }
+
+    init(spec: Spec, insets: NSEdgeInsets, cornerRadius: CGFloat) {
         self.spec = spec
-        self.margin = margin
+        self.insets = insets
         self.cornerRadius = cornerRadius
         super.init(frame: .zero)
         wantsLayer = true
@@ -768,7 +794,12 @@ final class OuterShadowView: NSView {
     }
 
     func refreshGeometry() {
-        let panelRect = bounds.insetBy(dx: margin, dy: margin)
+        let panelRect = CGRect(
+            x: insets.left,
+            y: insets.bottom,
+            width: bounds.width - insets.left - insets.right,
+            height: bounds.height - insets.top - insets.bottom
+        )
         guard panelRect.width > 2, panelRect.height > 2 else { return }
 
         let localPillRect = CGRect(origin: .zero, size: panelRect.size)

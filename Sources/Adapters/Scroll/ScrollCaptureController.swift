@@ -203,16 +203,19 @@ private actor ScrollStreamBox {
         try Task.checkCancellation()
         guard currentGeneration == generation else { return }
 
-        // 若刚把设置窗 orderFront 回屏，WindowServer 可能延迟一帧才纳入 onScreen 列表；未命中时补等 35ms 重查一次
+        // 若刚把设置窗 orderFront 回屏，WindowServer 可能延迟一帧才纳入 onScreen 列表，
+        // 且刚入屏的 NSVisualEffectView(.behindWindow) 材质需要约 45ms 完成首帧合成，再开流抓首帧
         if !includedOwnWindowIDs.isEmpty {
             let matchedCount = content.windows.filter { includedOwnWindowIDs.contains($0.windowID) }.count
+            try? await Task.sleep(for: .milliseconds(45))
+            try Task.checkCancellation()
+            guard currentGeneration == generation else { return }
             if matchedCount == 0 {
-                try? await Task.sleep(for: .milliseconds(35))
-                try Task.checkCancellation()
-                guard currentGeneration == generation else { return }
                 content = try await SCShareableContent.excludingDesktopWindows(
                     false, onScreenWindowsOnly: true
                 )
+                try Task.checkCancellation()
+                guard currentGeneration == generation else { return }
             }
         }
 

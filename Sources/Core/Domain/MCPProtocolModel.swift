@@ -304,12 +304,15 @@ public struct MCPJSONRPCResponse: Equatable, Codable, Sendable {
 /// MCP 工具参数校验错误
 public enum MCPParamError: Error, Equatable, Sendable, CustomStringConvertible {
     case missingRequired(String)
+    case invalidType(String, expected: String)
     case invalidValue(String, String)
 
     public var description: String {
         switch self {
         case .missingRequired(let key):
             return "Missing required parameter: \(key)"
+        case .invalidType(let key, let expected):
+            return "Invalid parameter '\(key)': must be a \(expected)"
         case .invalidValue(let key, let reason):
             return "Invalid parameter '\(key)': \(reason)"
         }
@@ -342,13 +345,15 @@ public enum MCPProtocol {
     public static let supportedVersions: [String] = ["2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
     public static let serverName = "snapcut-mcp"
-    public static let serverVersion = "0.8.3"
+    public static let serverVersion = "0.8.4"
+    public static let supportedMediaFileExtensions: Set<String> = ["mp4", "mov", "m4v", "gif"]
 
     public static let serverInstructions: String = """
     Snapcut local visual memory bridge (100% offline, read-only). Follow a 3-step funnel to save vision tokens:
     1. Filter first (0 vision tokens): use list_captures(since_minutes, before, offset, has_text, has_annotations, starred_only, app, text_mode) or search_visual_memory(query, before, offset) to narrow down relevant captures; paginate with before/next_before on list_captures or offset/next_offset on search.
-    2. Read text first (0 vision tokens): prefer read_capture_text or list_captures(text_mode="full") whenever you only need OCR text, errors, logs, URLs, window_title, created_at_local, or annotation_text (user notes & boxed-region OCR).
-    3. Fetch pixels only for visual inspection (layout, styling, colors, icons, UI bugs): call get_capture_image or get_recording_storyboard. Omit id or pass id="latest" (with optional filters like app/has_text/has_annotations/since_minutes) to fetch the latest match in one call.
+    2. Read text & motion diagnostics first (0 vision tokens): prefer read_capture_text or list_captures(text_mode="full") whenever you only need OCR text, errors, logs, URLs, window_title, created_at_local, or annotation_text (user notes & boxed-region OCR). For screen recordings/GIFs, read_capture_text also runs 0-token motion diagnostics (returning active segments, hitch/freeze alerts, Active BBox, click/hotkey timeline, and optional include_frame_table=true with start_sec/end_sec).
+    3. Fetch pixels only for visual inspection (layout, styling, colors, icons, UI bugs): call get_capture_image or get_recording_storyboard. For recordings, use get_recording_storyboard with auto_crop=true, crop_roi, sampling_mode="dense", and max_frames up to 16 for targeted local-window drilldown. Omit id or pass id="latest" (with optional filters like app/has_text/has_annotations/since_minutes) to fetch the latest match in one call.
+    4. Local media paths (.mp4, .mov, .m4v, .gif): whenever the user shares, pastes, or drags a local .mp4, .mov, .m4v, or .gif path, DO NOT raw-sample the video directly — call read_capture_text(file_path=...) first (0 vision tokens, auto-matches Snapcut click telemetry if present), then call get_recording_storyboard(file_path=..., start_sec, end_sec, auto_crop=true, sampling_mode="dense") only when visual frames are needed.
     """
 
     public static let toolDefinitions: [MCPToolDefinition] = [
@@ -470,14 +475,18 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .readCaptureText,
-            description: "Read full OCR text, user annotation manifest, and source window metadata of a screenshot with ZERO vision tokens. Prefer this over get_capture_image whenever you only need text, logs, errors, URLs, or annotations. Omit id or pass 'latest' (with optional app/has_text/has_annotations/since_minutes/starred_only filters) to read the most recent match in one call.",
+            description: "Read full OCR text, user annotation manifest, and source window metadata of a screenshot—or run 0-token motion diagnostics (active segments, hitch/freeze alerts, Active BBox, click/hotkey timeline, and optional per-frame table) on a screen recording/GIF—with ZERO vision tokens. Prefer this over get_capture_image or get_recording_storyboard first. Pass file_path for any local .mp4/.mov/.m4v/.gif (auto-matching Snapcut history & click telemetry when available), or omit id / pass 'latest' (with optional app/has_text/has_annotations/since_minutes/starred_only filters) to read the most recent match in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "id": .object([
                         "type": .string("string"),
-                        "description": .string("Capture ID, or 'latest' (default when omitted) to read the most recent matching screenshot."),
+                        "description": .string("Capture ID, or 'latest' (default when omitted) to read the most recent matching capture."),
                         "default": .string("latest"),
+                    ]),
+                    "file_path": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional absolute or ~/ local path to a .mp4, .mov, .m4v, or .gif file. Takes precedence over id and auto-matches Snapcut history & click telemetry when available."),
                     ]),
                     "app": .object([
                         "type": .string("string"),
@@ -508,6 +517,21 @@ public enum MCPProtocol {
                     "refresh_ocr": .object([
                         "type": .string("boolean"),
                         "description": .string("When true, re-run macOS Vision OCR directly on the clean base image instead of using the cached index."),
+                        "default": .bool(false),
+                    ]),
+                    "start_sec": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional start timestamp in seconds when inspecting a recording's motion diagnostics."),
+                        "minimum": .double(0.0),
+                    ]),
+                    "end_sec": .object([
+                        "type": .string("number"),
+                        "description": .string("Optional end timestamp in seconds when inspecting a recording's motion diagnostics."),
+                        "minimum": .double(0.0),
+                    ]),
+                    "include_frame_table": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true on a recording, append a compact per-frame motion table (t_s | dt_ms | mad% | changed%)."),
                         "default": .bool(false),
                     ]),
                 ]),
@@ -616,7 +640,7 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .getRecordingStoryboard,
-            description: "Generate a storyboard contact sheet and click/hotkey timeline for a screen recording or GIF. Omit id or pass 'latest' (optionally with app/since_minutes/starred_only) to inspect the most recent recording in one call.",
+            description: "Generate a storyboard contact sheet and click/hotkey timeline for a screen recording or GIF. Supports file_path for any local .mp4/.mov/.m4v/.gif (auto-matching Snapcut history & click telemetry when available), auto_crop, custom crop_roi, sampling_mode ('event' | 'dense'), and up to 16 frames for targeted visual drilldown. Omit id or pass 'latest' (optionally with app/since_minutes/starred_only) to inspect the most recent recording in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -624,6 +648,10 @@ public enum MCPProtocol {
                         "type": .string("string"),
                         "description": .string("Capture ID of the screen recording, or 'latest' (default when omitted) for the most recent recording."),
                         "default": .string("latest"),
+                    ]),
+                    "file_path": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional absolute or ~/ local path to a .mp4, .mov, .m4v, or .gif file. Takes precedence over id and auto-matches Snapcut history & click telemetry when available."),
                     ]),
                     "app": .object([
                         "type": .string("string"),
@@ -650,15 +678,38 @@ public enum MCPProtocol {
                     ]),
                     "max_frames": .object([
                         "type": .string("integer"),
-                        "description": .string("Maximum storyboard keyframes to sample (2-8)."),
+                        "description": .string("Maximum storyboard keyframes to sample (2-16)."),
                         "minimum": .int(2),
-                        "maximum": .int(8),
+                        "maximum": .int(16),
                         "default": .int(6),
                     ]),
                     "show_clicks": .object([
                         "type": .string("boolean"),
                         "description": .string("Whether to overlay click markers onto storyboard frames."),
                         "default": .bool(true),
+                    ]),
+                    "auto_crop": .object([
+                        "type": .string("boolean"),
+                        "description": .string("When true, automatically crop storyboard frames to the active motion bounding box when area <= 0.65 and size >= 120px."),
+                        "default": .bool(false),
+                    ]),
+                    "crop_roi": .object([
+                        "type": .string("object"),
+                        "description": .string("Optional normalized crop ROI {x, y, width, height} (also accepts w/h) in [0.0, 1.0]."),
+                        "properties": .object([
+                            "x": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                            "y": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                            "width": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                            "height": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                            "w": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                            "h": .object(["type": .string("number"), "minimum": .double(0.0), "maximum": .double(1.0)]),
+                        ]),
+                    ]),
+                    "sampling_mode": .object([
+                        "type": .string("string"),
+                        "description": .string("Storyboard sampling strategy: 'event' (keyframes around clicks, shortcuts, hitches, and visual peaks) or 'dense' (uniform high-density sampling)."),
+                        "enum": .array([.string("event"), .string("dense")]),
+                        "default": .string("event"),
                     ]),
                 ]),
                 "required": .array([]),
@@ -958,6 +1009,118 @@ public enum MCPProtocol {
         }
 
         return CGRect(x: minX, y: minY, width: clampedW, height: clampedH)
+    }
+
+    /// 解析可选 `crop_roi` 对象（兼容 `width`/`w` 与 `height`/`h`，严格校验 `[0, 1]` 合法范围）
+    public static func parseOptionalCropROI(in arguments: [String: MCPJSONValue]) throws -> NormalizedCropROI? {
+        guard let rawValue = arguments["crop_roi"], rawValue != .null else {
+            return nil
+        }
+        guard let obj = rawValue.objectValue else {
+            throw MCPParamError.invalidValue("crop_roi", "must be an object with x, y, width/w, height/h")
+        }
+
+        func extractFinite(_ keys: [String], label: String) throws -> Double {
+            for key in keys {
+                if let val = obj[key], val != .null {
+                    guard let num = val.doubleValue else {
+                        throw MCPParamError.invalidValue("crop_roi", "\(label) must be a number")
+                    }
+                    guard num.isFinite else {
+                        throw MCPParamError.invalidValue("crop_roi", "\(label) must be a finite number")
+                    }
+                    return num
+                }
+            }
+            throw MCPParamError.invalidValue("crop_roi", "missing required field '\(label)'")
+        }
+
+        let x = try extractFinite(["x"], label: "x")
+        let y = try extractFinite(["y"], label: "y")
+        let w = try extractFinite(["width", "w"], label: "width")
+        let h = try extractFinite(["height", "h"], label: "height")
+
+        guard x >= 0.0, x <= 1.0, y >= 0.0, y <= 1.0 else {
+            throw MCPParamError.invalidValue("crop_roi", "x and y must be in [0.0, 1.0]")
+        }
+        guard w > 0.01, w <= 1.0, h > 0.01, h <= 1.0 else {
+            throw MCPParamError.invalidValue("crop_roi", "width and height must be in (0.01, 1.0]")
+        }
+        guard x + w <= 1.0 + 1e-6, y + h <= 1.0 + 1e-6 else {
+            throw MCPParamError.invalidValue("crop_roi", "crop_roi exceeds [0.0, 1.0] bounds")
+        }
+        guard let roi = NormalizedCropROI(x: x, y: y, width: w, height: h) else {
+            throw MCPParamError.invalidValue("crop_roi", "invalid normalized ROI")
+        }
+        return roi
+    }
+
+    /// 解析可选的本地录屏/GIF 绝对路径（支持 ~ 展开、去首尾空白与成对引号、校验媒体扩展名）
+    public static func parseOptionalLocalMediaFilePath(
+        in arguments: [String: MCPJSONValue],
+        homeDirectoryPath: String
+    ) throws -> String? {
+        guard let rawValue = arguments["file_path"], rawValue != .null else {
+            return nil
+        }
+        guard let rawString = rawValue.stringValue else {
+            throw MCPParamError.invalidType("file_path", expected: "string")
+        }
+
+        var trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count >= 2,
+           (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
+            || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'")) {
+            trimmed = String(trimmed.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !trimmed.isEmpty else {
+            throw MCPParamError.invalidValue("file_path", "must not be empty")
+        }
+
+        let expanded: String
+        if trimmed == "~" || trimmed.hasPrefix("~/") {
+            var trimmedHome = homeDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmedHome.count > 1 && trimmedHome.hasSuffix("/") {
+                trimmedHome.removeLast()
+            }
+            if trimmed == "~" {
+                expanded = trimmedHome
+            } else {
+                let suffix = String(trimmed.dropFirst(2))
+                expanded = trimmedHome == "/" ? "/\(suffix)" : "\(trimmedHome)/\(suffix)"
+            }
+        } else {
+            expanded = trimmed
+        }
+
+        guard expanded.hasPrefix("/") else {
+            throw MCPParamError.invalidValue("file_path", "must be an absolute local file path")
+        }
+
+        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+        let ext = URL(fileURLWithPath: standardized).pathExtension.lowercased()
+        guard supportedMediaFileExtensions.contains(ext) else {
+            throw MCPParamError.invalidValue(
+                "file_path",
+                "unsupported media extension; expected mp4, mov, m4v, or gif"
+            )
+        }
+        return standardized
+    }
+
+    /// 解析可选 `sampling_mode` 参数（缺失或 `.null` 返回 `.event`；合法值 `"event" | "dense"`）
+    public static func parseOptionalSamplingMode(in arguments: [String: MCPJSONValue]) throws -> StoryboardSamplingMode {
+        guard let rawValue = arguments["sampling_mode"], rawValue != .null else {
+            return .event
+        }
+        guard let rawString = rawValue.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              let mode = StoryboardSamplingMode(rawValue: rawString) else {
+            throw MCPParamError.invalidValue("sampling_mode", "must be one of: event, dense")
+        }
+        return mode
     }
 
     /// 将用户交互超时秒数钳制到 `5...180`（默认 60）

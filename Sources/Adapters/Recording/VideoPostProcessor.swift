@@ -124,7 +124,9 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
         precomputedDeltas: [VideoFrameDeltaSample]?,
         showClickMarkers: Bool,
         sourceApp: String?,
-        tier: AIImageQualityTier
+        tier: AIImageQualityTier,
+        autoCrop: Bool = false,
+        includeDiagnosticHeader: Bool = false
     ) async throws -> StoryboardOutput {
         let startTime = CFAbsoluteTimeGetCurrent()
         let output = try await VideoStoryboardGenerator.generate(
@@ -135,7 +137,9 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
             precomputedDeltas: precomputedDeltas,
             showClickMarkers: showClickMarkers,
             sourceApp: sourceApp,
-            tier: tier
+            tier: tier,
+            autoCrop: autoCrop,
+            includeDiagnosticHeader: includeDiagnosticHeader
         )
         let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - startTime) * 1000.0).rounded())
         Log.event(.recording, "recording.storyboard.done", [
@@ -146,6 +150,8 @@ final class VideoPostProcessor: VideoPostProcessing, @unchecked Sendable {
             "deltas": "\(output.deltaSamples.count)",
             "reusedDeltas": "\(precomputedDeltas != nil)",
             "markers": "\(showClickMarkers)",
+            "autoCropped": "\(output.appliedCropROI != nil)",
+            "hitches": "\(output.diagnostics?.hitches.count ?? 0)",
             "ms": "\(elapsedMs)",
         ])
         return output

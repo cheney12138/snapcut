@@ -30,7 +30,8 @@ final class OverlayController {
     private var idleEvictTask: Task<Void, Never>?
     private static let idleShrinkDelaySeconds: UInt64 = 25
     private static let idlePoolEvictDelaySeconds: UInt64 = 180
-    nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var displayCacheObserver: NSObjectProtocol?
+    private var screenParametersObserver: NSObjectProtocol?
     private var completion: ((Result) -> Void)?
     private var selectionScreen: NSScreen?
     private var selectionRectGlobal: CGRect?
@@ -42,9 +43,16 @@ final class OverlayController {
     /// 转后台时 isTerminated 语义不可靠——用户病例 7 次 prevAlive=false vs
     /// 2 次 restored 实锤）。归还时按 pid 从 runningApplications 重查活引用。
     private var previousAppPID: Int?
-    /// 截图开始时设置窗是否开着（用户裁定 2026-11-22：开着就拍进冻结图，
-    /// 可框选截设置面板本身；冻结后让它退场，end() 时按此标记回场）
-    private var settingsWasVisibleAtCaptureBegin = false
+    /// 截图开始时设置窗的真实层级状态（开着就拍进冻结图，可框选截设置面板本身；
+    /// 覆盖层盖稳后再于 NSApp.activate 前暂隐；end() / 滚动 / 录屏严格按原始层级还原，杜绝后台设置窗闪现到台前）
+    private var settingsPresentationAtCaptureBegin: SettingsCapturePresentation = .notPresent
+    /// 本次截图暂隐设置窗时的代际号（用于防过期延迟静默回场误伤用户新打开的设置窗）
+    private var settingsCaptureHideGeneration: UInt64?
+    /// 上一次会话结束后等待退激活再静默 orderBack 的挂起状态（供快速 Esc→F1 继承）
+    private var pendingQuietSettingsPresentation: SettingsCapturePresentation = .notPresent
+    private var pendingQuietSettingsHideGeneration: UInt64?
+    nonisolated(unsafe) private var quietSettingsRestoreObserver: NSObjectProtocol?
+    private var quietSettingsRestoreFallbackWork: DispatchWorkItem?
     /// 进入滚动截图时是否临时恢复了设置窗（供滚动长截设置面板本身；收尾回编辑态时再暂隐）
     private var settingsRestoredForScroll = false
     /// 进入录屏准备态时临时恢复的设置窗 CGWindowID（供录屏框内录设置面板本身；录制期间放行入镜 SCStream）
@@ -59,6 +67,8 @@ final class OverlayController {
     private(set) var lastSelectionGlobal: CGRect?
     /// 最近一次导出时所在的显示器（供全屏截图贴图 / 屏幕 scale 兜底）
     private(set) var lastExportScreen: NSScreen?
+    /// 本次会话是否已把图片直推给 AI（用于 editPin 取消路径跳过 pin.focusWindow()，避免抢回刚切给 Agent 的焦点）
+    private(set) var didHandOffToAI: Bool = false
     /// 本次会话是否应遵循 `settings.afterCapture`（仅区域/全屏截图会话为 true，独立重编/贴图再编辑为 false）
     private var honorsAfterCapture = false
     /// 由 MCP `request_user_capture` 触发的顶部人工确认提示语（仅当前会话有效，end() 自动清零）
@@ -85,6 +95,8 @@ final class OverlayController {
     private var scrollWheelLocalMonitor: Any?
     private var scrollWheelEverReceived = false
     private var scrollBoundaryDetector = ScrollBoundaryDetector()
+    private var scrollBarMonitor: ScrollBarProgressMonitor?
+    private var scrollConsecutiveSkippedCount = 0
     private var scrollBoundaryCheckWork: DispatchWorkItem?
     private var scrollBoundaryCheckDeadline: CFAbsoluteTime = 0
     private var scrollBoundaryArmedEdge: ScrollBoundaryEdge?
@@ -97,9 +109,9 @@ final class OverlayController {
         let image: CGImage
         let capturedAt: CFAbsoluteTime
     }
-    /// 60fps 突发甩屏防丢帧队列（上限 24 帧，彻底避免高速惯性滚动丢掉中间重叠帧）
+    /// 60fps 突发甩屏防丢帧队列（上限 8 帧，控制尾延迟同时保留最早桥接帧）
     private var scrollFrameQueue: [BufferedScrollFrame] = []
-    private static let maxBufferedScrollFrames = 24
+    private static let maxBufferedScrollFrames = 8
     private var scrollSessionToken = 0
     private var scrollAcceptedCount = 0
     private var scrollStitchedHeightPx = 0
@@ -130,6 +142,11 @@ final class OverlayController {
     private var recordingPhase: RecordingPhase?
     private var recordingRegionGlobal: CGRect?
     private var recordingScreen: NSScreen?
+    private var recordingMultiDisplayLayout: MultiDisplayRecordingLayout?
+    private var recordingSelectedDisplayIDs: [CGDirectDisplayID] = []
+    private var recordingDualSwappedOrder: Bool = false
+    private var savedSingleScreenBeforeDual: (rect: CGRect, screen: NSScreen)?
+    private var didNotifyDisplayDisconnect = false
     private var recordingOptions: RecordingOptions = RecordingOptions()
     private var recordingControlBar: RecordingControlBar?
     private var recordingDemoOverlay: RecordingDemoOverlayController?
@@ -162,7 +179,7 @@ final class OverlayController {
     // MARK: - 会话
 
     init() {
-        screenParametersObserver = NotificationCenter.default.addObserver(
+        displayCacheObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
             queue: .main
@@ -174,7 +191,10 @@ final class OverlayController {
     }
 
     deinit {
-        if let observer = screenParametersObserver {
+        if let observer = displayCacheObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = quietSettingsRestoreObserver {
             NotificationCenter.default.removeObserver(observer)
         }
     }
@@ -418,6 +438,7 @@ final class OverlayController {
         completion: @escaping (Result) -> Void
     ) {
         cancelIdleEviction()
+        didHandOffToAI = false
         self.completion = completion
         lastExportSnapshot = nil
         lastExportScale = nil
@@ -439,8 +460,8 @@ final class OverlayController {
         }
         previousApp = NSWorkspace.shared.frontmostApplication
         previousAppPID = previousApp.map { Int($0.processIdentifier) }
+        captureSettingsPresentationAtSessionBegin(frontmostPID: previousAppPID)
         registerOverlayEscapeHotKey()
-        ensureActivation(reason: "toast.reopen")
 
         // 按屏幕原生点尺寸适配可视区（留出下方工具栏空间），若传入 preferredRect 则优先原位无缝衔接
         let visible = screen.visibleFrame
@@ -477,6 +498,8 @@ final class OverlayController {
 
         let window = acquireOverlayWindow(for: screen)
         window.orderFrontRegardless()
+        hideSettingsForActiveCaptureIfNeeded()
+        ensureActivation(reason: "toast.reopen")
         windows.append(window)
         window.makeKey()
 
@@ -523,6 +546,7 @@ final class OverlayController {
         onShown: (() -> Void)? = nil
     ) {
         cancelIdleEviction()
+        didHandOffToAI = false
         self.completion = completion
         self.activeMCPHintText = mcpHint
         lastExportSnapshot = nil
@@ -538,9 +562,8 @@ final class OverlayController {
         pendingRecordingFormat = recordingFormat
         // 用户裁定 2026-11-22：设置窗在冻结期间保持可见——它会被一起拍进冻结图，
         // 用户可以直接框选截设置面板本身（旧实现 begin 时先退场 ⇒ 永远截不到）。
-        // 冻结完成后、覆盖层上屏前再退场（见下方 Task 内 restoreSettingsAfterCapture），
-        // 避免 live 设置窗浮在覆盖层上挡交互。
-        settingsWasVisibleAtCaptureBegin = settingsWasVisibleAtCaptureBegin || SettingsWindowController.shared.isVisible
+        // 冻结完成后先让 OverlayWindow（.screenSaver 层级）盖住屏幕，再在 NSApp.activate() 前暂隐设置窗，
+        // 避免前台设置窗闪隐，同时杜绝 .regular 激活连坐把后台设置窗顶前台。
         previousApp = NSWorkspace.shared.frontmostApplication
         if let prev = previousApp {
             previousAppPID = Int(prev.processIdentifier)
@@ -553,6 +576,7 @@ final class OverlayController {
             previousAppPID = nil
             Log.event(.app, "focus.begin.record", ["pid": "-1", "bundle": "nil"])
         }
+        captureSettingsPresentationAtSessionBegin(frontmostPID: previousAppPID)
         editorSession = nil
         toolbar?.hideTooltip()
         toolbar?.orderOut(nil)
@@ -599,17 +623,13 @@ final class OverlayController {
             }
             // 若用户在冻结几十毫秒内已按 Esc 取消，直接丢弃，绝不迟到弹窗
             guard epoch == self.overlaySessionEpoch else { return }
-            if SettingsWindowController.shared.isVisible,
+            if self.settingsPresentationAtCaptureBegin.isOpenOnActiveSpace,
+               SettingsWindowController.shared.isVisibleOnActiveSpace,
                let settingsScreen = SettingsWindowController.shared.window?.screen,
                let settingsID = DisplayRegistry.displayID(of: settingsScreen),
                settingsID != targetScreen.flatMap({ DisplayRegistry.displayID(of: $0) }) {
                 _ = await self.ensureFrozenImage(for: settingsScreen, epoch: epoch)
                 guard epoch == self.overlaySessionEpoch else { return }
-            }
-            // 冻结已完成：设置窗（若开着）已被拍进冻结图。现在让它退场，
-            // 避免 live 窗口浮在即将上屏的覆盖层上（见 begin 顶部用户裁定）。
-            if SettingsWindowController.shared.isVisible {
-                SettingsWindowController.shared.orderOutForCapture()
             }
             let presentScreen = (followMouseAcrossScreens
                 ? DisplayRegistry.screenAtMouse(preferring: targetScreen)
@@ -624,6 +644,8 @@ final class OverlayController {
             )
             if let presentScreen {
                 self.activateOverlayWindow(on: presentScreen, replacing: self.windows)
+            } else {
+                self.hideSettingsForActiveCaptureIfNeeded()
             }
             let elapsedMs = Int(
                 Double(DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000
@@ -861,19 +883,26 @@ final class OverlayController {
     /// 激活目标屏覆盖窗并挂起旧屏覆盖窗：先让新窗上屏接管 key 焦点，再撤旧窗，保证 accessory App 焦点不断流
     private func activateOverlayWindow(on targetScreen: NSScreen, replacing oldWindows: [OverlayWindow]) {
         let newWin = sessionOverlayWindow(for: targetScreen)
+        let showDualQuickHint = (pendingRecordingFormat == .mp4 && NSScreen.screens.count >= 2)
+        newWin.setDualDisplayQuickHintVisible(showDualQuickHint)
         var frozenForVision: CGImage?
         if let displayID = DisplayRegistry.displayID(of: targetScreen),
            let frozen = frozenImages[displayID] {
             newWin.installFrozenImage(frozen)
             frozenForVision = frozen
         }
+        newWin.displayIfNeeded()
         newWin.orderFrontRegardless()
+        // OverlayWindow（.screenSaver 层级）已盖住冻结画面，先于 NSApp.activate() 暂隐设置窗：
+        // 同屏零闪烁交接，同时杜绝 .regular 激活把设置窗顶到其他屏幕或前台。
+        hideSettingsForActiveCaptureIfNeeded()
         ensureActivation(reason: "overlay.show")
         newWin.makeKey()
         _ = newWin.makeFirstResponder(newWin.overlayView)
         newWin.syncInitialCursor()
 
         for old in oldWindows where old !== newWin {
+            old.setDualDisplayQuickHintVisible(false)
             old.parkForScreenSwitch()
             old.orderOut(nil)
         }
@@ -1062,6 +1091,26 @@ final class OverlayController {
         // 保留 toolbar 实例供下次 0ms 复用；先于蒙层同步撤场，与截图蒙层在同一帧干净消失、杜绝闪白
         toolbar?.setCanvasDrawingActive(false)
         toolbar?.dismiss(immediate: true)
+        let savedSettingsPresentation = settingsPresentationAtCaptureBegin
+        let savedHideGeneration = settingsCaptureHideGeneration
+        settingsPresentationAtCaptureBegin = .notPresent
+        settingsCaptureHideGeneration = nil
+        cancelQuietSettingsRestore(clearPending: true)
+        let settingsRestoreAction = SettingsCapturePolicy.restoreActionOnEnd(
+            presentation: savedSettingsPresentation,
+            restorePreviousApp: restorePreviousApp,
+            restoreSettingsFocus: restoreSettingsFocus
+        )
+        // 若设置窗原本就是前台聚焦窗且本次需要回到它：在撤掉 .screenSaver 遮罩之前同步原位请回，
+        // 遮罩撤场瞬间设置窗已就位，零底图闪穿；
+        // 若走延后静默回场（例如刚在滚动/录屏期间临时放回过设置窗），先同步暂隐避免随后预览浮卡/AI 激活把它顶到台前。
+        var effectiveHideGeneration = savedHideGeneration
+        if settingsRestoreAction == .restoreFrontmostBeforeDismiss {
+            SettingsWindowController.shared.restoreAfterCapture()
+        } else if settingsRestoreAction == .deferQuietOrderBack,
+                  SettingsWindowController.shared.isVisible {
+            effectiveHideGeneration = SettingsWindowController.shared.orderOutForCapture()
+        }
         dismissAll()
         frozenImages.removeAll()
         invalidateEditorRulerGrayImage()
@@ -1075,27 +1124,158 @@ final class OverlayController {
         teardownRecordingSession()
         honorsAfterCapture = false
         activeMCPHintText = nil
-        // 设置窗回场：截图开始时它若开着（被拍进了冻结图），覆盖层上屏前我们
-        // 让它退过场（见 begin 内用户裁定）；会话结束后原样回场，现场不丢
-        let shouldRestoreSettings = settingsWasVisibleAtCaptureBegin
-        settingsWasVisibleAtCaptureBegin = false
-        if shouldRestoreSettings {
-            if restoreSettingsFocus {
-                SettingsWindowController.shared.restoreAfterCapture()
-            } else {
-                SettingsWindowController.shared.restoreQuietlyWithoutActivating()
-            }
+        // 设置窗原本只是开在后台、或本次交由 AI/贴图/OCR/预览浮卡接管焦点：
+        // 绝不立刻 makeKeyAndOrderFront（会先闪现台前 80ms 再被原 App 盖住），
+        // 也绝不在 NSApp.isActive 且无 key 窗瞬间 orderBack（防 AppKit 自动提权）；
+        // 延后到 Snapcut 退激活后再静默 orderBack(nil)。
+        if settingsRestoreAction == .deferQuietOrderBack {
+            scheduleQuietSettingsRestore(
+                presentation: savedSettingsPresentation,
+                hideGeneration: effectiveHideGeneration,
+                epoch: endEpoch
+            )
         }
         scheduleIdleEviction(epoch: endEpoch)
-        guard restorePreviousApp else { return }
-        if shouldRestoreSettings,
-           previousAppPID == nil || previousAppPID == Int(NSRunningApplication.current.processIdentifier) {
+        let ownPID = Int(NSRunningApplication.current.processIdentifier)
+        let previousAppIsSelf = (previousAppPID == nil || previousAppPID == ownPID)
+        if SettingsCapturePolicy.shouldSkipExternalFocusRestore(
+            presentation: savedSettingsPresentation,
+            restorePreviousApp: restorePreviousApp,
+            restoreSettingsFocus: restoreSettingsFocus,
+            previousAppIsSelf: previousAppIsSelf
+        ) {
             return
         }
         // 仅当 80ms 后未开启新截图会话时才归还焦点，杜绝快速 Esc→F1 场景旧回调抢走新会话焦点
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
             guard let self, self.overlaySessionEpoch == endEpoch, self.windows.isEmpty else { return }
             self.restoreFocusRobust()
+        }
+    }
+
+    // MARK: - 设置窗会话期显隐与无闪烁回场
+
+    private func captureSettingsPresentationAtSessionBegin(frontmostPID: Int?) {
+        let pendingPresentation = pendingQuietSettingsPresentation
+        let pendingHideGen = pendingQuietSettingsHideGeneration
+        cancelQuietSettingsRestore(clearPending: true)
+        let liveSnapshot = SettingsWindowController.shared.capturePresentation(frontmostPID: frontmostPID)
+        let resolved = SettingsCapturePolicy.resolveBeginPresentation(
+            existing: settingsPresentationAtCaptureBegin,
+            pendingQuietPresentation: pendingPresentation,
+            liveSnapshot: liveSnapshot
+        )
+        settingsPresentationAtCaptureBegin = resolved
+        if settingsCaptureHideGeneration == nil, pendingPresentation != .notPresent {
+            settingsCaptureHideGeneration = pendingHideGen
+        }
+        if resolved != .notPresent {
+            Log.event(.app, "settings.capture.state", ["state": resolved.rawValue])
+        }
+    }
+
+    private func hideSettingsForActiveCaptureIfNeeded() {
+        guard settingsPresentationAtCaptureBegin.isOpenOnActiveSpace,
+              SettingsWindowController.shared.isVisible else {
+            return
+        }
+        settingsCaptureHideGeneration = SettingsWindowController.shared.orderOutForCapture()
+    }
+
+    private func cancelQuietSettingsRestore(clearPending: Bool) {
+        if let observer = quietSettingsRestoreObserver {
+            NotificationCenter.default.removeObserver(observer)
+            quietSettingsRestoreObserver = nil
+        }
+        quietSettingsRestoreFallbackWork?.cancel()
+        quietSettingsRestoreFallbackWork = nil
+        if clearPending {
+            pendingQuietSettingsPresentation = .notPresent
+            pendingQuietSettingsHideGeneration = nil
+        }
+    }
+
+    private func scheduleQuietSettingsRestore(
+        presentation: SettingsCapturePresentation,
+        hideGeneration: UInt64?,
+        epoch: Int
+    ) {
+        cancelQuietSettingsRestore(clearPending: true)
+        pendingQuietSettingsPresentation = presentation
+        pendingQuietSettingsHideGeneration = hideGeneration
+
+        if !NSApp.isActive {
+            flushQuietSettingsRestoreIfEligible(epoch: epoch)
+            return
+        }
+
+        quietSettingsRestoreObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: NSApp,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushQuietSettingsRestoreIfEligible(epoch: epoch)
+            }
+        }
+
+        let fallback = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.overlaySessionEpoch == epoch,
+                      self.windows.isEmpty,
+                      self.pendingQuietSettingsPresentation != .notPresent else {
+                    return
+                }
+                if !NSApp.isActive {
+                    self.flushQuietSettingsRestoreIfEligible(epoch: epoch)
+                    return
+                }
+                // 若当前仍有贴图 / 预览浮卡 / 保存面板 / 弹窗等可聚焦的 Snapcut 活跃窗口，继续等待退激活后再静默回场，
+                // 避免在这些面板触发 NSApp.activate() 时把设置窗连带顶到台前（忽略不可聚焦的 Toast/状态栏窗）。
+                let settingsWin = SettingsWindowController.shared.window
+                let hasActiveInteractiveWindow = NSApp.modalWindow != nil
+                    || NSApp.keyWindow != nil
+                    || NSApp.windows.contains(where: { win in
+                        guard win.isVisible, win !== settingsWin, win.canBecomeKey else { return false }
+                        let cls = NSStringFromClass(type(of: win))
+                        return !cls.contains("StatusBar") && !cls.contains("MenuBarExtra") && !cls.contains("TrayPopover")
+                    })
+                guard !hasActiveInteractiveWindow else { return }
+                self.flushQuietSettingsRestoreIfEligible(epoch: epoch)
+            }
+        }
+        quietSettingsRestoreFallbackWork = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.50, execute: fallback)
+    }
+
+    private func flushQuietSettingsRestoreIfEligible(epoch: Int) {
+        guard overlaySessionEpoch == epoch,
+              windows.isEmpty,
+              pendingQuietSettingsPresentation != .notPresent else {
+            return
+        }
+        let expectedGen = pendingQuietSettingsHideGeneration
+        cancelQuietSettingsRestore(clearPending: true)
+        SettingsWindowController.shared.restoreQuietlyWithoutActivating(expectedHideGeneration: expectedGen)
+    }
+
+    private func revealSettingsForLiveCaptureIfNeeded(targetRects: [CGRect]) -> CGWindowID? {
+        guard settingsPresentationAtCaptureBegin.isOpenOnActiveSpace,
+              let settingsFrame = SettingsWindowController.shared.windowFrameGlobal else {
+            return nil
+        }
+        let intersects = targetRects.contains { $0.intersects(settingsFrame) }
+        switch SettingsCapturePolicy.liveCaptureRevealAction(
+            presentation: settingsPresentationAtCaptureBegin,
+            settingsFrameIntersectsTarget: intersects
+        ) {
+        case .none:
+            return nil
+        case .orderFront:
+            return SettingsWindowController.shared.restoreForScrollCapture(orderFront: true)
+        case .orderBack:
+            return SettingsWindowController.shared.restoreForScrollCapture(orderFront: false)
         }
     }
 
@@ -1171,6 +1351,8 @@ final class OverlayController {
         scrollBoundaryDetector.reset()
         unregisterScrollHotKeys()
         removeScrollWheelMonitor()
+        scrollBarMonitor?.stop()
+        scrollBarMonitor = nil
         scrollBottomWork?.cancel()
         scrollBottomWork = nil
         scrollController?.stop()
@@ -1185,6 +1367,7 @@ final class OverlayController {
         scrollInitialSelection = nil
         scrollBottomDetected = false
         scrollWheelEverReceived = false
+        scrollConsecutiveSkippedCount = 0
         scrollInContainedRegion = false
         scrollEverScrolled = false
         // 焦点屏语义：滚动态只可能挂在 scrollScreen 上，其余屏窗口不换态
@@ -1198,7 +1381,7 @@ final class OverlayController {
             // 若仍处于编辑会话（长图回填或取消滚动回原编辑器），重新暂隐设置窗防遮挡；
             // 若是 end() 触发的清理（editorSession == nil），则交由 end() 末尾正常请回设置窗。
             if editorSession != nil, !windows.isEmpty {
-                SettingsWindowController.shared.orderOutForCapture()
+                settingsCaptureHideGeneration = SettingsWindowController.shared.orderOutForCapture()
             }
         }
     }
@@ -1279,6 +1462,7 @@ final class OverlayController {
         let queueDrained = !scrollFrameInFlight && scrollFrameQueue.isEmpty
         let decision = scrollBoundaryDetector.recordWheel(sample, queueDrained: queueDrained)
         applyScrollBoundaryDecision(decision)
+        scrollBarMonitor?.requestSample()
     }
 
     private func unregisterScrollHotKeys() {
@@ -1696,7 +1880,7 @@ final class OverlayController {
                     AppCoordinatorShared.deps?.history.record(img, metadata: self.makeHistoryMetadata(for: liveSession))
                     CaptureSoundPlayer.play()
                     let completion = self.completion
-                    self.end(restorePreviousApp: false)
+                    self.end(restorePreviousApp: false, restoreSettingsFocus: false)
                     self.completion = nil
                     completion?(.cancelled)
                 }
@@ -2077,6 +2261,7 @@ final class OverlayController {
         let completion = self.completion
         end(restorePreviousApp: false, restoreSettingsFocus: false)
         self.completion = nil
+        didHandOffToAI = true
         completion?(.cancelled)
         AppCoordinatorShared.coordinator?.deliverImagesToAI(
             [image],
@@ -2120,6 +2305,7 @@ final class OverlayController {
             "pxW": "\(image.width)", "pxH": "\(image.height)",
         ])
         self.completion = nil
+        didHandOffToAI = true
         completion?(.cancelled)
         AppCoordinatorShared.coordinator?.deliverImagesToAI([image], expectHistoryPNGMatch: true)
     }
@@ -2154,7 +2340,7 @@ final class OverlayController {
         PinWindowController.recordExternalFrontmostApp(previousApp)
         let completion = self.completion
         // 先裁图已完成，这里放心收遮罩；焦点暂不切走（贴图要立刻上屏，且避免闪切）
-        end(restorePreviousApp: false)
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
         let pinned = PinWindowController.pin(image, atGlobalRect: rect, on: screen)
         CaptureSoundPlayer.play()
         AppCoordinatorShared.deps?.history.record(image, metadata: metadata)
@@ -2197,7 +2383,7 @@ final class OverlayController {
         let metadata = makeSmartDirectHistoryMetadata(for: image, rect: rect)
         let completion = self.completion
         // 先裁图已完成，这里放心收遮罩（浮层不需要遮罩与工具栏）
-        end(restorePreviousApp: false)
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
         AppCoordinatorShared.deps?.history.record(image, metadata: metadata)
         Log.event(.ocr, "ocr.start", [
             "pxW": "\(image.width)", "pxH": "\(image.height)", "src": "smart.direct",
@@ -2294,6 +2480,9 @@ final class OverlayController {
         scrollScreen = screen
         scrollBottomDetected = false
         scrollWheelEverReceived = false
+        scrollConsecutiveSkippedCount = 0
+        scrollBarMonitor?.stop()
+        scrollBarMonitor = nil
         scrollBoundaryCheckWork?.cancel()
         scrollBoundaryCheckWork = nil
         scrollBoundaryCheckDeadline = 0
@@ -2319,11 +2508,10 @@ final class OverlayController {
             self.scrollScreen = nil
             self.restoreEditorAfterScrollAbort()
         }
-        // 若截图前设置窗原本打开着（例如用户正在对设置面板做滚动长截图），
-        // 滚动采集期撤掉冻结底图前必须先将设置窗请回屏幕，并放行其 CGWindowID 入镜 SCStream。
+        // 仅当设置窗原本就在前台（或侧边可见）且选区确实落在设置窗上时才请回入镜；
+        // 设置窗开在后台被遮挡或不在选区内时绝不把它唤到台前。
         var includedOwnWindowIDs: Set<CGWindowID> = []
-        if settingsWasVisibleAtCaptureBegin,
-           let settingsWinID = SettingsWindowController.shared.restoreForScrollCapture() {
+        if let settingsWinID = revealSettingsForLiveCaptureIfNeeded(targetRects: [rect]) {
             includedOwnWindowIDs.insert(settingsWinID)
             settingsRestoredForScroll = true
         }
@@ -2333,6 +2521,27 @@ final class OverlayController {
             scrollController = controller
             registerScrollHotKeys()
             installScrollWheelMonitor()
+            let inProcessProvider: (@MainActor () -> Double?)? = settingsRestoredForScroll
+                ? { @MainActor in SettingsWindowController.shared.activeScrollNormalizedProgress(forGlobalRect: rect) }
+                : nil
+            let barMonitor = ScrollBarProgressMonitor(
+                regionGlobal: rect,
+                inProcessProgressProvider: inProcessProvider
+            )
+            let scrollToken = scrollSessionToken
+            barMonitor.onSample = { [weak self] progress, timestamp in
+                guard let self,
+                      self.scrollSessionToken == scrollToken,
+                      self.scrollController != nil else { return }
+                let queueDrained = !self.scrollFrameInFlight && self.scrollFrameQueue.isEmpty
+                let decision = self.scrollBoundaryDetector.recordScrollbar(
+                    ScrollScrollbarSample(timestamp: timestamp, normalizedValue: progress),
+                    queueDrained: queueDrained
+                )
+                self.applyScrollBoundaryDecision(decision)
+            }
+            barMonitor.start()
+            scrollBarMonitor = barMonitor
             // 编辑窗口切滚动模式（区域 outline + 光晕脉动；滚动事件穿透下层；采集框固定在真实视口 rect）
             for window in windows where window.owningScreen == screen {
                 window.enterScrollMode()
@@ -2447,7 +2656,11 @@ final class OverlayController {
         }
         if scrollFrameInFlight {
             if scrollFrameQueue.count >= Self.maxBufferedScrollFrames {
-                scrollFrameQueue.removeFirst()
+                if scrollFrameQueue.count >= 2 {
+                    scrollFrameQueue.remove(at: 1)
+                } else {
+                    scrollFrameQueue.removeFirst()
+                }
             }
             scrollFrameQueue.append(buffered)
             return
@@ -2591,6 +2804,7 @@ final class OverlayController {
 
         switch outcome.status {
         case .firstFrame:
+            scrollConsecutiveSkippedCount = 0
             scrollInContainedRegion = false
             Log.event(.scroll, "scroll.frame.n", [
                 "n": "1", "pxH": "\(outcome.canvasHeight)", "prepMs": "\(outcome.prepMs)",
@@ -2598,11 +2812,13 @@ final class OverlayController {
             scrollHUD?.update(state: .waiting)
 
         case .staticFrame:
-            break
+            scrollConsecutiveSkippedCount = 0
 
         case .skipped:
+            scrollConsecutiveSkippedCount += 1
             var fields: [String: String] = [
                 "afterN": "\(outcome.frameCount)",
+                "consec": "\(scrollConsecutiveSkippedCount)",
                 "prepMs": "\(outcome.prepMs)",
                 "estMs": "\(outcome.estMs)",
             ]
@@ -2614,16 +2830,19 @@ final class OverlayController {
                 fields["err"] = String(format: "%.3f", est.preciseError)
             }
             Log.event(.scroll, "scroll.frame.skipNoOverlap", fields)
-            scrollHUD?.update(state: .dropped)
-            scrollDroppedHintWork?.cancel()
-            let w = DispatchWorkItem { [weak self] in
-                guard let self, self.scrollController != nil else { return }
-                self.scrollHUD?.update(state: self.currentHUDState())
+            if scrollWheelEverReceived && scrollConsecutiveSkippedCount >= 2 {
+                scrollHUD?.update(state: .dropped)
+                scrollDroppedHintWork?.cancel()
+                let w = DispatchWorkItem { [weak self] in
+                    guard let self, self.scrollController != nil else { return }
+                    self.scrollHUD?.update(state: self.currentHUDState())
+                }
+                scrollDroppedHintWork = w
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
             }
-            scrollDroppedHintWork = w
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
 
         case .appended(let growthRows, let totalHeight):
+            scrollConsecutiveSkippedCount = 0
             scrollInContainedRegion = false
             Log.event(.scroll, "scroll.frame.n", [
                 "n": "\(outcome.frameCount)",
@@ -2638,6 +2857,7 @@ final class OverlayController {
             scrollHUD?.pulseOnGrowth()
 
         case .prepended(let growthRows, let totalHeight):
+            scrollConsecutiveSkippedCount = 0
             scrollInContainedRegion = false
             Log.event(.scroll, "scroll.frame.n", [
                 "n": "\(outcome.frameCount)",
@@ -2651,6 +2871,7 @@ final class OverlayController {
             scrollHUD?.pulseOnGrowth()
 
         case .contained(let positionY, let totalHeight):
+            scrollConsecutiveSkippedCount = 0
             if !scrollBoundaryDetector.isSuppressingContainedHUD {
                 scrollInContainedRegion = true
                 Log.event(.scroll, "scroll.frame.contained", [
@@ -2665,6 +2886,7 @@ final class OverlayController {
         }
 
         applyScrollBoundaryDecision(decision)
+        scrollBarMonitor?.requestSample()
     }
 
     private func revokeBottomIfNeeded() {
@@ -2743,6 +2965,8 @@ final class OverlayController {
         scrollDroppedHintWork?.cancel()
         scrollDroppedHintWork = nil
         removeScrollWheelMonitor()
+        scrollBarMonitor?.stop()
+        scrollBarMonitor = nil
         scrollSessionToken += 1
 
         let trailingFrames = scrollFrameQueue.map(\.image)
@@ -2768,6 +2992,7 @@ final class OverlayController {
         scrollScreen = nil
         scrollInitialSelection = nil
         scrollBottomDetected = false
+        scrollConsecutiveSkippedCount = 0
         isScrollComposing = false
         scrollEscForceCount = 0
 
@@ -3004,7 +3229,7 @@ final class OverlayController {
                     PinWindowController.recordExternalFrontmostApp(previousApp)
                 }
                 let completion = self.completion
-                end(restorePreviousApp: shouldRestorePreviousApp)
+                end(restorePreviousApp: shouldRestorePreviousApp, restoreSettingsFocus: shouldRestorePreviousApp)
                 self.completion = nil
                 Task {
                     do {
@@ -3064,7 +3289,7 @@ final class OverlayController {
             )   // 任何导出都写历史
             if case .quickSave = action {
                 let completion = self.completion
-                end(restorePreviousApp: shouldRestorePreviousApp)
+                end(restorePreviousApp: shouldRestorePreviousApp, restoreSettingsFocus: shouldRestorePreviousApp)
                 self.completion = nil
                 completion?(.cancelled)
                 AppCoordinatorShared.coordinator?.quickSave(image: finalImage, scale: sourceScale)
@@ -3074,7 +3299,7 @@ final class OverlayController {
                 PinWindowController.recordExternalFrontmostApp(previousApp)
             }
             let completion = self.completion
-            end(restorePreviousApp: shouldRestorePreviousApp)
+            end(restorePreviousApp: shouldRestorePreviousApp, restoreSettingsFocus: shouldRestorePreviousApp)
             self.completion = nil
             switch action {
             case .copy: completion?(.copy(finalImage))
@@ -3105,48 +3330,114 @@ final class OverlayController {
         enterRecordingPreparing(format: format, rect: rect, screen: screen)
     }
 
-    private func enterRecordingPreparing(format: RecordingFormat, rect: CGRect, screen: NSScreen) {
+    private func onlineDisplayDescriptors() -> [DisplayRecordingDescriptor] {
+        let screens = NSScreen.screens
+        let mainScreen = screens.first
+        return screens.compactMap { screen in
+            guard let displayID = DisplayRegistry.displayID(of: screen) else { return nil }
+            return DisplayRecordingDescriptor(
+                displayID: displayID,
+                displayName: screen.localizedName,
+                frameGlobal: screen.frame,
+                backingScale: screen.backingScaleFactor,
+                isMain: screen === mainScreen,
+                preferDisplayP3: screen.canRepresent(.p3)
+            )
+        }
+    }
+
+    private func buildDualDisplayBarState() -> RecordingControlBar.DualDisplayBarState {
+        let descriptors = onlineDisplayDescriptors()
+        guard descriptors.count >= 2 else {
+            return .unavailable
+        }
+        let isDual = recordingMultiDisplayLayout != nil
+        let selectedSet = Set(recordingSelectedDisplayIDs)
+        let items = descriptors.map { d in
+            let px = d.nativePixelSize
+            return RecordingControlBar.DisplayPickerItem(
+                displayID: d.displayID,
+                name: d.displayName,
+                resolutionText: "\(Int(px.width))×\(Int(px.height))",
+                isMain: d.isMain,
+                isSelected: selectedSet.contains(d.displayID)
+            )
+        }
+        return RecordingControlBar.DualDisplayBarState(
+            isAvailable: true,
+            isDualDisplay: isDual,
+            dualCanvasWidth: recordingMultiDisplayLayout?.canvasPixelWidth,
+            dualCanvasHeight: recordingMultiDisplayLayout?.canvasPixelHeight,
+            displays: items,
+            isSwappedOrder: recordingDualSwappedOrder
+        )
+    }
+
+    private func participatingRecordingScreens() -> [NSScreen] {
+        if let layout = recordingMultiDisplayLayout {
+            let screens = layout.slots.compactMap { DisplayRegistry.screen(forDisplayID: $0.displayID) }
+            if !screens.isEmpty { return screens }
+        }
+        return recordingScreen.map { [$0] } ?? []
+    }
+
+    func enterDualDisplayRecordingFromSelection() {
+        guard pendingRecordingFormat == .mp4,
+              NSScreen.screens.count >= 2,
+              recordingPhase == nil,
+              !isRecordingCountdownActive else {
+            return
+        }
         if AppCoordinatorShared.coordinator?.isRecordingExporting == true {
             CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
             perform(action: .cancel)
             return
         }
+        pendingRecordingFormat = nil
         stopCursorScreenFollow()
-        // 录屏准备态不再需要智能框选：释放 AX 会话租约
         endSmartSessionIfNeeded()
-        teardownRecordingSession()
-        var opts = AppCoordinatorShared.coordinator?.settings.recordingOptions ?? RecordingOptions()
-        opts.format = format
-        recordingOptions = opts
-        recordingPhase = .preparing
-        recordingRegionGlobal = rect
-        recordingScreen = screen
-        selectionRectGlobal = rect
-        selectionScreen = screen
-
-        if settingsWasVisibleAtCaptureBegin {
-            settingsRestoredForRecordingWindowID = SettingsWindowController.shared.restoreForScrollCapture()
+        frozenImages.removeAll()
+        for win in windows {
+            win.setDualDisplayQuickHintVisible(false)
         }
 
-        ensureActivation(reason: "recording.prepare")
-        for win in windows where win.owningScreen == screen {
-            win.enterRecordingPreparingMode(globalRect: rect)
-            win.orderFrontRegardless()
-            win.makeKey()
-            _ = win.makeFirstResponder(win.overlayView)
-        }
-        // 其他屏蒙层如有残留则撤掉
-        for win in windows where win.owningScreen != screen {
-            win.orderOut(nil)
-        }
+        let currentScreen = DisplayRegistry.screenAtMouse(preferring: windows.first?.owningScreen)
+            ?? windows.first?.owningScreen
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let preferredID = currentScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+        let descriptors = onlineDisplayDescriptors()
+        let pair = MultiDisplayRecordingLayout.defaultPairSelection(
+            from: descriptors,
+            preferredPrimaryDisplayID: preferredID
+        )
+        guard pair.count == 2 else { return }
 
-        let bar = RecordingControlBar(
-            options: opts,
+        if let currentScreen {
+            savedSingleScreenBeforeDual = (rect: currentScreen.frame, screen: currentScreen)
+        }
+        AppCoordinatorShared.didEnterConfirm()
+        enterDualDisplayPreparing(
+            selectedDisplayIDs: pair,
+            preferredPrimaryDisplayID: preferredID,
+            swappedOrder: false,
+            preserveSavedSingleScreen: true
+        )
+    }
+
+    private func makeRecordingControlBar(options: RecordingOptions) -> RecordingControlBar {
+        RecordingControlBar(
+            options: options,
             callbacks: RecordingControlBar.Callbacks(
                 onOptionsChanged: { [weak self] updated in
-                    self?.recordingOptions = updated
+                    guard let self else { return }
+                    let qualityChanged = self.recordingOptions.quality != updated.quality
+                    self.recordingOptions = updated
                     AppCoordinatorShared.coordinator?.updateRecordingOptions(updated)
-                    self?.focusRecordingPreparingWindowIfNeeded()
+                    if qualityChanged, self.recordingMultiDisplayLayout != nil {
+                        self.refreshDualDisplayLayoutAndBar(animated: true)
+                    }
+                    self.focusRecordingPreparingWindowIfNeeded()
                 },
                 onStart: { [weak self] in
                     self?.startRecordingFromBar()
@@ -3178,13 +3469,58 @@ final class OverlayController {
                 },
                 onDrawClear: { [weak self] in
                     self?.recordingDrawOverlay?.clear()
+                },
+                onToggleDualDisplay: { [weak self] in
+                    self?.toggleDualDisplayRecordingMode()
+                },
+                onSelectDisplayPair: { [weak self] ids in
+                    self?.selectDualDisplayPair(ids)
+                },
+                onToggleSwapDualOrder: { [weak self] in
+                    self?.toggleSwapDualDisplayOrder()
                 }
             )
         )
+    }
+
+    private func enterRecordingPreparing(format: RecordingFormat, rect: CGRect, screen: NSScreen) {
+        if AppCoordinatorShared.coordinator?.isRecordingExporting == true {
+            CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
+            perform(action: .cancel)
+            return
+        }
+        stopCursorScreenFollow()
+        // 录屏准备态不再需要智能框选：释放 AX 会话租约
+        endSmartSessionIfNeeded()
+        teardownRecordingSession()
+        var opts = AppCoordinatorShared.coordinator?.settings.recordingOptions ?? RecordingOptions()
+        opts.format = format
+        recordingOptions = opts
+        recordingPhase = .preparing
+        recordingRegionGlobal = rect
+        recordingScreen = screen
+        selectionRectGlobal = rect
+        selectionScreen = screen
+
+        ensureActivation(reason: "recording.prepare")
+        settingsRestoredForRecordingWindowID = revealSettingsForLiveCaptureIfNeeded(targetRects: [rect])
+        let targetWin = sessionOverlayWindow(for: screen)
+        for win in windows where win !== targetWin {
+            win.orderOut(nil)
+        }
+        windows = [targetWin]
+        targetWin.enterRecordingPreparingMode(globalRect: rect)
+        targetWin.orderFrontRegardless()
+        targetWin.makeKey()
+        _ = targetWin.makeFirstResponder(targetWin.overlayView)
+
+        let bar = makeRecordingControlBar(options: opts)
+        bar.updateDualDisplayState(buildDualDisplayBarState(), animated: false)
         bar.updateSelectionSize(rect.size, backingScale: screen.backingScaleFactor)
         bar.place(nearGlobalRect: rect, on: screen)
         bar.orderFrontRegardless()
         recordingControlBar = bar
+        installRecordingScreenParametersObserver()
         focusRecordingPreparingWindowIfNeeded()
         Log.event(.recording, "recording.prepare", [
             "format": format.rawValue,
@@ -3193,12 +3529,394 @@ final class OverlayController {
         ])
     }
 
+    private func enterDualDisplayPreparing(
+        selectedDisplayIDs: [CGDirectDisplayID],
+        preferredPrimaryDisplayID: CGDirectDisplayID?,
+        swappedOrder: Bool,
+        preserveSavedSingleScreen: Bool
+    ) {
+        if AppCoordinatorShared.coordinator?.isRecordingExporting == true {
+            CaptureToast.show(message: "上一段录屏正在后台导出，请稍候…", status: .warn)
+            perform(action: .cancel)
+            return
+        }
+        stopCursorScreenFollow()
+        endSmartSessionIfNeeded()
+
+        let preservedSingle = preserveSavedSingleScreen ? savedSingleScreenBeforeDual : nil
+        let existingBar = recordingControlBar
+        let existingSettingsWinID = settingsRestoredForRecordingWindowID
+
+        if existingBar == nil {
+            teardownRecordingSession()
+            recordingOptions = AppCoordinatorShared.coordinator?.settings.recordingOptions ?? RecordingOptions()
+        }
+        savedSingleScreenBeforeDual = preservedSingle
+
+        if recordingOptions.format != .mp4 {
+            recordingOptions.format = .mp4
+            AppCoordinatorShared.coordinator?.updateRecordingOptions(recordingOptions)
+        }
+
+        let descriptors = onlineDisplayDescriptors()
+        guard descriptors.count >= 2 else { return }
+
+        var pairDescriptors: [DisplayRecordingDescriptor] = []
+        for id in selectedDisplayIDs {
+            if let matched = descriptors.first(where: { $0.displayID == id }),
+               !pairDescriptors.contains(where: { $0.displayID == id }) {
+                pairDescriptors.append(matched)
+            }
+        }
+        if pairDescriptors.count != 2 {
+            let fallbackPair = MultiDisplayRecordingLayout.defaultPairSelection(
+                from: descriptors,
+                preferredPrimaryDisplayID: preferredPrimaryDisplayID
+            )
+            pairDescriptors = fallbackPair.compactMap { id in
+                descriptors.first(where: { $0.displayID == id })
+            }
+        }
+        guard pairDescriptors.count == 2,
+              let layout = MultiDisplayRecordingLayout.plan(
+                  displays: pairDescriptors,
+                  quality: recordingOptions.quality,
+                  swappedOrder: swappedOrder
+              ) else {
+            return
+        }
+
+        recordingPhase = .preparing
+        recordingMultiDisplayLayout = layout
+        recordingSelectedDisplayIDs = layout.displayIDs
+        recordingDualSwappedOrder = swappedOrder
+
+        let mouseScreen = DisplayRegistry.screenAtMouse()
+        let mouseID = mouseScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+        let anchorDisplayID: CGDirectDisplayID
+        if let mouseID, layout.slot(forDisplayID: mouseID) != nil {
+            anchorDisplayID = mouseID
+        } else if let preferredPrimaryDisplayID, layout.slot(forDisplayID: preferredPrimaryDisplayID) != nil {
+            anchorDisplayID = preferredPrimaryDisplayID
+        } else {
+            anchorDisplayID = layout.primaryDisplayID
+        }
+        guard let anchorScreen = DisplayRegistry.screen(forDisplayID: anchorDisplayID)
+            ?? layout.slots.compactMap({ DisplayRegistry.screen(forDisplayID: $0.displayID) }).first else {
+            return
+        }
+
+        recordingScreen = anchorScreen
+        recordingRegionGlobal = anchorScreen.frame
+        selectionScreen = anchorScreen
+        selectionRectGlobal = anchorScreen.frame
+
+        ensureActivation(reason: "recording.prepare")
+        settingsRestoredForRecordingWindowID = existingSettingsWinID
+            ?? revealSettingsForLiveCaptureIfNeeded(targetRects: layout.slots.map(\.sourceFrameGlobal))
+
+        var activeWindows: [OverlayWindow] = []
+        var anchorWin: OverlayWindow?
+        for (idx, slot) in layout.slots.enumerated() {
+            guard let screen = DisplayRegistry.screen(forDisplayID: slot.displayID) else { continue }
+            let win = sessionOverlayWindow(for: screen)
+            let badge = "屏 \(idx + 1) · \(slot.displayName) · \(Int(slot.sourceFrameGlobal.width))×\(Int(slot.sourceFrameGlobal.height))"
+            win.enterDualDisplayPreparingMode(badgeText: badge)
+            win.orderFrontRegardless()
+            activeWindows.append(win)
+            if screen === anchorScreen || DisplayRegistry.displayID(of: screen) == anchorDisplayID {
+                anchorWin = win
+            }
+        }
+        for old in windows where !activeWindows.contains(where: { $0 === old }) {
+            old.exitRecordingMode()
+            old.orderOut(nil)
+        }
+        windows = activeWindows
+
+        if let anchorWin {
+            anchorWin.makeKey()
+            _ = anchorWin.makeFirstResponder(anchorWin.overlayView)
+        }
+
+        let bar: RecordingControlBar
+        let animated: Bool
+        if let existingBar {
+            bar = existingBar
+            animated = true
+        } else {
+            bar = makeRecordingControlBar(options: recordingOptions)
+            recordingControlBar = bar
+            animated = false
+        }
+        bar.updateDualDisplayState(buildDualDisplayBarState(), animated: animated)
+        bar.place(nearGlobalRect: anchorScreen.frame, on: anchorScreen, animated: animated)
+        bar.orderFrontRegardless()
+        installRecordingScreenParametersObserver()
+        focusRecordingPreparingWindowIfNeeded()
+        Log.event(.recording, "recording.prepare.dual", [
+            "displays": layout.displayIDs.map(String.init).joined(separator: ","),
+            "canvas": "\(layout.canvasPixelWidth)x\(layout.canvasPixelHeight)",
+            "swapped": swappedOrder ? "1" : "0",
+        ])
+    }
+
+    private func refreshDualDisplayLayoutAndBar(animated: Bool) {
+        guard case .preparing = recordingPhase,
+              recordingMultiDisplayLayout != nil else {
+            return
+        }
+        let descriptors = onlineDisplayDescriptors()
+        let pairDescriptors = recordingSelectedDisplayIDs.compactMap { id in
+            descriptors.first(where: { $0.displayID == id })
+        }
+        guard pairDescriptors.count == 2,
+              let layout = MultiDisplayRecordingLayout.plan(
+                  displays: pairDescriptors,
+                  quality: recordingOptions.quality,
+                  swappedOrder: recordingDualSwappedOrder
+              ) else {
+            return
+        }
+        recordingMultiDisplayLayout = layout
+        recordingControlBar?.updateDualDisplayState(buildDualDisplayBarState(), animated: animated)
+    }
+
+    private func toggleDualDisplayRecordingMode() {
+        guard case .preparing = recordingPhase, !isRecordingCountdownActive else { return }
+        if recordingMultiDisplayLayout != nil {
+            downgradeFromDualToSinglePreparing(toastMessage: nil)
+            return
+        }
+        let descriptors = onlineDisplayDescriptors()
+        guard descriptors.count >= 2 else { return }
+        if let currentRect = recordingRegionGlobal, let currentScreen = recordingScreen {
+            savedSingleScreenBeforeDual = (rect: currentRect, screen: currentScreen)
+        }
+        if recordingOptions.format != .mp4 {
+            recordingOptions.format = .mp4
+            AppCoordinatorShared.coordinator?.updateRecordingOptions(recordingOptions)
+            CaptureToast.show(message: "双屏录制仅支持 MP4，录完可在预览窗裁剪转 GIF", status: .warn)
+        }
+        let preferredID = recordingScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+        let pair = MultiDisplayRecordingLayout.defaultPairSelection(
+            from: descriptors,
+            preferredPrimaryDisplayID: preferredID
+        )
+        guard pair.count == 2 else { return }
+        enterDualDisplayPreparing(
+            selectedDisplayIDs: pair,
+            preferredPrimaryDisplayID: preferredID,
+            swappedOrder: false,
+            preserveSavedSingleScreen: true
+        )
+    }
+
+    private func selectDualDisplayPair(_ ids: [CGDirectDisplayID]) {
+        guard case .preparing = recordingPhase,
+              !isRecordingCountdownActive,
+              ids.count == 2,
+              ids[0] != ids[1] else {
+            return
+        }
+        recordingDualSwappedOrder = false
+        enterDualDisplayPreparing(
+            selectedDisplayIDs: ids,
+            preferredPrimaryDisplayID: ids.first,
+            swappedOrder: false,
+            preserveSavedSingleScreen: true
+        )
+    }
+
+    private func toggleSwapDualDisplayOrder() {
+        guard case .preparing = recordingPhase,
+              !isRecordingCountdownActive,
+              recordingSelectedDisplayIDs.count == 2 else {
+            return
+        }
+        recordingDualSwappedOrder.toggle()
+        let preferredID = recordingScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+        enterDualDisplayPreparing(
+            selectedDisplayIDs: recordingSelectedDisplayIDs,
+            preferredPrimaryDisplayID: preferredID,
+            swappedOrder: recordingDualSwappedOrder,
+            preserveSavedSingleScreen: true
+        )
+    }
+
+    private func downgradeFromDualToSinglePreparing(toastMessage: String?) {
+        let targetScreen: NSScreen
+        let targetRect: CGRect
+        if let saved = savedSingleScreenBeforeDual,
+           let savedID = DisplayRegistry.displayID(of: saved.screen),
+           let liveScreen = DisplayRegistry.screen(forDisplayID: savedID) {
+            targetScreen = liveScreen
+            let frame = liveScreen.frame
+            let clamped = saved.rect.intersection(frame)
+            if clamped.width >= 32, clamped.height >= 32 {
+                targetRect = clamped
+            } else {
+                targetRect = CGRect(
+                    x: (frame.minX + frame.width * 0.2).rounded(),
+                    y: (frame.minY + frame.height * 0.2).rounded(),
+                    width: (frame.width * 0.6).rounded(),
+                    height: (frame.height * 0.6).rounded()
+                )
+            }
+        } else if let fallback = NSScreen.main ?? NSScreen.screens.first {
+            targetScreen = fallback
+            let frame = fallback.frame
+            targetRect = CGRect(
+                x: (frame.minX + frame.width * 0.2).rounded(),
+                y: (frame.minY + frame.height * 0.2).rounded(),
+                width: (frame.width * 0.6).rounded(),
+                height: (frame.height * 0.6).rounded()
+            )
+        } else {
+            perform(action: .cancel)
+            return
+        }
+
+        recordingMultiDisplayLayout = nil
+        recordingSelectedDisplayIDs = []
+        recordingDualSwappedOrder = false
+        savedSingleScreenBeforeDual = nil
+        recordingPhase = .preparing
+        recordingRegionGlobal = targetRect
+        recordingScreen = targetScreen
+        selectionRectGlobal = targetRect
+        selectionScreen = targetScreen
+
+        ensureActivation(reason: "recording.prepare")
+        let targetWin = sessionOverlayWindow(for: targetScreen)
+        for old in windows where old !== targetWin {
+            old.exitRecordingMode()
+            old.orderOut(nil)
+        }
+        windows = [targetWin]
+        targetWin.enterRecordingPreparingMode(globalRect: targetRect)
+        targetWin.orderFrontRegardless()
+        targetWin.makeKey()
+        _ = targetWin.makeFirstResponder(targetWin.overlayView)
+
+        recordingControlBar?.updateDualDisplayState(buildDualDisplayBarState(), animated: true)
+        recordingControlBar?.updateSelectionSize(targetRect.size, backingScale: targetScreen.backingScaleFactor)
+        recordingControlBar?.place(nearGlobalRect: targetRect, on: targetScreen, animated: true)
+        recordingControlBar?.orderFrontRegardless()
+        focusRecordingPreparingWindowIfNeeded()
+
+        if let toastMessage {
+            CaptureToast.show(message: toastMessage, status: .warn)
+        }
+    }
+
+    private func installRecordingScreenParametersObserver() {
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParametersObserver = nil
+        }
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleScreenParametersChangedDuringRecording()
+            }
+        }
+    }
+
+    private func handleScreenParametersChangedDuringRecording() {
+        guard let phase = recordingPhase else { return }
+        let onlineIDs = Set(NSScreen.screens.compactMap { DisplayRegistry.displayID(of: $0) })
+
+        switch phase {
+        case .preparing:
+            if recordingMultiDisplayLayout != nil {
+                if onlineIDs.count < 2 {
+                    downgradeFromDualToSinglePreparing(toastMessage: "外接显示器已断开，已切回单屏录制")
+                    return
+                }
+                let allSelectedOnline = recordingSelectedDisplayIDs.count == 2
+                    && recordingSelectedDisplayIDs.allSatisfy { onlineIDs.contains($0) }
+                if allSelectedOnline {
+                    let preferredID = recordingScreen.flatMap { DisplayRegistry.displayID(of: $0) }
+                    enterDualDisplayPreparing(
+                        selectedDisplayIDs: recordingSelectedDisplayIDs,
+                        preferredPrimaryDisplayID: preferredID,
+                        swappedOrder: recordingDualSwappedOrder,
+                        preserveSavedSingleScreen: true
+                    )
+                } else {
+                    let descriptors = onlineDisplayDescriptors()
+                    let pair = MultiDisplayRecordingLayout.defaultPairSelection(
+                        from: descriptors,
+                        preferredPrimaryDisplayID: nil
+                    )
+                    if pair.count == 2 {
+                        recordingDualSwappedOrder = false
+                        enterDualDisplayPreparing(
+                            selectedDisplayIDs: pair,
+                            preferredPrimaryDisplayID: pair.first,
+                            swappedOrder: false,
+                            preserveSavedSingleScreen: true
+                        )
+                    } else {
+                        downgradeFromDualToSinglePreparing(toastMessage: "外接显示器已断开，已切回单屏录制")
+                    }
+                }
+            } else {
+                if let currentScreen = recordingScreen,
+                   let currentID = DisplayRegistry.displayID(of: currentScreen),
+                   !onlineIDs.contains(currentID),
+                   let fallback = NSScreen.main ?? NSScreen.screens.first {
+                    let f = fallback.frame
+                    let fallbackRect = CGRect(
+                        x: (f.minX + f.width * 0.2).rounded(),
+                        y: (f.minY + f.height * 0.2).rounded(),
+                        width: (f.width * 0.6).rounded(),
+                        height: (f.height * 0.6).rounded()
+                    )
+                    enterRecordingPreparing(format: recordingOptions.format, rect: fallbackRect, screen: fallback)
+                    return
+                }
+                recordingControlBar?.updateDualDisplayState(buildDualDisplayBarState(), animated: true)
+            }
+
+        case .recording, .paused:
+            guard !isStoppingRecording,
+                  !didNotifyDisplayDisconnect,
+                  let layout = recordingMultiDisplayLayout,
+                  let recorder = AppCoordinatorShared.deps?.recording else {
+                return
+            }
+            if let missingSlot = layout.slots.first(where: { !onlineIDs.contains($0.displayID) }) {
+                didNotifyDisplayDisconnect = true
+                Task { @MainActor in
+                    await recorder.handleDisplayDisconnected(
+                        missingSlot.displayID,
+                        reason: "外接显示器已断开，已保存断连前的录制片段"
+                    )
+                }
+            }
+
+        case .finalizing:
+            break
+        }
+    }
+
     /// 准备态焦点兜底：在控制栏（nonactivatingPanel）调整选项后确保选区窗保持 keyWindow 与 firstResponder，
     /// 保证任何时候按 Return / KeypadEnter / Esc 都能稳定生效
     func focusRecordingPreparingWindowIfNeeded() {
         guard case .preparing = recordingPhase,
-              let screen = recordingScreen,
-              let win = windows.first(where: { $0.owningScreen == screen }) else { return }
+              let screen = recordingScreen else { return }
+        let targetID = DisplayRegistry.displayID(of: screen)
+        guard let win = windows.first(where: { win in
+            if let targetID, let winID = DisplayRegistry.displayID(of: win.owningScreen) {
+                return winID == targetID
+            }
+            return win.owningScreen == screen
+        }) else { return }
         ensureActivation(reason: "recording.prepare.focus")
         if !win.isKeyWindow {
             win.makeKey()
@@ -3221,18 +3939,90 @@ final class OverlayController {
 
     func startRecordingFromBar() {
         guard case .preparing = recordingPhase,
-              let rect = recordingRegionGlobal,
-              let screen = recordingScreen,
-              let displayID = DisplayRegistry.displayID(of: screen),
               AppCoordinatorShared.deps?.recording != nil else { return }
         // 倒计时窗口内重复触发：直接忽略（否则会叠出两个倒计时）
         guard !isRecordingCountdownActive else { return }
+
+        if let layout = recordingMultiDisplayLayout {
+            let anchorScreen = recordingScreen ?? participatingRecordingScreens().first
+            guard let anchorScreen else { return }
+            guard recordingOptions.countdownSeconds > 0 else {
+                launchDualDisplayRecordingNow(layout: layout, anchorScreen: anchorScreen)
+                return
+            }
+            startDualDisplayRecordingCountdown(layout: layout, anchorScreen: anchorScreen)
+            return
+        }
+
+        guard let rect = recordingRegionGlobal,
+              let screen = recordingScreen,
+              let displayID = DisplayRegistry.displayID(of: screen) else { return }
         guard recordingOptions.countdownSeconds > 0 else {
             // 未开倒计时：0 延迟直开，行为与历史完全一致
             launchRecordingNow(rect: rect, screen: screen, displayID: displayID)
             return
         }
         startRecordingCountdown(rect: rect, screen: screen, displayID: displayID)
+    }
+
+    private func startDualDisplayRecordingCountdown(
+        layout: MultiDisplayRecordingLayout,
+        anchorScreen: NSScreen
+    ) {
+        isRecordingCountdownActive = true
+        unregisterOverlayEscapeHotKey()
+        recordingControlBar?.hideTooltip()
+        recordingControlBar?.orderOut(nil)
+        for slot in layout.slots {
+            if let screen = DisplayRegistry.screen(forDisplayID: slot.displayID) {
+                for win in windows where DisplayRegistry.displayID(of: win.owningScreen) == slot.displayID {
+                    win.enterRecordingActiveMode(globalRect: screen.frame, paused: false)
+                }
+            }
+        }
+        restoreFocusRobust()
+
+        let epoch = overlaySessionEpoch
+        let seconds = recordingOptions.countdownSeconds
+        let anchorDisplayID = DisplayRegistry.displayID(of: anchorScreen)
+        CountdownHUD.start(
+            seconds: seconds,
+            anchorRect: anchorScreen.frame,
+            onFinish: { [weak self] in
+                guard let self, self.overlaySessionEpoch == epoch, self.isRecordingCountdownActive else { return }
+                self.isRecordingCountdownActive = false
+                self.recordingControlBar?.orderFrontRegardless()
+                guard let liveLayout = self.recordingMultiDisplayLayout else {
+                    self.perform(action: .cancel)
+                    return
+                }
+                let liveAnchor = anchorDisplayID.flatMap { DisplayRegistry.screen(forDisplayID: $0) }
+                    ?? self.recordingScreen
+                    ?? self.participatingRecordingScreens().first
+                guard let liveAnchor else {
+                    self.perform(action: .cancel)
+                    return
+                }
+                self.launchDualDisplayRecordingNow(layout: liveLayout, anchorScreen: liveAnchor)
+            },
+            onCancel: { [weak self] in
+                guard let self, self.overlaySessionEpoch == epoch else { return }
+                guard self.isRecordingCountdownActive else { return }
+                self.isRecordingCountdownActive = false
+                self.enterDualDisplayPreparing(
+                    selectedDisplayIDs: self.recordingSelectedDisplayIDs,
+                    preferredPrimaryDisplayID: anchorDisplayID,
+                    swappedOrder: self.recordingDualSwappedOrder,
+                    preserveSavedSingleScreen: true
+                )
+                self.registerOverlayEscapeHotKey()
+                Log.event(.recording, "recording.countdown.cancelled")
+            }
+        )
+        Log.event(.recording, "recording.countdown.begin", [
+            "seconds": "\(seconds)",
+            "mode": "dualDisplay",
+        ])
     }
 
     /// 录前倒计时：先收起控制栏并把 overlay 切成红框透传态，让用户这 3 秒里能直接
@@ -3401,7 +4191,124 @@ final class OverlayController {
                 }
                 guard let self, self.overlaySessionEpoch == epoch else { return }
                 AppCoordinatorShared.coordinator?.setRecordingActiveState(true)
-                self.registerRecordingActiveHotKeys(isMP4: isMP4)
+                self.registerRecordingActiveHotKeys(isMP4: isMP4, allowDraw: isMP4)
+            } catch {
+                guard let self, self.overlaySessionEpoch == epoch else { return }
+                if error is CancellationError {
+                    Log.event(.recording, "recording.start.cancelled")
+                } else {
+                    Log.error(.recording, "recording.start.fail", ["err": error.localizedDescription])
+                    CaptureToast.show(message: "无法开始录制：\(error.localizedDescription)", status: .warn)
+                }
+                AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
+                self.perform(action: .cancel)
+            }
+        }
+    }
+
+    private func launchDualDisplayRecordingNow(
+        layout: MultiDisplayRecordingLayout,
+        anchorScreen: NSScreen
+    ) {
+        guard let recorder = AppCoordinatorShared.deps?.recording else { return }
+
+        unregisterOverlayEscapeHotKey()
+        didNotifyDisplayDisconnect = false
+
+        let settings = AppCoordinatorShared.coordinator?.settings ?? AppSettings.defaultSettings
+        var effectiveOptions = recordingOptions
+        effectiveOptions.format = .mp4
+        let dest = ExportCoordinator().prepareRecordingOutputURL(
+            format: .mp4,
+            settings: settings
+        )
+
+        recordingDemoOverlay?.stop()
+        recordingDemoOverlay = nil
+        recordingTelemetryTracker?.cancel()
+        recordingTelemetryTracker = nil
+        recordingDrawOverlay?.stop()
+        recordingDrawOverlay = nil
+        unregisterRecordingActiveHotKeys()
+
+        let telemetryTracker = RecordingTelemetryTracker()
+        telemetryTracker.start(multiDisplayLayout: layout)
+        recordingTelemetryTracker = telemetryTracker
+
+        var includedOverlayWindowIDsByDisplay: [CGDirectDisplayID: [CGWindowID]] = [:]
+        if effectiveOptions.showClickRipple || effectiveOptions.showKeystrokeHUD {
+            var regionsByDisplay: [CGDirectDisplayID: CGRect] = [:]
+            for slot in layout.slots {
+                regionsByDisplay[slot.displayID] = slot.sourceFrameGlobal
+            }
+            let demoOverlay = RecordingDemoOverlayController(
+                regionsByDisplay: regionsByDisplay,
+                primaryDisplayID: layout.primaryDisplayID,
+                showClickRipple: effectiveOptions.showClickRipple,
+                showKeystrokeHUD: effectiveOptions.showKeystrokeHUD
+            )
+            let demoWindowIDs = demoOverlay.startMultiDisplay()
+            for (displayID, windowID) in demoWindowIDs {
+                includedOverlayWindowIDsByDisplay[displayID, default: []].append(windowID)
+            }
+            recordingDemoOverlay = demoOverlay
+        }
+
+        if let settingsWinID = settingsRestoredForRecordingWindowID ?? SettingsWindowController.shared.windowID {
+            for slot in layout.slots {
+                includedOverlayWindowIDsByDisplay[slot.displayID, default: []].append(settingsWinID)
+            }
+        }
+
+        let primarySlot = layout.slots[0]
+        let primaryScreen = DisplayRegistry.screen(forDisplayID: primarySlot.displayID) ?? anchorScreen
+        let request = ScreenRecordingRequest(
+            regionGlobal: primaryScreen.frame,
+            displayID: primarySlot.displayID,
+            screenFrame: primaryScreen.frame,
+            backingScale: primaryScreen.backingScaleFactor,
+            preferDisplayP3: layout.preferDisplayP3,
+            options: effectiveOptions,
+            outputURL: dest.url,
+            isTemporaryFile: dest.isTemporary,
+            multiDisplayLayout: layout,
+            includedOverlayWindowIDsByDisplay: includedOverlayWindowIDsByDisplay
+        )
+        Log.event(.recording, "recording.start.request", [
+            "mode": "dualDisplay",
+            "format": effectiveOptions.format.rawValue,
+            "systemAudio": effectiveOptions.captureSystemAudio ? "1" : "0",
+            "microphone": effectiveOptions.captureMicrophone ? "1" : "0",
+            "cursor": effectiveOptions.showCursor ? "1" : "0",
+            "ripple": effectiveOptions.showClickRipple ? "1" : "0",
+            "keystroke": effectiveOptions.showKeystrokeHUD ? "1" : "0",
+            "fps": "\(effectiveOptions.effectiveFPS(isDualDisplay: true))",
+            "canvas": "\(layout.canvasPixelWidth)x\(layout.canvasPixelHeight)",
+        ])
+
+        recordingPhase = .recording(elapsed: 0)
+        recordingScreen = anchorScreen
+        recordingRegionGlobal = anchorScreen.frame
+        for slot in layout.slots {
+            if let screen = DisplayRegistry.screen(forDisplayID: slot.displayID) {
+                for win in windows where DisplayRegistry.displayID(of: win.owningScreen) == slot.displayID {
+                    win.enterRecordingActiveMode(globalRect: screen.frame, paused: false)
+                }
+            }
+        }
+        recordingControlBar?.updatePhase(.recording(elapsed: 0), anchorGlobalRect: anchorScreen.frame, on: anchorScreen)
+        restoreFocusRobust()
+
+        let epoch = overlaySessionEpoch
+        Task { @MainActor [weak self] in
+            do {
+                try await recorder.start(request: request) { [weak self] event in
+                    guard let self, self.overlaySessionEpoch == epoch else { return }
+                    self.handleRecordingEvent(event)
+                }
+                guard let self, self.overlaySessionEpoch == epoch else { return }
+                AppCoordinatorShared.coordinator?.setRecordingActiveState(true)
+                self.registerRecordingActiveHotKeys(isMP4: true, allowDraw: false)
             } catch {
                 guard let self, self.overlaySessionEpoch == epoch else { return }
                 if error is CancellationError {
@@ -3417,6 +4324,35 @@ final class OverlayController {
     }
 
     private func handleRecordingEvent(_ event: ScreenRecordingEvent) {
+        if case .interruptedAndSaved(let result, let reason) = event {
+            guard !isStoppingRecording else { return }
+            isStoppingRecording = true
+            let sourceApp = previousAppName
+            let sourceBundleID = previousApp?.bundleIdentifier
+            let completion = self.completion
+
+            unregisterRecordingActiveHotKeys()
+            let telemetry = recordingTelemetryTracker?.finish()
+            recordingTelemetryTracker = nil
+            recordingDrawOverlay?.stop()
+            recordingDrawOverlay = nil
+            recordingDemoOverlay?.stop()
+            recordingDemoOverlay = nil
+            AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
+            self.completion = nil
+            self.end()
+            completion?(.cancelled)
+
+            AppCoordinatorShared.coordinator?.handleRecordingInterruptedAndSaved(
+                result,
+                reason: reason,
+                sourceApp: sourceApp,
+                sourceBundleID: sourceBundleID,
+                telemetry: telemetry
+            )
+            return
+        }
+
         guard let rect = recordingRegionGlobal, let screen = recordingScreen else { return }
         switch event {
         case .started:
@@ -3434,8 +4370,13 @@ final class OverlayController {
             recordingTelemetryTracker?.setPaused(true)
             let wasDrawing = recordingDrawOverlay?.state.isDrawingMode ?? false
             recordingDrawOverlay?.setPaused(true)
-            for win in windows where win.owningScreen == screen {
-                win.setRecordingPaused(true)
+            let activeScreens = participatingRecordingScreens()
+            let activeDisplayIDs = Set(activeScreens.compactMap { DisplayRegistry.displayID(of: $0) })
+            for win in windows {
+                let matchedByID = DisplayRegistry.displayID(of: win.owningScreen).map { activeDisplayIDs.contains($0) } ?? false
+                if matchedByID || activeScreens.contains(where: { $0 === win.owningScreen }) {
+                    win.setRecordingPaused(true)
+                }
             }
             recordingControlBar?.updatePhase(.paused(elapsed: elapsed), anchorGlobalRect: rect, on: screen)
             if wasDrawing {
@@ -3445,8 +4386,13 @@ final class OverlayController {
             recordingDemoOverlay?.setPaused(false)
             recordingTelemetryTracker?.setPaused(false)
             recordingDrawOverlay?.setPaused(false)
-            for win in windows where win.owningScreen == screen {
-                win.setRecordingPaused(false)
+            let activeScreens = participatingRecordingScreens()
+            let activeDisplayIDs = Set(activeScreens.compactMap { DisplayRegistry.displayID(of: $0) })
+            for win in windows {
+                let matchedByID = DisplayRegistry.displayID(of: win.owningScreen).map { activeDisplayIDs.contains($0) } ?? false
+                if matchedByID || activeScreens.contains(where: { $0 === win.owningScreen }) {
+                    win.setRecordingPaused(false)
+                }
             }
             if case .paused(let elapsed) = recordingPhase {
                 recordingPhase = .recording(elapsed: elapsed)
@@ -3456,6 +4402,8 @@ final class OverlayController {
             CaptureToast.show(message: "录制中断：\(message)", status: .warn)
             AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
             perform(action: .cancel)
+        case .interruptedAndSaved:
+            break
         }
     }
 
@@ -3474,7 +4422,7 @@ final class OverlayController {
     /// - ⌘↵（Return / KeypadEnter）：停止并保存（避免劫持底层 App 裸 Enter）
     /// - ⌥P：暂停 / 继续
     /// - ⌥D（仅 MP4）：开关屏幕实时标注画笔
-    private func registerRecordingActiveHotKeys(isMP4: Bool) {
+    private func registerRecordingActiveHotKeys(isMP4: Bool, allowDraw: Bool = true) {
         unregisterRecordingActiveHotKeys()
         let center = CarbonHotKeyCenter.shared
         recordingStopHotKeyID = center.register(
@@ -3495,7 +4443,7 @@ final class OverlayController {
         ) { [weak self] in
             self?.togglePauseRecording()
         }
-        if isMP4 {
+        if isMP4 && allowDraw {
             recordingDrawHotKeyID = center.register(
                 keyCode: kVK_ANSI_D,
                 modifiers: [.option]
@@ -3598,15 +4546,24 @@ final class OverlayController {
     }
 
     private func teardownRecordingSession() {
+        if let observer = screenParametersObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParametersObserver = nil
+        }
         if isRecordingCountdownActive {
             isRecordingCountdownActive = false
             CountdownHUD.cancelIfActive()
         }
         isStoppingRecording = false
+        didNotifyDisplayDisconnect = false
         settingsRestoredForRecordingWindowID = nil
         recordingPhase = nil
         recordingRegionGlobal = nil
         recordingScreen = nil
+        recordingMultiDisplayLayout = nil
+        recordingSelectedDisplayIDs = []
+        recordingDualSwappedOrder = false
+        savedSingleScreenBeforeDual = nil
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
         recordingTelemetryTracker?.cancel()
@@ -3664,7 +4621,11 @@ private actor ScrollStitchPipeline {
         let estimate: TileMotionEstimator.Estimate?
     }
 
-    private let session = Stitcher.Session()
+    private let session: Stitcher.Session = {
+        var opts = Stitcher.Options()
+        opts.allowInitialRebaseline = true
+        return Stitcher.Session(options: opts)
+    }()
 
     func push(_ frame: CGImage) -> StepOutcome {
         let status = session.push(frame)

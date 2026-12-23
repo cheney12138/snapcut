@@ -12,6 +12,7 @@ struct TestAISavingsAuditMain {
             try test4FormatterTokensBytesAndToast()
             try test5CodableRoundTripAndLegacyFallback()
             try test6ClearAllAndRecordProperties()
+            try test7MediaKindScopeFilteringAndZeroToken100Percent()
             print("[TestAISavingsAudit] ALL PASS ✅")
         } catch {
             print("[TestAISavingsAudit] FAILED ❌: \(error)")
@@ -432,6 +433,167 @@ struct TestAISavingsAuditMain {
         try expectEqual(ledger.dailyBuckets, [], "clearAll 清空 dailyBuckets")
         try expectEqual(ledger.recentRecords, [], "clearAll 清空 recentRecords")
         try expectEqual(ledger.summary(for: .allTime), .empty, "clearAll 后 summary 为 empty")
+    }
+
+    // MARK: - 场景 7：图片/录屏分场景审计、100% 0-Token 省流与旧账本历史兼容
+
+    static func test7MediaKindScopeFilteringAndZeroToken100Percent() throws {
+        print("[TestAISavingsAudit] 场景7: 图片/录屏分场景筛选、0-Token 100% 省流与旧账本兼容")
+
+        try expectEqual(AISavingsMediaKind.image.displayName, "图片", "image displayName")
+        try expectEqual(AISavingsMediaKind.recording.displayName, "录屏", "recording displayName")
+        try expectEqual(AISavingsScope.all.title, "全部", "scope all title")
+        try expectEqual(AISavingsScope.image.title, "图片", "scope image title")
+        try expectEqual(AISavingsScope.recording.title, "录屏", "scope recording title")
+        try expectOptionalEqual(AISavingsScope.all.mediaKindFilter, nil, "all mediaKindFilter 为 nil")
+        try expectOptionalEqual(AISavingsScope.image.mediaKindFilter, .image, "image mediaKindFilter")
+        try expectOptionalEqual(AISavingsScope.recording.mediaKindFilter, .recording, "recording mediaKindFilter")
+
+        let calendar = makeUTCCalendar()
+        let now = makeUTCDate(year: 2026, month: 12, day: 22, hour: 10, minute: 0, calendar: calendar)
+
+        // 0 视觉 Token（read_capture_text 录屏体检）精确输出 100%，99.6% 仍上限 99%
+        let zeroTokenRec = AISavingsRecord(
+            id: "rec-zero-tok",
+            timestamp: now,
+            channel: .mcp,
+            targetHostName: "MCP",
+            tier: .standard,
+            originalWidth: 1920,
+            originalHeight: 1080,
+            optimizedWidth: 0,
+            optimizedHeight: 0,
+            originalBytes: nil,
+            optimizedBytes: 1200,
+            originalTokens: 16_000,
+            optimizedTokens: 0,
+            itemCount: 1,
+            mediaKind: .recording,
+            detailNote: "0-token motion diagnostics"
+        )
+        try expectEqual(zeroTokenRec.mediaKind, .recording, "显式传入 .recording")
+        try expectEqual(zeroTokenRec.tokenSavedPercent, 100, "optimizedTokens == 0 时精确返回 100%")
+
+        let nearFullRec = AISavingsRecord(
+            id: "img-996",
+            timestamp: now.addingTimeInterval(10),
+            channel: .direct,
+            targetHostName: "Cursor",
+            tier: .compact,
+            originalWidth: 3000,
+            originalHeight: 2000,
+            optimizedWidth: 200,
+            optimizedHeight: 100,
+            originalBytes: nil,
+            optimizedBytes: 5_000,
+            originalTokens: 1000,
+            optimizedTokens: 4
+        )
+        try expectEqual(nearFullRec.mediaKind, .image, "非 storyboard 默认归入 .image")
+        try expectEqual(nearFullRec.tokenSavedPercent, 99, "99.6% 省流仍封顶 99%")
+
+        let sbRec = AISavingsRecord(
+            id: "rec-sb",
+            timestamp: now.addingTimeInterval(20),
+            channel: .storyboard,
+            targetHostName: "Codex",
+            tier: .standard,
+            originalWidth: 1920,
+            originalHeight: 1080,
+            optimizedWidth: 1200,
+            optimizedHeight: 675,
+            originalBytes: 4_000_000,
+            optimizedBytes: 240_000,
+            originalTokens: 16_000,
+            optimizedTokens: 1_200,
+            itemCount: 6
+        )
+        try expectEqual(sbRec.mediaKind, .recording, "channel == .storyboard 自动推断 .recording")
+
+        var ledger = AISavingsAuditLedger()
+        ledger.append(zeroTokenRec, calendar: calendar)
+        ledger.append(nearFullRec, calendar: calendar)
+        ledger.append(sbRec, calendar: calendar)
+        _ = ledger.patchOriginalBytes(recordID: "img-996", originalBytes: 500_000, calendar: calendar)
+
+        let allSummary = ledger.summary(for: .today, scope: .all, now: now, calendar: calendar)
+        try expectEqual(allSummary.deliveryCount, 3, "all 总投递 3")
+        try expectEqual(allSummary.imageDeliveryCount, 1, "图片 1")
+        try expectEqual(allSummary.recordingDeliveryCount, 2, "录屏 2")
+
+        let imgSummary = ledger.summary(for: .today, scope: .image, now: now, calendar: calendar)
+        try expectEqual(imgSummary.deliveryCount, 1, "image scope 投递 1")
+        try expectEqual(imgSummary.originalTokens, 1000, "image originalTokens")
+        try expectEqual(imgSummary.optimizedTokens, 4, "image optimizedTokens")
+        try expectEqual(imgSummary.measuredOriginalBytes, 500_000, "patchOriginalBytes 同步更新 byMediaKind")
+        try expectEqual(ledger.filteredRecords(for: .today, scope: .image, now: now, calendar: calendar).map(\.id), ["img-996"], "image 明细过滤")
+
+        let recSummary = ledger.summary(for: .today, scope: .recording, now: now, calendar: calendar)
+        try expectEqual(recSummary.deliveryCount, 2, "recording scope 投递 2")
+        try expectEqual(recSummary.originalTokens, 32_000, "recording originalTokens")
+        try expectEqual(recSummary.optimizedTokens, 1_200, "recording optimizedTokens")
+        try expectEqual(ledger.filteredRecords(for: .today, scope: .recording, now: now, calendar: calendar).map(\.id), ["rec-sb", "rec-zero-tok"], "recording 明细过滤")
+
+        // 仅 0-token 记录时 summary.tokenSavedPercent == 100
+        var zeroOnlyLedger = AISavingsAuditLedger()
+        zeroOnlyLedger.append(zeroTokenRec, calendar: calendar)
+        let zeroSummary = zeroOnlyLedger.summary(for: .today, scope: .recording, now: now, calendar: calendar)
+        try expectEqual(zeroSummary.tokenSavedPercent, 100, "汇总 optimizedTokens == 0 返回 100%")
+
+        // 旧版 JSON 缺 mediaKind / byMediaKind 向后兼容
+        let legacyJSON = Data(#"""
+        {
+          "version": 1,
+          "dailyBuckets": [
+            {
+              "dayKey": "2026-12-22",
+              "deliveryCount": 3,
+              "originalTokens": 6000,
+              "optimizedTokens": 1500,
+              "measuredOriginalBytes": 900000,
+              "measuredOptimizedBytes": 150000,
+              "totalOptimizedBytes": 150000,
+              "channelCounts": {"direct": 2, "storyboard": 1}
+            }
+          ],
+          "recentRecords": [
+            {
+              "id": "old-sb",
+              "timestamp": "2026-12-22T09:00:00Z",
+              "channel": "storyboard",
+              "targetHostName": "Cursor",
+              "optimizedBytes": 50000,
+              "originalTokens": 2000,
+              "optimizedTokens": 500
+            },
+            {
+              "id": "old-img-1",
+              "timestamp": "2026-12-22T08:00:00Z",
+              "channel": "direct",
+              "targetHostName": "Cursor",
+              "optimizedBytes": 50000,
+              "originalTokens": 2000,
+              "optimizedTokens": 500
+            }
+          ]
+        }
+        """#.utf8)
+        let legacyDecoder = JSONDecoder()
+        legacyDecoder.dateDecodingStrategy = .iso8601
+        let legacyLedger = try legacyDecoder.decode(AISavingsAuditLedger.self, from: legacyJSON)
+        try expectEqual(legacyLedger.recentRecords[0].mediaKind, .recording, "旧 JSON storyboard 记录自动推断 .recording")
+        try expectEqual(legacyLedger.recentRecords[1].mediaKind, .image, "旧 JSON direct 记录自动推断 .image")
+
+        let legacyAll = legacyLedger.summary(for: .today, scope: .all, now: now, calendar: calendar)
+        try expectEqual(legacyAll.deliveryCount, 3, "旧桶 .all 不丢历史记录")
+        try expectEqual(legacyAll.imageDeliveryCount, 2, "旧桶拆分出 2 条图片")
+        try expectEqual(legacyAll.recordingDeliveryCount, 1, "旧桶按 storyboard 拆出 1 条录屏")
+
+        let legacyImg = legacyLedger.summary(for: .today, scope: .image, now: now, calendar: calendar)
+        let legacyRec = legacyLedger.summary(for: .today, scope: .recording, now: now, calendar: calendar)
+        try expectEqual(legacyImg.deliveryCount, 2, "旧桶 .image 过滤不丢")
+        try expectEqual(legacyRec.deliveryCount, 1, "旧桶 .recording 过滤不丢")
+        try expectEqual(legacyImg.originalTokens + legacyRec.originalTokens, 6000, "旧桶拆分 tokens 总和守恒")
     }
 
     // MARK: - 日期与断言工具

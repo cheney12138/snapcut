@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 import UniformTypeIdentifiers
 
@@ -47,6 +48,39 @@ private enum HistoryPaths {
 
     static func eventsURL(for id: String) -> URL {
         directory.appendingPathComponent("\(id).events.json")
+    }
+
+    static func motionURL(for id: String) -> URL {
+        directory.appendingPathComponent("\(id).motion.json")
+    }
+
+    static func motionCacheURL(forStandardizedMediaPath standardizedPath: String) -> URL {
+        let digest = SHA256.hash(data: Data(standardizedPath.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(hex).motion.json")
+    }
+
+    static func assetAndSidecarURLs(
+        for id: String,
+        standardizedMediaPathToClean: String? = nil,
+        extraPrimaryURL: URL? = nil
+    ) -> [URL] {
+        var urls: [URL] = []
+        if let extraPrimaryURL {
+            urls.append(extraPrimaryURL)
+        }
+        urls.append(contentsOf: [
+            imageURL(for: id),
+            mediaThumbnailURL(for: id),
+            baseImageURL(for: id),
+            annotationsURL(for: id),
+            eventsURL(for: id),
+            motionURL(for: id),
+        ])
+        if let standardizedMediaPathToClean, !standardizedMediaPathToClean.isEmpty {
+            urls.append(motionCacheURL(forStandardizedMediaPath: standardizedMediaPathToClean))
+        }
+        return urls
     }
 }
 
@@ -737,20 +771,22 @@ final class HistoryStore {
         itemsCache.removeAll { removedIDs.contains($0.id) }
         prewarmTask?.cancel()
         prewarmTask = nil
+        let remainingMediaPaths = standardizedMediaPathSet(in: itemsCache)
         var urls: [URL] = []
-        urls.reserveCapacity(removedItems.count * 6)
+        urls.reserveCapacity(removedItems.count * 8)
         for item in removedItems {
             invalidateCachedThumbnails(forID: item.id)
             inflightTelemetryByID.removeValue(forKey: item.id)
-            if let path = item.mediaFilePath {
-                pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+            let mediaPath = item.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+            if let mediaPath {
+                pendingTelemetryByPath.removeValue(forKey: mediaPath)
             }
-            urls.append(item.url)
-            urls.append(HistoryPaths.imageURL(for: item.id))
-            urls.append(HistoryPaths.mediaThumbnailURL(for: item.id))
-            urls.append(HistoryPaths.baseImageURL(for: item.id))
-            urls.append(HistoryPaths.annotationsURL(for: item.id))
-            urls.append(HistoryPaths.eventsURL(for: item.id))
+            let cleanMotionPath = mediaPath.flatMap { remainingMediaPaths.contains($0) ? nil : $0 }
+            urls.append(contentsOf: HistoryPaths.assetAndSidecarURLs(
+                for: item.id,
+                standardizedMediaPathToClean: cleanMotionPath,
+                extraPrimaryURL: item.url
+            ))
         }
         Log.event(.history, "history.clear", [
             "removed": "\(removedItems.count)",
@@ -776,9 +812,11 @@ final class HistoryStore {
         let item = itemsCache.remove(at: index)
         invalidateCachedThumbnails(forID: id)
         inflightTelemetryByID.removeValue(forKey: id)
-        if let path = item.mediaFilePath {
-            pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+        let mediaPath = item.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        if let mediaPath {
+            pendingTelemetryByPath.removeValue(forKey: mediaPath)
         }
+        let cleanMotionPath = mediaPath.flatMap { standardizedMediaPathSet(in: itemsCache).contains($0) ? nil : $0 }
         Log.event(.history, "history.delete", [
             "id": id,
             "starred": "\(item.isStarred)",
@@ -786,14 +824,11 @@ final class HistoryStore {
         ])
         persistIndex()
         onItemsChanged?()
-        deleteFiles([
-            item.url,
-            HistoryPaths.imageURL(for: id),
-            HistoryPaths.mediaThumbnailURL(for: id),
-            HistoryPaths.baseImageURL(for: id),
-            HistoryPaths.annotationsURL(for: id),
-            HistoryPaths.eventsURL(for: id),
-        ])
+        deleteFiles(HistoryPaths.assetAndSidecarURLs(
+            for: id,
+            standardizedMediaPathToClean: cleanMotionPath,
+            extraPrimaryURL: item.url
+        ))
         return true
     }
 
@@ -816,20 +851,22 @@ final class HistoryStore {
         let removedItems = itemsCache.filter { expiredIDs.contains($0.id) }
         itemsCache.removeAll { expiredIDs.contains($0.id) }
 
+        let remainingMediaPaths = standardizedMediaPathSet(in: itemsCache)
         var urls: [URL] = []
-        urls.reserveCapacity(removedItems.count * 6)
+        urls.reserveCapacity(removedItems.count * 8)
         for item in removedItems {
             invalidateCachedThumbnails(forID: item.id)
             inflightTelemetryByID.removeValue(forKey: item.id)
-            if let path = item.mediaFilePath {
-                pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+            let mediaPath = item.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+            if let mediaPath {
+                pendingTelemetryByPath.removeValue(forKey: mediaPath)
             }
-            urls.append(item.url)
-            urls.append(HistoryPaths.imageURL(for: item.id))
-            urls.append(HistoryPaths.mediaThumbnailURL(for: item.id))
-            urls.append(HistoryPaths.baseImageURL(for: item.id))
-            urls.append(HistoryPaths.annotationsURL(for: item.id))
-            urls.append(HistoryPaths.eventsURL(for: item.id))
+            let cleanMotionPath = mediaPath.flatMap { remainingMediaPaths.contains($0) ? nil : $0 }
+            urls.append(contentsOf: HistoryPaths.assetAndSidecarURLs(
+                for: item.id,
+                standardizedMediaPathToClean: cleanMotionPath,
+                extraPrimaryURL: item.url
+            ))
         }
         Log.event(.history, "history.auto_clean", [
             "removed": "\(removedItems.count)",
@@ -1445,21 +1482,33 @@ final class HistoryStore {
         guard !evictedRecords.isEmpty else { return [] }
         let evictedIDs = Set(evictedRecords.map(\.id))
         itemsCache.removeAll { evictedIDs.contains($0.id) }
+        let remainingMediaPaths = standardizedMediaPathSet(in: itemsCache)
         var evicted: [URL] = []
-        evicted.reserveCapacity(evictedRecords.count * 5)
+        evicted.reserveCapacity(evictedRecords.count * 7)
         for record in evictedRecords {
             invalidateCachedThumbnails(forID: record.id)
             inflightTelemetryByID.removeValue(forKey: record.id)
-            if let path = record.mediaFilePath {
-                pendingTelemetryByPath.removeValue(forKey: URL(fileURLWithPath: path).standardizedFileURL.path)
+            let mediaPath = record.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+            if let mediaPath {
+                pendingTelemetryByPath.removeValue(forKey: mediaPath)
             }
-            evicted.append(HistoryPaths.imageURL(for: record.id))
-            evicted.append(HistoryPaths.mediaThumbnailURL(for: record.id))
-            evicted.append(HistoryPaths.baseImageURL(for: record.id))
-            evicted.append(HistoryPaths.annotationsURL(for: record.id))
-            evicted.append(HistoryPaths.eventsURL(for: record.id))
+            let cleanMotionPath = mediaPath.flatMap { remainingMediaPaths.contains($0) ? nil : $0 }
+            evicted.append(contentsOf: HistoryPaths.assetAndSidecarURLs(
+                for: record.id,
+                standardizedMediaPathToClean: cleanMotionPath
+            ))
         }
         return evicted
+    }
+
+    private func standardizedMediaPathSet(in items: [Item]) -> Set<String> {
+        var result: Set<String> = []
+        for item in items {
+            if let path = item.mediaFilePath {
+                result.insert(URL(fileURLWithPath: path).standardizedFileURL.path)
+            }
+        }
+        return result
     }
 
     private func mediaRecordID(forStandardizedPath standardizedPath: String) -> String? {

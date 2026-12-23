@@ -28,6 +28,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
     private var lastShowRefreshAt: CFTimeInterval = 0
     private var keyMonitor: Any?
     private var activeTabIndex: Int = -1
+    private(set) var captureHideGeneration: UInt64 = 0
 
     private struct AIHostSnapshot: Sendable {
         let bundleKey: String
@@ -186,6 +187,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
     private var aiShowUndetectedMCPClients = false
     private var aiSavingsAuditView: AISavingsAuditCardView?
     private var selectedAISavingsPeriod: AISavingsPeriod = .today
+    private var selectedAISavingsScope: AISavingsScope = .all
     private var aiSavingsObserver: NSObjectProtocol?
     private var aiSavingsRefreshTask: Task<Void, Never>?
 
@@ -227,44 +229,131 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
 
     var isVisible: Bool { window?.isVisible ?? false }
 
+    var isVisibleOnActiveSpace: Bool {
+        guard let window else { return false }
+        return window.isVisible && !window.isMiniaturized && window.isOnActiveSpace
+    }
+
+    var windowFrameGlobal: CGRect? {
+        window?.frame
+    }
+
     var windowID: CGWindowID? {
         guard let window, window.isVisible, window.windowNumber > 0 else { return nil }
         return CGWindowID(window.windowNumber)
     }
 
-    func orderOutForCapture() {
-        window?.orderOut(nil)
-        Log.event(.app, "settings.window.orderOutForCapture")
+    /// 采集截图/滚动/录屏会话开始瞬间设置窗的真实层级状态
+    func capturePresentation(frontmostPID: Int?) -> SettingsCapturePresentation {
+        guard let window else { return .notPresent }
+        let ownPID = Int(NSRunningApplication.current.processIdentifier)
+        let isSnapcutFrontmost = (frontmostPID == ownPID)
+        let isSettingsKeyOrMain = window.isKeyWindow || window.isMainWindow
+        let otherKeyWindow: Bool = {
+            guard let key = NSApp.keyWindow, key !== window else { return false }
+            // MenuBarExtra / TrayPopover 弹出面板关闭瞬间 keyWindow 可能是托盘宿主，不视为其他持久浮窗
+            let className = NSStringFromClass(type(of: key))
+            if className.contains("MenuBarExtra") || className.contains("StatusBar") || className.contains("TrayPopover") {
+                return false
+            }
+            return true
+        }()
+        let isOccluded = !window.occlusionState.contains(.visible)
+        return SettingsCapturePolicy.classify(
+            isVisible: window.isVisible,
+            isMiniaturized: window.isMiniaturized,
+            isOnActiveSpace: window.isOnActiveSpace,
+            isSnapcutFrontmost: isSnapcutFrontmost,
+            isSettingsKeyOrMain: isSettingsKeyOrMain,
+            hasOtherSnapcutKeyWindow: otherKeyWindow,
+            isOccluded: isOccluded
+        )
     }
 
-    /// 进入滚动截图或屏幕录制时把设置窗重新请回屏幕（不改变激活策略、不抢占覆盖层键盘焦点），并返回其 CGWindowID 供 SCK 放行入镜
-    func restoreForScrollCapture() -> CGWindowID? {
+    @discardableResult
+    func orderOutForCapture() -> UInt64 {
+        captureHideGeneration &+= 1
+        window?.orderOut(nil)
+        Log.event(.app, "settings.window.orderOutForCapture", ["gen": "\(captureHideGeneration)"])
+        return captureHideGeneration
+    }
+
+    /// 进入滚动截图或屏幕录制时把设置窗按原层级放回屏幕（不改变激活策略、不抢占覆盖层键盘焦点），并返回其 CGWindowID 供 SCK 放行入镜
+    func restoreForScrollCapture(orderFront: Bool = true) -> CGWindowID? {
         guard let window else { return nil }
-        window.orderFront(nil)
+        captureHideGeneration &+= 1
+        if orderFront {
+            window.orderFront(nil)
+        } else {
+            window.orderBack(nil)
+        }
+        window.displayIfNeeded()
         let winID = CGWindowID(window.windowNumber)
-        Log.event(.app, "settings.window.restoreForScroll", ["winID": "\(winID)"])
+        Log.event(.app, "settings.window.restoreForScroll", [
+            "winID": "\(winID)",
+            "order": orderFront ? "front" : "back",
+        ])
         return winID > 0 ? winID : nil
     }
 
     func restoreAfterCapture() {
         guard let window else { return }
+        captureHideGeneration &+= 1
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         Log.event(.app, "settings.window.restoreAfterCapture")
     }
 
-    /// 截图以「发给 AI」结束时，将原本打开的设置窗安静放回底层，绝不激活 Snapcut 抢夺目标 Agent 窗口焦点
-    func restoreQuietlyWithoutActivating() {
+    /// 将原本打开但非前台的设置窗安静放回底层，绝不激活 Snapcut 抢夺目标 App / 浮窗焦点。
+    /// 若传入 `expectedHideGeneration`，仅当自该次暂隐以来用户未主动重新打开/关闭设置窗且窗口仍处于隐藏态时才执行。
+    func restoreQuietlyWithoutActivating(expectedHideGeneration: UInt64? = nil) {
         guard let window else { return }
+        if let expected = expectedHideGeneration {
+            guard captureHideGeneration == expected, !window.isVisible else { return }
+        }
         window.orderBack(nil)
-        Log.event(.app, "settings.window.restoreQuietly")
+        Log.event(.app, "settings.window.restoreQuietly", ["gen": "\(captureHideGeneration)"])
+    }
+
+    /// 返回当前活跃设置页 `NSScrollView` 的垂直滚动归一化进度 `[0, 1]`（0 = 顶部，1 = 底部）。
+    /// 仅当设置窗可见、当前页滚动区屏幕矩形与 `rect` 相交且内容高度超出可视区（可滚动）时返回非 nil。
+    func activeScrollNormalizedProgress(forGlobalRect rect: CGRect) -> Double? {
+        guard let window, window.isVisible,
+              let activeTab = Tab(rawValue: activeTabIndex),
+              builtTabs.contains(activeTab) else {
+            return nil
+        }
+        let activePane = pane(for: activeTab)
+        guard let scrollView = Self.findFirstScrollView(in: activePane),
+              let docView = scrollView.documentView else {
+            return nil
+        }
+        let scrollRectInWindow = scrollView.convert(scrollView.bounds, to: nil)
+        let scrollRectGlobal = window.convertToScreen(scrollRectInWindow)
+        guard scrollRectGlobal.intersects(rect) else { return nil }
+        let clipBounds = scrollView.contentView.bounds
+        let docHeight = docView.bounds.height
+        let visibleHeight = clipBounds.height
+        let maxScroll = docHeight - visibleHeight
+        guard maxScroll > 4 else { return nil }
+        let offsetY = docView.isFlipped ? clipBounds.origin.y : (maxScroll - clipBounds.origin.y)
+        return min(1.0, max(0.0, Double(offsetY / maxScroll)))
+    }
+
+    private static func findFirstScrollView(in root: NSView) -> NSScrollView? {
+        if let sv = root as? NSScrollView { return sv }
+        for sub in root.subviews {
+            if let found = findFirstScrollView(in: sub) { return found }
+        }
+        return nil
     }
 
     func show(store: SettingsStoring) {
         self.store = store
         settings = store.load()
         ensureWindow()
+        captureHideGeneration &+= 1
         installTextClipboardObserver()
         installAISavingsObserver()
         refreshActiveTab(forceAsyncScan: true)
@@ -305,6 +394,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
         )
         win.title = "Snapcut 设置"
         win.isReleasedWhenClosed = false
+        win.animationBehavior = .none
         win.appearance = NSAppearance(named: .aqua)
         win.titlebarAppearsTransparent = true
         win.isOpaque = false
@@ -596,6 +686,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
         textClipboardRecorder?.endRecordingIfNeeded()
         for r in editorRecorders.values { r.endRecordingIfNeeded() }
         for r in spotlightRecorders.values { r.endRecordingIfNeeded() }
+        captureHideGeneration &+= 1
         NSApp.setActivationPolicy(.accessory)
         Log.event(.app, "settings.window.close")
     }
@@ -1057,6 +1148,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
         auditView.onPeriodChanged = { [weak self] period in
             guard let self else { return }
             self.selectedAISavingsPeriod = period
+            self.refreshAISavingsAuditAsync()
+        }
+        auditView.onScopeChanged = { [weak self] scope in
+            guard let self else { return }
+            self.selectedAISavingsScope = scope
             self.refreshAISavingsAuditAsync()
         }
         auditView.onRequestClear = { [weak self] in
@@ -2871,14 +2967,21 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
         guard builtTabs.contains(.aiWorkflow), let auditView = aiSavingsAuditView else { return }
         aiSavingsRefreshTask?.cancel()
         let period = selectedAISavingsPeriod
+        let scope = selectedAISavingsScope
         aiSavingsRefreshTask = Task { @MainActor [weak self, weak auditView] in
-            let snapshot = await AISavingsAuditStore.shared.loadSnapshotOffMain(for: period)
+            let snapshot = await AISavingsAuditStore.shared.loadSnapshotOffMain(for: period, scope: scope)
             guard let self,
                   let auditView,
                   !Task.isCancelled,
                   self.builtTabs.contains(.aiWorkflow),
-                  self.selectedAISavingsPeriod == period else { return }
-            auditView.update(summary: snapshot.summary, records: snapshot.records, period: period)
+                  self.selectedAISavingsPeriod == period,
+                  self.selectedAISavingsScope == scope else { return }
+            auditView.update(
+                summary: snapshot.summary,
+                records: snapshot.records,
+                period: period,
+                scope: scope
+            )
         }
     }
 
@@ -3789,7 +3892,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
             startAIWorkflowAsyncScan()
             let msg = isRepair
                 ? "已修复 \(client.displayName) 稳定入口"
-                : "已接入 \(client.displayName)（重启客户端后生效）"
+                : "已接入 \(client.displayName)（含 MCP 触发引导 Skill，重启后生效）"
             showMCPFeedback(msg)
             CaptureToast.show(message: msg, status: .ok)
         } catch {

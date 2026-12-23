@@ -37,7 +37,7 @@ public enum MCPClientKind: String, CaseIterable, Codable, Sendable, Identifiable
         case .piAgent: return ".pi/agent/mcp.json"
         case .codex: return ".codex/config.toml"
         case .cursor: return ".cursor/mcp.json"
-        case .antigravity: return ".gemini/antigravity/mcp_config.json"
+        case .antigravity: return ".gemini/config/mcp_config.json"
         case .windsurf: return ".codeium/windsurf/mcp_config.json"
         }
     }
@@ -46,13 +46,28 @@ public enum MCPClientKind: String, CaseIterable, Codable, Sendable, Identifiable
         "~/\(relativeConfigPath)"
     }
 
+    public var relativeSkillPath: String {
+        switch self {
+        case .claudeCode: return ".claude/skills/snapcut/SKILL.md"
+        case .piAgent: return ".pi/agent/skills/snapcut/SKILL.md"
+        case .codex: return ".codex/skills/snapcut/SKILL.md"
+        case .cursor: return ".cursor/skills/snapcut/SKILL.md"
+        case .antigravity: return ".gemini/config/skills/snapcut/SKILL.md"
+        case .windsurf: return ".codeium/windsurf/skills/snapcut/SKILL.md"
+        }
+    }
+
+    public var displaySkillPath: String {
+        "~/\(relativeSkillPath)"
+    }
+
     public var detectionRelativePaths: [String] {
         switch self {
         case .claudeCode: return [".claude.json", ".claude"]
         case .piAgent: return [".pi/agent/mcp.json", ".pi"]
         case .codex: return [".codex/config.toml", ".codex"]
         case .cursor: return [".cursor/mcp.json", ".cursor"]
-        case .antigravity: return [".gemini/antigravity/mcp_config.json", ".gemini/antigravity"]
+        case .antigravity: return [".gemini/config/mcp_config.json", ".gemini/config", ".gemini/antigravity"]
         case .windsurf: return [".codeium/windsurf/mcp_config.json", ".codeium/windsurf"]
         }
     }
@@ -99,6 +114,48 @@ public enum MCPConfigEditError: Error, Equatable, LocalizedError, Sendable {
 public enum MCPClientConfigurator {
     public static let serverKey = "snapcut"
     public static let stableSymlinkRelativePath = ".local/bin/snapcut-mcp"
+    public static let managedSkillMarkerPrefix = "<!-- snapcut-managed-skill:"
+    public static let managedSkillMarker = "<!-- snapcut-managed-skill: v1 -->"
+
+    public static let companionSkillMarkdown: String = """
+    ---
+    name: snapcut
+    description: >-
+      Use whenever the user pastes or mentions a local .mp4/.mov/.m4v/.gif path
+      (especially ~/Pictures/Snapcut/), or asks about a recent screenshot, screen
+      recording, on-screen error, visual memory, or capture inspection/crop
+      ("看我刚截的图"、"看刚录的屏"、"看这个视频"、"刚才那个报错"、"历史截图"、"帮我看下屏幕").
+      Route through the snapcut MCP 3-step zero-token funnel first instead of raw
+      read_file frame-sampling.
+    ---
+
+    # Snapcut MCP Visual Funnel
+
+    1. **Filter first (0 vision tokens)**: Call `list_captures` or `search_visual_memory` (`since_minutes`, `app`, `has_text`, `has_annotations`, `text_mode="full"`).
+    2. **Text & Motion Diagnostics first (0 vision tokens)**:
+       - Local `.mp4`/`.mov`/`.m4v`/`.gif` path: **NEVER** directly `read_file` or raw-sample the video first; call `read_capture_text(file_path="<path>")` for FPS, active segments, hitch/freeze alerts, Active BBox, and matched click/hotkey telemetry.
+       - Screenshots / recent captures: call `read_capture_text(id="latest")` (or a specific `id`) for OCR text, `window_title`, and `annotation_text`.
+    3. **Fetch pixels ONLY for visual inspection**:
+       - Recordings: `get_recording_storyboard(file_path="..." | id="...", start_sec, end_sec, auto_crop=true, sampling_mode="dense"|"event", max_frames=6..16)`.
+       - Screenshots: `get_capture_image` or `crop_capture`.
+    4. **Need a fresh capture**: Call `request_user_capture(mode="region"|"recording", hint="...")`.
+
+    \(managedSkillMarker)
+
+    """
+
+    public static func shouldWriteManagedSkill(existingContents: String?) -> Bool {
+        guard let existingContents else { return true }
+        if existingContents.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return existingContents.contains(managedSkillMarkerPrefix)
+    }
+
+    public static func shouldRemoveManagedSkill(existingContents: String?) -> Bool {
+        guard let existingContents else { return false }
+        return existingContents.contains(managedSkillMarkerPrefix)
+    }
 
     public static func stableSymlinkPath(homeDirectoryPath: String) -> String {
         var base = homeDirectoryPath

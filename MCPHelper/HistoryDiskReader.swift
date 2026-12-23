@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
@@ -94,6 +95,27 @@ struct HistoryDiskReader: Sendable {
         return loadRecords().first { $0.id == id }
     }
 
+    /// 按媒体文件路径反查历史记录（同时比对 standardizedFileURL 与 resolvingSymlinksInPath）
+    func findRecord(matchingMediaFilePath filePath: String) -> HistoryRecord? {
+        let targetURL = URL(fileURLWithPath: filePath)
+        let targetStandardized = targetURL.standardizedFileURL.path
+        let targetResolved = targetURL.resolvingSymlinksInPath().path
+
+        return loadRecords().first { record in
+            guard let rawPath = record.mediaFilePath, !rawPath.isEmpty else {
+                return false
+            }
+            let expanded = (rawPath as NSString).expandingTildeInPath
+            let recordURL = URL(fileURLWithPath: expanded)
+            let recordStandardized = recordURL.standardizedFileURL.path
+            if recordStandardized == targetStandardized || recordStandardized == targetResolved {
+                return true
+            }
+            let recordResolved = recordURL.resolvingSymlinksInPath().path
+            return recordResolved == targetStandardized || recordResolved == targetResolved
+        }
+    }
+
     /// 读取 `<id>.annotations.json` 可重编矢量标注载荷
     func loadAnnotations(for id: String) -> EditableSessionPayload? {
         guard Self.isSafeRecordID(id) else { return nil }
@@ -116,6 +138,130 @@ struct HistoryDiskReader: Sendable {
             return nil
         }
         return try? JSONDecoder().decode(RecordingTelemetryFile.self, from: data)
+    }
+
+    /// 读取 `<hash>.motion.json` 录屏运动体检旁路缓存（校验 `mediaMtime` 与 `mediaFileSize`，视频被裁剪替换后自动失效）
+    /// - Parameter isExternal: 为 `true` 时读取临时隔离目录 `SnapcutMCPMotionCache`（绝不污染 history 目录或外部用户文件夹）
+    func loadCachedMotionDiagnostics(
+        for mediaURL: URL,
+        isExternal: Bool = false
+    ) -> RecordingMotionDiagnostics? {
+        let standardizedURL = mediaURL.standardizedFileURL
+        guard let signature = Self.mediaFileSignature(for: standardizedURL) else {
+            return nil
+        }
+        let cacheURL = isExternal
+            ? Self.externalMotionCacheURL(for: standardizedURL, signature: signature)
+            : motionCacheURL(for: standardizedURL)
+        guard FileManager.default.fileExists(atPath: cacheURL.path),
+              let data = try? Data(contentsOf: cacheURL),
+              !data.isEmpty,
+              let cached = try? JSONDecoder().decode(CachedMotionFile.self, from: data) else {
+            return nil
+        }
+        guard cached.schemaVersion == 1,
+              cached.mediaPath == standardizedURL.path,
+              cached.mediaFileSize == signature.fileSize,
+              abs(cached.mediaMtime - signature.mtime) < 0.001 else {
+            return nil
+        }
+        return cached.diagnostics
+    }
+
+    /// 写入 `.motion.json` 录屏运动体检旁路缓存（写盘失败静默忽略，绝不影响 MCP 正常响应）
+    /// - Parameter isExternal: 为 `true` 时写入临时隔离目录 `SnapcutMCPMotionCache` 并维护最多 24 份缓存上限
+    func saveCachedMotionDiagnostics(
+        _ diagnostics: RecordingMotionDiagnostics,
+        for mediaURL: URL,
+        isExternal: Bool = false
+    ) {
+        let standardizedURL = mediaURL.standardizedFileURL
+        guard let signature = Self.mediaFileSignature(for: standardizedURL) else {
+            return
+        }
+        let payload = CachedMotionFile(
+            mediaPath: standardizedURL.path,
+            mediaMtime: signature.mtime,
+            mediaFileSize: signature.fileSize,
+            diagnostics: diagnostics
+        )
+        guard let data = try? JSONEncoder().encode(payload) else {
+            return
+        }
+        if isExternal {
+            let cacheDir = Self.externalMotionCacheDirectory()
+            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            let cacheURL = Self.externalMotionCacheURL(for: standardizedURL, signature: signature)
+            try? data.write(to: cacheURL, options: .atomic)
+            Self.pruneExternalMotionCache(maxEntries: 24)
+        } else {
+            try? FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
+            let cacheURL = motionCacheURL(for: standardizedURL)
+            try? data.write(to: cacheURL, options: .atomic)
+        }
+    }
+
+    private func motionCacheURL(for standardizedMediaURL: URL) -> URL {
+        let digest = SHA256.hash(data: Data(standardizedMediaURL.path.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return historyDirectory.appendingPathComponent("\(hex).motion.json", isDirectory: false)
+    }
+
+    private static func externalMotionCacheDirectory() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("SnapcutMCPMotionCache", isDirectory: true)
+    }
+
+    private static func externalMotionCacheURL(
+        for standardizedMediaURL: URL,
+        signature: (mtime: TimeInterval, fileSize: Int64)
+    ) -> URL {
+        let keyInput = "\(standardizedMediaURL.path)|\(signature.fileSize)|\(String(format: "%.6f", signature.mtime))"
+        let digest = SHA256.hash(data: Data(keyInput.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return externalMotionCacheDirectory()
+            .appendingPathComponent("\(hex).motion.json", isDirectory: false)
+    }
+
+    private static func pruneExternalMotionCache(maxEntries: Int) {
+        let dir = externalMotionCacheDirectory()
+        let resourceKeys: Set<URLResourceKey> = [
+            .contentModificationDateKey,
+            .creationDateKey,
+            .isRegularFileKey,
+        ]
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: Array(resourceKeys),
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cacheFiles = contents.filter { $0.pathExtension == "json" }
+        guard cacheFiles.count > maxEntries else {
+            return
+        }
+        let sorted = cacheFiles.sorted { lhs, rhs in
+            let lhsValues = try? lhs.resourceValues(forKeys: resourceKeys)
+            let rhsValues = try? rhs.resourceValues(forKeys: resourceKeys)
+            let lhsDate = lhsValues?.contentModificationDate ?? lhsValues?.creationDate ?? .distantPast
+            let rhsDate = rhsValues?.contentModificationDate ?? rhsValues?.creationDate ?? .distantPast
+            return lhsDate < rhsDate
+        }
+        let excessCount = sorted.count - maxEntries
+        for staleURL in sorted.prefix(excessCount) {
+            try? FileManager.default.removeItem(at: staleURL)
+        }
+    }
+
+    private static func mediaFileSignature(for mediaURL: URL) -> (mtime: TimeInterval, fileSize: Int64)? {
+        let resolvedPath = mediaURL.resolvingSymlinksInPath().path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedPath),
+              let modDate = attrs[.modificationDate] as? Date,
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return nil
+        }
+        return (modDate.timeIntervalSince1970, sizeNum.int64Value)
     }
 
     // MARK: - 图像解码、裁切与 MCP 瘦身编码
@@ -428,6 +574,14 @@ struct HistoryDiskReader: Sendable {
         }
         return mutableData as Data
     }
+}
+
+private struct CachedMotionFile: Codable, Sendable {
+    var schemaVersion: Int = 1
+    let mediaPath: String
+    let mediaMtime: TimeInterval
+    let mediaFileSize: Int64
+    let diagnostics: RecordingMotionDiagnostics
 }
 
 // MARK: - HistoryStore 磁盘 index.json 解码镜像

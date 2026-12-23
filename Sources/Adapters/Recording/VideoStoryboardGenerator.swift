@@ -27,6 +27,12 @@ enum VideoStoryboardGenerator: Sendable {
     private static let motionMaxSamples = 180
     private static let motionMinSampleStep: TimeInterval = 0.08
     private static let motionGridMaxEdge = 160
+    private static let motionFullScanDurationThreshold: TimeInterval = 20.0
+    private static let motionFullScanMaxFrames = 1800
+    private static let motionAdaptiveSampleCount = 1200.0
+    private static let pixelDiffThreshold = 12
+    private static let diagnosticBannerHeight = 32
+    private static let diagnosticBannerFontSize: CGFloat = 12.0
 
     // MARK: - 高速降采样灰度差分扫描
 
@@ -51,6 +57,49 @@ enum VideoStoryboardGenerator: Sendable {
         return try analyzeMotion(asset: asset, track: track, range: effectiveRange)
     }
 
+    /// 高频单趟 NV12 Y 平面扫描：20s 内全量逐帧扫描（上限 1800 帧），超过 20s 自适应步长，输出完整运动体检与卡顿诊断
+    static func analyzeMotionDiagnostics(
+        sourceURL: URL,
+        range: VideoTrimRange? = nil
+    ) async throws -> RecordingMotionDiagnostics {
+        let asset = AVURLAsset(url: sourceURL)
+        try await validateReadable(asset, sourceURL: sourceURL)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw StoryboardError.videoTrackMissing
+        }
+
+        let loadedDuration = (try? await asset.load(.duration).seconds) ?? 0
+        let fallbackDuration = range?.totalDuration ?? 0
+        let totalDuration = (loadedDuration.isFinite && loadedDuration > 0) ? loadedDuration : fallbackDuration
+        let effectiveRange: VideoTrimRange
+        if let range {
+            effectiveRange = VideoTrimRange(
+                start: range.start,
+                end: range.end,
+                totalDuration: totalDuration
+            )
+        } else {
+            effectiveRange = VideoTrimRange.full(duration: totalDuration)
+        }
+
+        let naturalSize = try await track.load(.naturalSize)
+        let preferredTransform = try await track.load(.preferredTransform)
+        let transformedSize = naturalSize.applying(preferredTransform)
+        let pixelWidth = max(1, Int(abs(transformedSize.width).rounded()))
+        let pixelHeight = max(1, Int(abs(transformedSize.height).rounded()))
+        let rawNominalFPS = Double((try? await track.load(.nominalFrameRate)) ?? 0)
+
+        return try analyzeMotionDiagnostics(
+            asset: asset,
+            track: track,
+            range: effectiveRange,
+            totalDuration: totalDuration,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            rawNominalFPS: rawNominalFPS
+        )
+    }
+
     // MARK: - 分镜拼图生成
 
     static func generate(
@@ -61,7 +110,12 @@ enum VideoStoryboardGenerator: Sendable {
         precomputedDeltas: [VideoFrameDeltaSample]?,
         showClickMarkers: Bool,
         sourceApp: String?,
-        tier: AIImageQualityTier
+        tier: AIImageQualityTier,
+        precomputedDiagnostics: RecordingMotionDiagnostics? = nil,
+        samplingMode: StoryboardSamplingMode = .event,
+        autoCrop: Bool = false,
+        cropROI: NormalizedCropROI? = nil,
+        includeDiagnosticHeader: Bool = false
     ) async throws -> StoryboardOutput {
         let asset = AVURLAsset(url: sourceURL)
         try await validateReadable(asset, sourceURL: sourceURL)
@@ -83,23 +137,67 @@ enum VideoStoryboardGenerator: Sendable {
         let framePixelWidth = max(1, Int(abs(transformedSize.width).rounded()))
         let framePixelHeight = max(1, Int(abs(transformedSize.height).rounded()))
 
+        let diagnostics: RecordingMotionDiagnostics?
         let deltas: [VideoFrameDeltaSample]
-        if let precomputedDeltas {
+        if let precomputedDiagnostics {
+            diagnostics = precomputedDiagnostics
+            deltas = precomputedDeltas ?? precomputedDiagnostics.deltaSamples
+        } else if let precomputedDeltas {
+            diagnostics = nil
             deltas = precomputedDeltas
         } else {
-            deltas = try analyzeMotion(asset: asset, track: track, range: effectiveRange)
+            let rawNominalFPS = Double((try? await track.load(.nominalFrameRate)) ?? 0)
+            let computed = try analyzeMotionDiagnostics(
+                asset: asset,
+                track: track,
+                range: effectiveRange,
+                totalDuration: totalDuration,
+                pixelWidth: framePixelWidth,
+                pixelHeight: framePixelHeight,
+                rawNominalFPS: rawNominalFPS
+            )
+            diagnostics = computed
+            deltas = computed.deltaSamples
+        }
+
+        let effectiveCropROI: NormalizedCropROI?
+        if let cropROI {
+            effectiveCropROI = cropROI
+        } else if autoCrop {
+            effectiveCropROI = diagnostics.flatMap {
+                RecordingMotionAnalyzer.recommendedCropROI(in: $0, range: effectiveRange)
+            }
+        } else {
+            effectiveCropROI = nil
         }
 
         let plan = StoryboardPlanner.planFrames(
             range: effectiveRange,
             maxFrames: maxFrames,
             events: events,
-            deltaSamples: deltas
+            deltaSamples: deltas,
+            samplingMode: samplingMode,
+            hitches: diagnostics?.hitches ?? []
         )
         let frames = plan.frames
+
+        let layoutPixelWidth: Int
+        let layoutPixelHeight: Int
+        if let effectiveCropROI {
+            let roiPixelRect = effectiveCropROI.pixelRect(
+                imageWidth: framePixelWidth,
+                imageHeight: framePixelHeight
+            )
+            layoutPixelWidth = max(1, Int(roiPixelRect.width.rounded()))
+            layoutPixelHeight = max(1, Int(roiPixelRect.height.rounded()))
+        } else {
+            layoutPixelWidth = framePixelWidth
+            layoutPixelHeight = framePixelHeight
+        }
+
         let layout = StoryboardPlanner.layoutGrid(
-            framePixelWidth: framePixelWidth,
-            framePixelHeight: framePixelHeight,
+            framePixelWidth: layoutPixelWidth,
+            framePixelHeight: layoutPixelHeight,
             frameCount: frames.count,
             tier: tier
         )
@@ -108,14 +206,44 @@ enum VideoStoryboardGenerator: Sendable {
             asset: asset,
             frames: frames,
             cellWidth: layout.cellImageWidth,
-            cellHeight: layout.cellImageHeight
+            cellHeight: layout.cellImageHeight,
+            sourcePixelWidth: framePixelWidth,
+            sourcePixelHeight: framePixelHeight,
+            cropROI: effectiveCropROI
+        )
+
+        let bannerInfo: (text: String, hasHitches: Bool)?
+        if includeDiagnosticHeader, let diagnostics {
+            bannerInfo = formatDiagnosticBanner(
+                diagnostics: diagnostics,
+                range: effectiveRange,
+                events: events,
+                appliedCropROI: effectiveCropROI
+            )
+        } else {
+            bannerInfo = nil
+        }
+
+        let bannerHeight = bannerInfo != nil ? diagnosticBannerHeight : 0
+        let finalLayout = StoryboardGridLayout(
+            columns: layout.columns,
+            rows: layout.rows,
+            cellImageWidth: layout.cellImageWidth,
+            cellImageHeight: layout.cellImageHeight,
+            headerHeight: layout.headerHeight,
+            gap: layout.gap,
+            totalWidth: layout.totalWidth,
+            totalHeight: layout.totalHeight + bannerHeight
         )
 
         let sheetImage = try renderContactSheet(
             frames: frames,
             images: extractedImages,
             layout: layout,
-            showClickMarkers: showClickMarkers
+            showClickMarkers: showClickMarkers,
+            cropROI: effectiveCropROI,
+            diagnosticHeader: bannerInfo?.text,
+            diagnosticHasHitches: bannerInfo?.hasHitches ?? false
         )
 
         let summary = StoryboardPlanner.renderTimelineSummary(
@@ -128,9 +256,11 @@ enum VideoStoryboardGenerator: Sendable {
             image: sheetImage,
             frames: frames,
             hadVisualMotion: plan.hadVisualMotion,
-            layout: layout,
+            layout: finalLayout,
             timelineSummary: summary,
-            deltaSamples: deltas
+            deltaSamples: deltas,
+            diagnostics: diagnostics,
+            appliedCropROI: effectiveCropROI
         )
     }
 
@@ -196,7 +326,7 @@ enum VideoStoryboardGenerator: Sendable {
                 )
             }
 
-            let targetCount = min(count, max(2, min(8, maxFrames)))
+            let targetCount = min(count, max(2, min(16, maxFrames)))
             var selectedIndices: [Int] = []
             selectedIndices.reserveCapacity(targetCount)
             for step in 0..<targetCount {
@@ -358,7 +488,7 @@ enum VideoStoryboardGenerator: Sendable {
             guard rawPTS + 0.001 >= nextSamplePTS else { continue }
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
 
-            let currentGrid = downsampleLuminance(pixelBuffer: pixelBuffer)
+            let (currentGrid, _, _) = downsampleLuminance(pixelBuffer: pixelBuffer)
             guard !currentGrid.isEmpty else { continue }
 
             let clampedPTS = min(max(range.start, rawPTS), range.end)
@@ -382,7 +512,176 @@ enum VideoStoryboardGenerator: Sendable {
         return samples
     }
 
-    private static func downsampleLuminance(pixelBuffer: CVPixelBuffer) -> [UInt8] {
+    private static func analyzeMotionDiagnostics(
+        asset: AVURLAsset,
+        track: AVAssetTrack,
+        range: VideoTrimRange,
+        totalDuration: TimeInterval,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        rawNominalFPS: Double
+    ) throws -> RecordingMotionDiagnostics {
+        let trimmedDuration = range.trimmedDuration
+        let effectiveDuration = totalDuration > 0 ? totalDuration : trimmedDuration
+        guard trimmedDuration > 0 else {
+            let fallbackFPS = (rawNominalFPS.isFinite && rawNominalFPS > 0) ? rawNominalFPS : 30.0
+            return RecordingMotionAnalyzer.analyze(
+                samples: [],
+                durationSeconds: effectiveDuration,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                nominalFPS: fallbackFPS,
+                actualFrameCount: 0
+            )
+        }
+
+        let sampleStep: TimeInterval = trimmedDuration <= motionFullScanDurationThreshold
+            ? 0.0
+            : (trimmedDuration / motionAdaptiveSampleCount)
+
+        let reader: AVAssetReader
+        do {
+            reader = try AVAssetReader(asset: asset)
+        } catch {
+            let fallbackFPS = (rawNominalFPS.isFinite && rawNominalFPS > 0) ? rawNominalFPS : 30.0
+            return RecordingMotionAnalyzer.analyze(
+                samples: [],
+                durationSeconds: effectiveDuration,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                nominalFPS: fallbackFPS,
+                actualFrameCount: 0
+            )
+        }
+
+        reader.timeRange = CMTimeRange(
+            start: CMTime(seconds: range.start, preferredTimescale: 600),
+            duration: CMTime(seconds: trimmedDuration, preferredTimescale: 600)
+        )
+
+        let outputSettings: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else {
+            let fallbackFPS = (rawNominalFPS.isFinite && rawNominalFPS > 0) ? rawNominalFPS : 30.0
+            return RecordingMotionAnalyzer.analyze(
+                samples: [],
+                durationSeconds: effectiveDuration,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                nominalFPS: fallbackFPS,
+                actualFrameCount: 0
+            )
+        }
+        reader.add(output)
+        guard reader.startReading() else {
+            let fallbackFPS = (rawNominalFPS.isFinite && rawNominalFPS > 0) ? rawNominalFPS : 30.0
+            return RecordingMotionAnalyzer.analyze(
+                samples: [],
+                durationSeconds: effectiveDuration,
+                pixelWidth: pixelWidth,
+                pixelHeight: pixelHeight,
+                nominalFPS: fallbackFPS,
+                actualFrameCount: 0
+            )
+        }
+
+        let capacityHint = trimmedDuration <= motionFullScanDurationThreshold
+            ? min(motionFullScanMaxFrames, 1200)
+            : Int(motionAdaptiveSampleCount)
+        var samples: [VideoMotionFrameSample] = []
+        samples.reserveCapacity(capacityHint)
+
+        var previousGrid: [UInt8]?
+        var previousGridWidth = 0
+        var previousGridHeight = 0
+        var previousTimestamp: TimeInterval?
+        var nextSamplePTS = range.start
+        var actualFrameCount = 0
+
+        while reader.status == .reading {
+            if Task.isCancelled {
+                reader.cancelReading()
+                throw CancellationError()
+            }
+
+            guard let sampleBuffer = output.copyNextSampleBuffer() else {
+                break
+            }
+
+            let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+            guard rawPTS.isFinite else { continue }
+            actualFrameCount += 1
+
+            if sampleStep > 0 && rawPTS + 0.001 < nextSamplePTS {
+                continue
+            }
+
+            guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { continue }
+            let (currentGrid, gridW, gridH) = downsampleLuminance(pixelBuffer: pixelBuffer)
+            guard !currentGrid.isEmpty, gridW > 0, gridH > 0 else { continue }
+
+            let clampedPTS = min(max(range.start, rawPTS), range.end)
+            if let prev = previousGrid,
+               prev.count == currentGrid.count,
+               previousGridWidth == gridW,
+               previousGridHeight == gridH,
+               let prevTS = previousTimestamp {
+                let dt = max(0, clampedPTS - prevTS)
+                let diff = computeFrameDiff(prev: prev, curr: currentGrid, width: gridW, height: gridH)
+                samples.append(VideoMotionFrameSample(
+                    timestamp: clampedPTS,
+                    dtSeconds: dt,
+                    madScore: diff.madScore,
+                    changedRatio: diff.changedRatio,
+                    changedBBox: diff.changedBBox
+                ))
+            } else {
+                samples.append(VideoMotionFrameSample(
+                    timestamp: clampedPTS,
+                    dtSeconds: 0,
+                    madScore: 0,
+                    changedRatio: 0,
+                    changedBBox: nil
+                ))
+            }
+
+            previousGrid = currentGrid
+            previousGridWidth = gridW
+            previousGridHeight = gridH
+            previousTimestamp = clampedPTS
+            if sampleStep > 0 {
+                nextSamplePTS = rawPTS + sampleStep
+            }
+
+            if samples.count >= motionFullScanMaxFrames {
+                reader.cancelReading()
+                break
+            }
+        }
+
+        let resolvedFPS: Double
+        if rawNominalFPS.isFinite && rawNominalFPS > 0 {
+            resolvedFPS = rawNominalFPS
+        } else if trimmedDuration > 0 && actualFrameCount > 0 {
+            resolvedFPS = Double(actualFrameCount) / trimmedDuration
+        } else {
+            resolvedFPS = 30.0
+        }
+
+        return RecordingMotionAnalyzer.analyze(
+            samples: samples,
+            durationSeconds: effectiveDuration,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            nominalFPS: resolvedFPS,
+            actualFrameCount: actualFrameCount
+        )
+    }
+
+    private static func downsampleLuminance(pixelBuffer: CVPixelBuffer) -> (grid: [UInt8], width: Int, height: Int) {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -393,7 +692,7 @@ enum VideoStoryboardGenerator: Sendable {
             guard width > 0, height > 0,
                   let basePtr = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0)?
                       .assumingMemoryBound(to: UInt8.self) else {
-                return []
+                return ([], 0, 0)
             }
 
             let (gridW, gridH) = targetMotionGridSize(width: width, height: height)
@@ -407,7 +706,7 @@ enum VideoStoryboardGenerator: Sendable {
                     grid[rowOffset + col] = rowPtr[srcX]
                 }
             }
-            return grid
+            return (grid, gridW, gridH)
         }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -418,7 +717,7 @@ enum VideoStoryboardGenerator: Sendable {
               pixelFormat == kCVPixelFormatType_32BGRA,
               let basePtr = CVPixelBufferGetBaseAddress(pixelBuffer)?
                   .assumingMemoryBound(to: UInt8.self) else {
-            return []
+            return ([], 0, 0)
         }
 
         let (gridW, gridH) = targetMotionGridSize(width: width, height: height)
@@ -436,7 +735,71 @@ enum VideoStoryboardGenerator: Sendable {
                 grid[rowOffset + col] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
             }
         }
-        return grid
+        return (grid, gridW, gridH)
+    }
+
+    private static func computeFrameDiff(
+        prev: [UInt8],
+        curr: [UInt8],
+        width: Int,
+        height: Int
+    ) -> (madScore: Double, changedRatio: Double, changedBBox: NormalizedCropROI?) {
+        let count = width * height
+        guard count > 0, prev.count == count, curr.count == count else {
+            return (0, 0, nil)
+        }
+
+        var sumAbsDiff = 0
+        var rawChanged = [Bool](repeating: false, count: count)
+        for i in 0..<count {
+            let diff = abs(Int(prev[i]) - Int(curr[i]))
+            sumAbsDiff += diff
+            if diff >= pixelDiffThreshold {
+                rawChanged[i] = true
+            }
+        }
+
+        var keptCount = 0
+        var minCol = width
+        var maxCol = -1
+        var minRow = height
+        var maxRow = -1
+
+        for row in 0..<height {
+            let rowBase = row * width
+            for col in 0..<width {
+                let idx = rowBase + col
+                guard rawChanged[idx] else { continue }
+
+                let hasNeighbor = (row > 0 && rawChanged[idx - width])
+                    || (row + 1 < height && rawChanged[idx + width])
+                    || (col > 0 && rawChanged[idx - 1])
+                    || (col + 1 < width && rawChanged[idx + 1])
+                guard hasNeighbor else { continue }
+
+                keptCount += 1
+                if col < minCol { minCol = col }
+                if col > maxCol { maxCol = col }
+                if row < minRow { minRow = row }
+                if row > maxRow { maxRow = row }
+            }
+        }
+
+        let madScore = min(1.0, max(0.0, Double(sumAbsDiff) / (Double(count) * 255.0)))
+        let changedRatio = min(1.0, max(0.0, Double(keptCount) / Double(count)))
+        let changedBBox: NormalizedCropROI?
+        if keptCount > 0 && maxCol >= minCol && maxRow >= minRow {
+            changedBBox = NormalizedCropROI(
+                x: Double(minCol) / Double(width),
+                y: Double(minRow) / Double(height),
+                width: Double(maxCol - minCol + 1) / Double(width),
+                height: Double(maxRow - minRow + 1) / Double(height)
+            )
+        } else {
+            changedBBox = nil
+        }
+
+        return (madScore, changedRatio, changedBBox)
     }
 
     private static func targetMotionGridSize(width: Int, height: Int) -> (Int, Int) {
@@ -466,9 +829,25 @@ enum VideoStoryboardGenerator: Sendable {
         asset: AVURLAsset,
         frames: [StoryboardFramePlan],
         cellWidth: Int,
-        cellHeight: Int
+        cellHeight: Int,
+        sourcePixelWidth: Int,
+        sourcePixelHeight: Int,
+        cropROI: NormalizedCropROI?
     ) async throws -> [CGImage?] {
-        let targetMaxSize = CGSize(width: max(2, cellWidth), height: max(2, cellHeight))
+        let targetMaxSize: CGSize
+        if let cropROI {
+            let reqW = min(
+                Double(max(2, sourcePixelWidth)),
+                ceil(Double(max(2, cellWidth)) / max(0.1, cropROI.width))
+            )
+            let reqH = min(
+                Double(max(2, sourcePixelHeight)),
+                ceil(Double(max(2, cellHeight)) / max(0.1, cropROI.height))
+            )
+            targetMaxSize = CGSize(width: max(2.0, reqW), height: max(2.0, reqH))
+        } else {
+            targetMaxSize = CGSize(width: max(2, cellWidth), height: max(2, cellHeight))
+        }
 
         let preciseGenerator = AVAssetImageGenerator(asset: asset)
         preciseGenerator.appliesPreferredTrackTransform = true
@@ -490,17 +869,17 @@ enum VideoStoryboardGenerator: Sendable {
             let cmTime = CMTime(seconds: max(0, frame.timestamp), preferredTimescale: 600)
             do {
                 let cgImage = try await preciseGenerator.image(at: cmTime).image
-                results.append(cgImage)
+                results.append(cropImageIfNeeded(cgImage, roi: cropROI))
             } catch {
                 if error is CancellationError { throw error }
                 try Task.checkCancellation()
 
                 if let fallbackImage = try? await fallbackGenerator.image(at: cmTime).image {
-                    results.append(fallbackImage)
+                    results.append(cropImageIfNeeded(fallbackImage, roi: cropROI))
                 } else {
                     let earlierTime = CMTime(seconds: max(0, frame.timestamp - 0.06), preferredTimescale: 600)
                     let lastResort = try? await fallbackGenerator.image(at: earlierTime).image
-                    results.append(lastResort)
+                    results.append(lastResort.map { cropImageIfNeeded($0, roi: cropROI) })
                 }
             }
         }
@@ -508,21 +887,75 @@ enum VideoStoryboardGenerator: Sendable {
         return results
     }
 
+    private static func cropImageIfNeeded(_ cgImage: CGImage, roi: NormalizedCropROI?) -> CGImage {
+        guard let roi else { return cgImage }
+        let cropRect = roi.pixelRect(imageWidth: cgImage.width, imageHeight: cgImage.height)
+        return cgImage.cropping(to: cropRect) ?? cgImage
+    }
+
     // MARK: - CoreGraphics 高对比接触表渲染
+
+    private static func formatDiagnosticBanner(
+        diagnostics: RecordingMotionDiagnostics,
+        range: VideoTrimRange,
+        events: [RecordingTelemetryEvent],
+        appliedCropROI: NormalizedCropROI?
+    ) -> (text: String, hasHitches: Bool) {
+        let safeStart = max(0, range.start)
+        let safeEnd = max(safeStart, range.end)
+        let fps = max(1, Int(diagnostics.nominalFPS.rounded()))
+        let durationText = String(format: "%.1fs", max(0, range.trimmedDuration))
+        let windowSegments = diagnostics.activeSegments.filter {
+            $0.end >= safeStart && $0.start <= safeEnd
+        }
+        let windowHitches = diagnostics.hitches.filter {
+            $0.end >= safeStart && $0.start <= safeEnd
+        }
+        let windowEvents = events.filter {
+            $0.timestamp.isFinite && $0.timestamp >= safeStart && $0.timestamp <= safeEnd
+        }
+
+        var parts: [String] = [
+            "\(fps)fps",
+            durationText,
+            "\(windowSegments.count) 活跃段",
+        ]
+        if windowHitches.isEmpty {
+            parts.append("无卡顿")
+        } else {
+            let maxStallMs = windowHitches.map(\.stallMs).max() ?? 0
+            parts.append("⚠️ \(windowHitches.count) 处冻结 \(maxStallMs)ms")
+        }
+        if appliedCropROI != nil {
+            parts.append("局部放大")
+        }
+        if !windowEvents.isEmpty {
+            parts.append("\(windowEvents.count) 次交互")
+        }
+        return (parts.joined(separator: " · "), !windowHitches.isEmpty)
+    }
 
     private static func renderContactSheet(
         frames: [StoryboardFramePlan],
         images: [CGImage?],
         layout: StoryboardGridLayout,
-        showClickMarkers: Bool
+        showClickMarkers: Bool,
+        cropROI: NormalizedCropROI? = nil,
+        diagnosticHeader: String? = nil,
+        diagnosticHasHitches: Bool = false
     ) throws -> CGImage {
+        let trimmedDiagnosticHeader = diagnosticHeader?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeDiagnosticHeader = (trimmedDiagnosticHeader?.isEmpty == false) ? trimmedDiagnosticHeader : nil
+        let bannerOffset = activeDiagnosticHeader != nil ? diagnosticBannerHeight : 0
+        let canvasHeightInt = layout.totalHeight + bannerOffset
+
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
 
         guard let ctx = CGContext(
             data: nil,
             width: layout.totalWidth,
-            height: layout.totalHeight,
+            height: canvasHeightInt,
             bitsPerComponent: 8,
             bytesPerRow: layout.totalWidth * 4,
             space: colorSpace,
@@ -531,7 +964,7 @@ enum VideoStoryboardGenerator: Sendable {
             throw StoryboardError.renderContextFailed
         }
 
-        let totalHeight = CGFloat(layout.totalHeight)
+        let totalHeight = CGFloat(canvasHeightInt)
         let totalWidth = CGFloat(layout.totalWidth)
         let gap = CGFloat(layout.gap)
         let cellW = CGFloat(layout.cellImageWidth)
@@ -542,6 +975,18 @@ enum VideoStoryboardGenerator: Sendable {
         // 深灰炭底 #181A1F
         ctx.setFillColor(CGColor(srgbRed: 24.0 / 255.0, green: 26.0 / 255.0, blue: 31.0 / 255.0, alpha: 1.0))
         ctx.fill(CGRect(x: 0, y: 0, width: totalWidth, height: totalHeight))
+
+        if let headerText = activeDiagnosticHeader {
+            let hasHitches = diagnosticHasHitches || headerText.contains("⚠️")
+            drawDiagnosticBanner(
+                headerText,
+                hasHitches: hasHitches,
+                totalWidth: totalWidth,
+                totalHeight: totalHeight,
+                gap: gap,
+                context: ctx
+            )
+        }
 
         let headerBgColor = CGColor(srgbRed: 16.0 / 255.0, green: 18.0 / 255.0, blue: 22.0 / 255.0, alpha: 1.0)
         let headerDividerColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.10)
@@ -561,7 +1006,7 @@ enum VideoStoryboardGenerator: Sendable {
             let col = index % max(1, layout.columns)
 
             let cellX = gap + CGFloat(col) * (cellW + gap)
-            let topYDown = gap + CGFloat(row) * (cellTotalH + gap)
+            let topYDown = CGFloat(bannerOffset) + gap + CGFloat(row) * (cellTotalH + gap)
 
             // CGContext 默认 Y-up，将自顶向下的行位置换算到底部起点
             let cellBottomY = totalHeight - (topYDown + cellTotalH)
@@ -610,15 +1055,23 @@ enum VideoStoryboardGenerator: Sendable {
                 ctx.restoreGState()
             }
 
-            // 3. 可选点击双环准星（Y-down 0...1 换算到 Y-up 画布坐标）
-            if showClickMarkers, let normalizedPt = frame.clickNormalizedPoint {
-                let nx = min(max(0.0, normalizedPt.x), 1.0)
-                let ny = min(max(0.0, normalizedPt.y), 1.0)
-                let markerCenter = CGPoint(
-                    x: drawRect.minX + nx * drawRect.width,
-                    y: drawRect.maxY - ny * drawRect.height
-                )
-                drawClickMarker(at: markerCenter, clippedTo: imageRect, context: ctx)
+            // 3. 可选点击双环准星（Y-down 0...1 换算到 Y-up 画布坐标；裁剪模式重映射且框外不画）
+            if showClickMarkers, let rawPoint = frame.clickNormalizedPoint {
+                let mappedPoint: CGPoint?
+                if let cropROI {
+                    mappedPoint = cropROI.mapNormalizedPoint(rawPoint)
+                } else {
+                    mappedPoint = rawPoint
+                }
+                if let normalizedPt = mappedPoint {
+                    let nx = min(max(0.0, normalizedPt.x), 1.0)
+                    let ny = min(max(0.0, normalizedPt.y), 1.0)
+                    let markerCenter = CGPoint(
+                        x: drawRect.minX + nx * drawRect.width,
+                        y: drawRect.maxY - ny * drawRect.height
+                    )
+                    drawClickMarker(at: markerCenter, clippedTo: imageRect, context: ctx)
+                }
             }
 
             // 4. 格子 1px 微亮描边
@@ -635,14 +1088,80 @@ enum VideoStoryboardGenerator: Sendable {
         return outputImage
     }
 
+    private static func drawDiagnosticBanner(
+        _ text: String,
+        hasHitches: Bool,
+        totalWidth: CGFloat,
+        totalHeight: CGFloat,
+        gap: CGFloat,
+        context: CGContext
+    ) {
+        let bannerH = CGFloat(diagnosticBannerHeight)
+        let pillHeight: CGFloat = 26.0
+        let pillBottomY = totalHeight - bannerH
+        let pillWidth = max(16.0, totalWidth - 2.0 * gap)
+        let pillRect = CGRect(x: gap, y: pillBottomY, width: pillWidth, height: pillHeight)
+        let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 6.0, cornerHeight: 6.0, transform: nil)
+
+        let fillColor = hasHitches
+            ? CGColor(srgbRed: 52.0 / 255.0, green: 34.0 / 255.0, blue: 12.0 / 255.0, alpha: 0.96)
+            : CGColor(srgbRed: 16.0 / 255.0, green: 18.0 / 255.0, blue: 22.0 / 255.0, alpha: 0.94)
+        let borderColor = hasHitches
+            ? CGColor(srgbRed: 1.0, green: 179.0 / 255.0, blue: 64.0 / 255.0, alpha: 0.55)
+            : CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.14)
+
+        context.saveGState()
+        context.addPath(pillPath)
+        context.setFillColor(fillColor)
+        context.fillPath()
+
+        let strokePath = CGPath(
+            roundedRect: pillRect.insetBy(dx: 0.5, dy: 0.5),
+            cornerWidth: 5.5,
+            cornerHeight: 5.5,
+            transform: nil
+        )
+        context.addPath(strokePath)
+        context.setStrokeColor(borderColor)
+        context.setLineWidth(1.0)
+        context.strokePath()
+        context.restoreGState()
+
+        let baseFont = CTFontCreateUIFontForLanguage(.system, diagnosticBannerFontSize, nil)
+            ?? CTFontCreateWithName("HelveticaNeue" as CFString, diagnosticBannerFontSize, nil)
+        let featureSettings: [[CFString: Any]] = [[
+            kCTFontFeatureTypeIdentifierKey: kNumberSpacingType,
+            kCTFontFeatureSelectorIdentifierKey: kMonospacedNumbersSelector,
+        ]]
+        let descriptor = CTFontDescriptorCreateWithAttributes([
+            kCTFontFeatureSettingsAttribute: featureSettings,
+        ] as CFDictionary)
+        let bannerFont = CTFontCreateCopyWithAttributes(baseFont, diagnosticBannerFontSize, nil, descriptor)
+        let textColor = CGColor(srgbRed: 248.0 / 255.0, green: 250.0 / 255.0, blue: 252.0 / 255.0, alpha: 1.0)
+        let attrs: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): bannerFont,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColor,
+        ]
+        let ellipsisLine = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attrs))
+
+        drawHeaderLabel(
+            text,
+            in: pillRect,
+            attributes: attrs,
+            ellipsisLine: ellipsisLine,
+            context: context,
+            horizontalPadding: 10.0
+        )
+    }
+
     private static func drawHeaderLabel(
         _ text: String,
         in headerRect: CGRect,
         attributes: [NSAttributedString.Key: Any],
         ellipsisLine: CTLine,
-        context: CGContext
+        context: CGContext,
+        horizontalPadding: CGFloat = 7.0
     ) {
-        let horizontalPadding: CGFloat = 7.0
         let availableWidth = max(4.0, headerRect.width - horizontalPadding * 2.0)
 
         let fullLine = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: attributes))

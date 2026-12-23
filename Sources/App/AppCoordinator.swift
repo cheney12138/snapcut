@@ -811,11 +811,35 @@ final class AppCoordinator {
         }
     }
 
+    func handleRecordingInterruptedAndSaved(
+        _ result: RecordingResult,
+        reason: String,
+        sourceApp: String?,
+        sourceBundleID: String?,
+        telemetry: RecordingTelemetryFile?
+    ) {
+        setRecordingActiveState(false)
+        Log.event(.recording, "recording.interruptedAndSaved", [
+            "reason": reason,
+            "format": result.format.rawValue,
+            "bytes": "\(result.fileSizeBytes)",
+        ])
+        CaptureToast.show(message: reason, status: .warn)
+        handleRecordingCompleted(
+            result,
+            sourceAppOverride: sourceApp,
+            sourceBundleIDOverride: sourceBundleID,
+            telemetry: telemetry,
+            toastDelay: result.isTemporaryFile ? 0 : 2.0
+        )
+    }
+
     func handleRecordingCompleted(
         _ result: RecordingResult,
         sourceAppOverride: String? = nil,
         sourceBundleIDOverride: String? = nil,
-        telemetry: RecordingTelemetryFile? = nil
+        telemetry: RecordingTelemetryFile? = nil,
+        toastDelay: TimeInterval = 0
     ) {
         let resolvedSource = resolvedRecordingSource(
             appOverride: sourceAppOverride,
@@ -840,24 +864,40 @@ final class AppCoordinator {
             let revealInFinder: @MainActor (URL) -> Void = { [weak self] url in
                 self?.revealFileInFinder(url)
             }
+            let copyPath: @MainActor (URL) -> Void = { [weak self] url in
+                self?.copyFilePathToClipboard(url)
+            }
             let discardFile: @MainActor (URL) -> Void = { [weak self] url in
                 self?.deleteFileWithToast(url, successMessage: "已删除本次录制")
             }
 
-            CaptureToast.showRecording(
-                finalResult,
-                onCopyFile: copyFile,
-                onRevealInFinder: revealInFinder,
-                onOpen: { [weak self] _ in
-                    guard let self else { return }
-                    if finalResult.format == .gif {
-                        self.presentGIFPreview(for: finalResult, discardSuccessMessage: "已删除本次录制")
-                    } else {
-                        self.presentVideoPreview(for: finalResult, isExternal: false)
+            let presentToast: @MainActor () -> Void = { [weak self] in
+                CaptureToast.showRecording(
+                    finalResult,
+                    onCopyFile: copyFile,
+                    onRevealInFinder: revealInFinder,
+                    onCopyPath: copyPath,
+                    onOpen: { [weak self] _ in
+                        guard let self else { return }
+                        if finalResult.format == .gif {
+                            self.presentGIFPreview(for: finalResult, discardSuccessMessage: "已删除本次录制")
+                        } else {
+                            self.presentVideoPreview(for: finalResult, isExternal: false)
+                        }
+                    },
+                    onDiscard: discardFile
+                )
+            }
+
+            if toastDelay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + toastDelay) {
+                    MainActor.assumeIsolated {
+                        presentToast()
                     }
-                },
-                onDiscard: discardFile
-            )
+                }
+            } else {
+                presentToast()
+            }
         }
     }
 
@@ -1062,17 +1102,31 @@ final class AppCoordinator {
                 frameWidth: frameW,
                 frameHeight: frameH,
                 frameCount: output.frames.count,
-                fallbackBytes: result.fileSizeBytes
+                fallbackBytes: result.fileSizeBytes,
+                isAutoCropped: output.appliedCropROI != nil
+            )
+            let targetHost = self.deps.agentDeliverer.preferredHost(
+                pinnedBundleID: nil,
+                settings: self.settings.aiWorkflowConfig
+            )
+            let supplementary = self.recordingStoryboardSupplementaryText(
+                output: output,
+                fileURL: result.fileURL,
+                range: VideoTrimRange.full(duration: max(0.1, output.diagnostics?.durationSeconds ?? result.duration)),
+                includeTimeline: includeTimeline,
+                isTUI: targetHost?.mode == .tuiFilePath
             )
             self.deliverImagesToAI(
                 [output.image],
                 prefix: "sb",
-                supplementaryText: includeTimeline ? output.timelineSummary : nil,
+                supplementaryText: supplementary,
                 channel: .storyboard,
                 originalPixelSizeOverride: audit.pixelSize,
                 originalTokensOverride: audit.originalTokens,
                 originalBytesOverride: audit.originalBytes,
-                itemCountOverride: audit.itemCount
+                itemCountOverride: audit.itemCount,
+                mediaKind: audit.mediaKind,
+                detailNote: audit.detailNote
             )
         }
         let onCopyStoryboardImage: (CGImage) -> Void = { [weak self] image in
@@ -1089,17 +1143,27 @@ final class AppCoordinator {
                 frameWidth: frameW,
                 frameHeight: frameH,
                 frameCount: output.frames.count,
-                fallbackBytes: result.fileSizeBytes
+                fallbackBytes: result.fileSizeBytes,
+                isAutoCropped: output.appliedCropROI != nil
+            )
+            let supplementary = self.recordingStoryboardSupplementaryText(
+                output: output,
+                fileURL: result.fileURL,
+                range: VideoTrimRange.full(duration: max(0.1, output.diagnostics?.durationSeconds ?? result.duration)),
+                includeTimeline: includeTimeline,
+                isTUI: true
             )
             self.copyShortPathsForAI(
                 [output.image],
                 prefix: "sb",
-                supplementaryText: includeTimeline ? output.timelineSummary : nil,
+                supplementaryText: supplementary,
                 channel: .storyboard,
                 originalPixelSizeOverride: audit.pixelSize,
                 originalTokensOverride: audit.originalTokens,
                 originalBytesOverride: audit.originalBytes,
-                itemCountOverride: audit.itemCount
+                itemCountOverride: audit.itemCount,
+                mediaKind: audit.mediaKind,
+                detailNote: audit.detailNote
             )
         }
         let aiTargetButtonTitleProvider: () -> String? = { [weak self] in
@@ -1179,6 +1243,12 @@ final class AppCoordinator {
     private func copyFileToClipboard(_ url: URL) {
         _ = deps.clipboard.writeFileURL(url)
         CaptureToast.show(message: "已复制文件到剪贴板", status: .ok)
+    }
+
+    private func copyFilePathToClipboard(_ url: URL) {
+        _ = deps.clipboard.writeText(url.path)
+        Log.event(.recording, "recording.toast.copyPath", ["ext": url.pathExtension.lowercased()])
+        CaptureToast.show(message: "已复制路径", status: .ok)
     }
 
     private func revealFileInFinder(_ url: URL) {
@@ -1522,19 +1592,33 @@ final class AppCoordinator {
                         frameWidth: frameW,
                         frameHeight: frameH,
                         frameCount: currentStoryboard.frames.count,
-                        fallbackBytes: result.fileSizeBytes
+                        fallbackBytes: result.fileSizeBytes,
+                        isAutoCropped: currentStoryboard.appliedCropROI != nil
+                    )
+                    let targetHost = self.deps.agentDeliverer.preferredHost(
+                        pinnedBundleID: pinnedBundleID,
+                        settings: self.settings.aiWorkflowConfig
+                    )
+                    let supplementary = self.recordingStoryboardSupplementaryText(
+                        output: currentStoryboard,
+                        fileURL: result.fileURL,
+                        range: range,
+                        includeTimeline: includeTimeline,
+                        isTUI: targetHost?.mode == .tuiFilePath
                     )
                     self.deliverImagesToAI(
                         [currentStoryboard.image],
                         tier: tier,
                         prefix: "sb",
-                        supplementaryText: includeTimeline ? currentStoryboard.timelineSummary : nil,
+                        supplementaryText: supplementary,
                         pinnedBundleID: pinnedBundleID,
                         channel: .storyboard,
                         originalPixelSizeOverride: audit.pixelSize,
                         originalTokensOverride: audit.originalTokens,
                         originalBytesOverride: audit.originalBytes,
-                        itemCountOverride: audit.itemCount
+                        itemCountOverride: audit.itemCount,
+                        mediaKind: audit.mediaKind,
+                        detailNote: audit.detailNote
                     )
                 } else {
                     self.deliverRecordingToAI(
@@ -1556,18 +1640,28 @@ final class AppCoordinator {
                         frameWidth: frameW,
                         frameHeight: frameH,
                         frameCount: currentStoryboard.frames.count,
-                        fallbackBytes: result.fileSizeBytes
+                        fallbackBytes: result.fileSizeBytes,
+                        isAutoCropped: currentStoryboard.appliedCropROI != nil
+                    )
+                    let supplementary = self.recordingStoryboardSupplementaryText(
+                        output: currentStoryboard,
+                        fileURL: result.fileURL,
+                        range: range,
+                        includeTimeline: includeTimeline,
+                        isTUI: true
                     )
                     self.copyShortPathsForAI(
                         [currentStoryboard.image],
                         tier: tier,
                         prefix: "sb",
-                        supplementaryText: includeTimeline ? currentStoryboard.timelineSummary : nil,
+                        supplementaryText: supplementary,
                         channel: .storyboard,
                         originalPixelSizeOverride: audit.pixelSize,
                         originalTokensOverride: audit.originalTokens,
                         originalBytesOverride: audit.originalBytes,
-                        itemCountOverride: audit.itemCount
+                        itemCountOverride: audit.itemCount,
+                        mediaKind: audit.mediaKind,
+                        detailNote: audit.detailNote
                     )
                 } else {
                     self.deliverRecordingToAI(
@@ -1788,6 +1882,7 @@ final class AppCoordinator {
             $0.mediaFileURL?.standardizedFileURL.path == targetPath
         }
         let sourceApp = matchedRecord?.sourceApp
+        let captureID = matchedRecord?.id
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1814,7 +1909,9 @@ final class AppCoordinator {
                     precomputedDeltas: nil,
                     showClickMarkers: showClicks,
                     sourceApp: sourceApp,
-                    tier: resolvedTier
+                    tier: resolvedTier,
+                    autoCrop: true,
+                    includeDiagnosticHeader: true
                 )
                 let frameW: Int = {
                     if let describedInfo, describedInfo.pixelWidth > 0 { return describedInfo.pixelWidth }
@@ -1831,9 +1928,22 @@ final class AppCoordinator {
                     frameWidth: frameW,
                     frameHeight: frameH,
                     frameCount: output.frames.count,
-                    fallbackBytes: matchedRecord?.mediaFileSizeBytes
+                    fallbackBytes: matchedRecord?.mediaFileSizeBytes,
+                    isAutoCropped: output.appliedCropROI != nil
                 )
-                let supplementary = includeTimeline ? output.timelineSummary : nil
+                let targetHost = self.deps.agentDeliverer.preferredHost(
+                    pinnedBundleID: pinnedBundleID,
+                    settings: aiConfig
+                )
+                let supplementary = Self.recordingStoryboardSupplementaryText(
+                    output: output,
+                    range: effectiveRange,
+                    events: events,
+                    sourceApp: sourceApp,
+                    captureID: captureID,
+                    includeTimeline: includeTimeline,
+                    isTUI: copyShortPathOnly || targetHost?.mode == .tuiFilePath
+                )
                 if copyShortPathOnly {
                     self.copyShortPathsForAI(
                         [output.image],
@@ -1845,7 +1955,9 @@ final class AppCoordinator {
                         originalPixelSizeOverride: audit.pixelSize,
                         originalTokensOverride: audit.originalTokens,
                         originalBytesOverride: audit.originalBytes,
-                        itemCountOverride: audit.itemCount
+                        itemCountOverride: audit.itemCount,
+                        mediaKind: audit.mediaKind,
+                        detailNote: audit.detailNote
                     )
                 } else {
                     self.deliverImagesToAI(
@@ -1859,7 +1971,9 @@ final class AppCoordinator {
                         originalPixelSizeOverride: audit.pixelSize,
                         originalTokensOverride: audit.originalTokens,
                         originalBytesOverride: audit.originalBytes,
-                        itemCountOverride: audit.itemCount
+                        itemCountOverride: audit.itemCount,
+                        mediaKind: audit.mediaKind,
+                        detailNote: audit.detailNote
                     )
                 }
             } catch {
@@ -1920,7 +2034,9 @@ final class AppCoordinator {
                         originalPixelSizeOverride: audit.pixelSize,
                         originalTokensOverride: audit.originalTokens,
                         originalBytesOverride: audit.originalBytes,
-                        itemCountOverride: audit.itemCount
+                        itemCountOverride: audit.itemCount,
+                        mediaKind: audit.mediaKind,
+                        detailNote: audit.detailNote
                     )
                 } else {
                     self.deliverImagesToAI(
@@ -1933,7 +2049,9 @@ final class AppCoordinator {
                         originalPixelSizeOverride: audit.pixelSize,
                         originalTokensOverride: audit.originalTokens,
                         originalBytesOverride: audit.originalBytes,
-                        itemCountOverride: audit.itemCount
+                        itemCountOverride: audit.itemCount,
+                        mediaKind: audit.mediaKind,
+                        detailNote: audit.detailNote
                     )
                 }
             } catch {
@@ -1976,6 +2094,8 @@ final class AppCoordinator {
             var hasAllOriginalBytes = true
             var totalOriginalTokens = 0
             var totalItemCount = 0
+            var imageCount = 0
+            var storyboardFrameCount = 0
             var hasMediaStoryboard = false
             var firstImageOriginalSize: CGSize?
 
@@ -1989,6 +2109,7 @@ final class AppCoordinator {
                         }
                         totalOriginalTokens += AIExportPolicy.estimateTokens(width: full.width, height: full.height)
                         totalItemCount += 1
+                        imageCount += 1
                         if let pngURL = HistoryStore.shared.imageFileURL(for: record.id),
                            let bytes = Self.fileSizeBytes(at: pngURL) {
                             totalOriginalBytes += bytes
@@ -2023,6 +2144,7 @@ final class AppCoordinator {
                         }
                         totalOriginalTokens += audit.originalTokens
                         totalItemCount += audit.itemCount
+                        storyboardFrameCount += audit.itemCount
                         if let bytes = audit.originalBytes {
                             totalOriginalBytes += bytes
                         } else {
@@ -2060,6 +2182,7 @@ final class AppCoordinator {
                             }
                             totalOriginalTokens += audit.originalTokens
                             totalItemCount += audit.itemCount
+                            storyboardFrameCount += audit.itemCount
                             if let bytes = audit.originalBytes {
                                 totalOriginalBytes += bytes
                             } else {
@@ -2075,6 +2198,10 @@ final class AppCoordinator {
             }
             let originalBytesOverride: Int? = (hasAllOriginalBytes && totalOriginalBytes > 0) ? totalOriginalBytes : nil
             let channel: AISavingsChannel = hasMediaStoryboard ? .storyboard : .direct
+            let mediaKind: AISavingsMediaKind = hasMediaStoryboard ? .recording : .image
+            let detailNote: String? = hasMediaStoryboard
+                ? (imageCount > 0 ? "\(imageCount) 图 · \(storyboardFrameCount) 帧分镜" : "\(storyboardFrameCount) 帧分镜")
+                : nil
             self.deliverImagesToAI(
                 images,
                 tier: resolvedTier,
@@ -2083,7 +2210,9 @@ final class AppCoordinator {
                 originalPixelSizeOverride: firstImageOriginalSize,
                 originalTokensOverride: totalOriginalTokens,
                 originalBytesOverride: originalBytesOverride,
-                itemCountOverride: hasMediaStoryboard ? totalItemCount : nil
+                itemCountOverride: hasMediaStoryboard ? totalItemCount : nil,
+                mediaKind: mediaKind,
+                detailNote: detailNote
             )
         }
     }
@@ -2101,7 +2230,9 @@ final class AppCoordinator {
         originalTokensOverride: Int? = nil,
         originalBytesOverride: Int? = nil,
         itemCountOverride: Int? = nil,
-        expectHistoryPNGMatch: Bool = false
+        expectHistoryPNGMatch: Bool = false,
+        mediaKind: AISavingsMediaKind? = nil,
+        detailNote: String? = nil
     ) {
         guard !images.isEmpty else { return }
         let aiConfig = settings.aiWorkflowConfig
@@ -2141,22 +2272,26 @@ final class AppCoordinator {
             )
             let targetHostName = outcome.targetHostName
                 ?? (outcome.status == .fallbackCopiedOnly ? "剪贴板" : "Agent")
-            Self.recordAISavingsAudit(
-                images: images,
-                artifacts: artifacts,
-                tier: resolvedTier,
-                channel: channel,
-                targetHostName: targetHostName,
-                targetBundleID: outcome.targetBundleID,
-                optimizedBytes: outcome.byteCount,
-                optimizedTokens: outcome.estimatedTokens,
-                originalPixelSizeOverride: originalPixelSizeOverride,
-                originalTokens: originalTokens,
-                originalBytesOverride: originalBytesOverride,
-                itemCountOverride: itemCountOverride,
-                expectHistoryPNGMatch: expectHistoryPNGMatch,
-                initiatedAt: initiatedAt
-            )
+            if outcome.status != .activatedPasteUnconfirmed {
+                Self.recordAISavingsAudit(
+                    images: images,
+                    artifacts: artifacts,
+                    tier: resolvedTier,
+                    channel: channel,
+                    targetHostName: targetHostName,
+                    targetBundleID: outcome.targetBundleID,
+                    optimizedBytes: outcome.byteCount,
+                    optimizedTokens: outcome.estimatedTokens,
+                    originalPixelSizeOverride: originalPixelSizeOverride,
+                    originalTokens: originalTokens,
+                    originalBytesOverride: originalBytesOverride,
+                    itemCountOverride: itemCountOverride,
+                    expectHistoryPNGMatch: expectHistoryPNGMatch,
+                    initiatedAt: initiatedAt,
+                    mediaKind: mediaKind,
+                    detailNote: detailNote
+                )
+            }
 
             let kbText = Self.formatAIByteCount(outcome.byteCount)
             let countPrefix: String
@@ -2178,6 +2313,13 @@ final class AppCoordinator {
                     optimizedTokens: outcome.estimatedTokens
                 )
                 CaptureToast.show(message: message, status: .ok)
+            case .activatedPasteUnconfirmed:
+                let host = outcome.targetHostName ?? "Agent"
+                let kindLabel = outcome.targetMode == .tuiFilePath ? "路径" : "图片"
+                CaptureToast.show(
+                    message: "已切回 \(host)，但光标不在输入框 · \(kindLabel)已放剪贴板，点输入框按 ⌘V",
+                    status: .warn
+                )
             case .copiedAndActivated:
                 let host = outcome.targetHostName ?? "Agent"
                 let kindLabel = outcome.targetMode == .tuiFilePath ? "路径" : "图片"
@@ -2206,7 +2348,9 @@ final class AppCoordinator {
         originalTokensOverride: Int? = nil,
         originalBytesOverride: Int? = nil,
         itemCountOverride: Int? = nil,
-        expectHistoryPNGMatch: Bool = false
+        expectHistoryPNGMatch: Bool = false,
+        mediaKind: AISavingsMediaKind? = nil,
+        detailNote: String? = nil
     ) {
         guard !images.isEmpty else { return }
         let aiConfig = settings.aiWorkflowConfig
@@ -2252,7 +2396,9 @@ final class AppCoordinator {
                     originalBytesOverride: originalBytesOverride,
                     itemCountOverride: itemCountOverride,
                     expectHistoryPNGMatch: expectHistoryPNGMatch,
-                    initiatedAt: initiatedAt
+                    initiatedAt: initiatedAt,
+                    mediaKind: mediaKind,
+                    detailNote: detailNote
                 )
                 let shortPath = artifacts.first?.fileURL.path ?? ""
                 let kbText = Self.formatAIByteCount(totalBytes)
@@ -2291,7 +2437,9 @@ final class AppCoordinator {
         originalBytesOverride: Int?,
         itemCountOverride: Int?,
         expectHistoryPNGMatch: Bool,
-        initiatedAt: Date
+        initiatedAt: Date,
+        mediaKind: AISavingsMediaKind? = nil,
+        detailNote: String? = nil
     ) {
         let originalWidth = originalPixelSizeOverride.map { max(1, Int($0.width.rounded())) }
             ?? (images.first?.width ?? 1)
@@ -2302,6 +2450,17 @@ final class AppCoordinator {
             ? artifacts.reduce(0) { $0 + $1.pixelHeight }
             : (artifacts.first?.pixelHeight ?? originalHeight)
         let effectiveItemCount = itemCountOverride ?? max(1, artifacts.count)
+        let resolvedMediaKind = mediaKind ?? (channel == .storyboard ? .recording : .image)
+        let trimmedNote = detailNote?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedDetailNote: String? = {
+            if let trimmedNote, !trimmedNote.isEmpty {
+                return trimmedNote
+            }
+            if resolvedMediaKind == .recording && channel == .storyboard {
+                return "\(effectiveItemCount) 帧分镜"
+            }
+            return nil
+        }()
         let resolvedOriginalBytes = originalBytesOverride ?? (
             (expectHistoryPNGMatch && images.count == 1)
                 ? recentHistoryPNGBytes(matching: images[0], createdAfter: initiatedAt.addingTimeInterval(-2.0))
@@ -2320,7 +2479,9 @@ final class AppCoordinator {
             optimizedBytes: optimizedBytes,
             originalTokens: originalTokens,
             optimizedTokens: optimizedTokens,
-            itemCount: effectiveItemCount
+            itemCount: effectiveItemCount,
+            mediaKind: resolvedMediaKind,
+            detailNote: resolvedDetailNote
         )
         AISavingsAuditStore.shared.recordAndBackfillOriginalBytesIfNeeded(
             record,
@@ -2329,23 +2490,82 @@ final class AppCoordinator {
         )
     }
 
+    private func recordingStoryboardSupplementaryText(
+        output: StoryboardOutput,
+        fileURL: URL,
+        range: VideoTrimRange,
+        includeTimeline: Bool,
+        isTUI: Bool
+    ) -> String? {
+        guard includeTimeline || isTUI else { return nil }
+        let events = deps.history.loadRecordingTelemetry(forFileURL: fileURL)?.events ?? []
+        let targetPath = fileURL.standardizedFileURL.path
+        let matchedRecord = HistoryStore.shared.records().first {
+            $0.mediaFileURL?.standardizedFileURL.path == targetPath
+        }
+        return Self.recordingStoryboardSupplementaryText(
+            output: output,
+            range: range,
+            events: events,
+            sourceApp: matchedRecord?.sourceApp,
+            captureID: matchedRecord?.id,
+            includeTimeline: includeTimeline,
+            isTUI: isTUI
+        )
+    }
+
+    private static func recordingStoryboardSupplementaryText(
+        output: StoryboardOutput,
+        range: VideoTrimRange,
+        events: [RecordingTelemetryEvent],
+        sourceApp: String?,
+        captureID: String?,
+        includeTimeline: Bool,
+        isTUI: Bool
+    ) -> String? {
+        guard includeTimeline || isTUI else { return nil }
+        guard let diagnostics = output.diagnostics else {
+            return output.timelineSummary
+        }
+        let motionSummary = RecordingMotionAnalyzer.renderSummaryText(
+            diagnostics: diagnostics,
+            range: range,
+            events: events,
+            sourceApp: sourceApp,
+            captureID: captureID,
+            includeFrameTable: false
+        )
+        return output.timelineSummary + "\n\n" + motionSummary
+    }
+
     private static func storyboardAuditOverrides(
         sourceURL: URL,
         frameWidth: Int,
         frameHeight: Int,
         frameCount: Int,
-        fallbackBytes: Int64? = nil
-    ) -> (pixelSize: CGSize, originalTokens: Int, originalBytes: Int?, itemCount: Int) {
+        fallbackBytes: Int64? = nil,
+        isAutoCropped: Bool = false
+    ) -> (
+        pixelSize: CGSize,
+        originalTokens: Int,
+        originalBytes: Int?,
+        itemCount: Int,
+        mediaKind: AISavingsMediaKind,
+        detailNote: String
+    ) {
         let safeW = max(1, frameWidth)
         let safeH = max(1, frameHeight)
         let safeCount = max(1, frameCount)
         let originalTokens = safeCount * AIExportPolicy.estimateTokens(width: safeW, height: safeH)
         let diskBytes = fileSizeBytes(at: sourceURL) ?? fallbackBytes.flatMap { $0 > 0 ? Int($0) : nil }
+        let detailNote = isAutoCropped ? "\(safeCount) 帧分镜 · 局部放大" : "\(safeCount) 帧分镜"
         return (
             pixelSize: CGSize(width: safeW, height: safeH),
             originalTokens: originalTokens,
             originalBytes: diskBytes,
-            itemCount: safeCount
+            itemCount: safeCount,
+            mediaKind: .recording,
+            detailNote: detailNote
         )
     }
 
@@ -3011,7 +3231,9 @@ final class AppCoordinator {
                 case .cancelled:
                     outcome = "cancelled"
                     pin.setHiddenForEditing(false)
-                    pin.focusWindow()
+                    if self.overlayController?.didHandOffToAI != true {
+                        pin.focusWindow()
+                    }
                 }
                 Log.event(.app, "pin.edit.finish", ["result": outcome])
                 self.finishExportToIdle()

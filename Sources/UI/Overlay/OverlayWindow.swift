@@ -160,6 +160,13 @@ final class OverlayWindow: NSWindow {
         overlayView.enterRecordingPreparingMode(globalRect: globalRect)
     }
 
+    /// 双屏录制整屏准备态：整屏红框 + 左上角屏号徽章（不可拖选或缩放）
+    func enterDualDisplayPreparingMode(badgeText: String) {
+        frozenBackdropView.isHidden = true
+        ignoresMouseEvents = false
+        overlayView.enterDualDisplayPreparingMode(badgeText: badgeText)
+    }
+
     /// 录屏进行中：事件完全穿透下层 App，仅保留外围录制边框
     func enterRecordingActiveMode(globalRect: CGRect, paused: Bool) {
         frozenBackdropView.isHidden = true
@@ -251,6 +258,10 @@ final class OverlayWindow: NSWindow {
         overlayView.mcpHintBannerText = text
         overlayView.needsDisplay = true
     }
+
+    func setDualDisplayQuickHintVisible(_ visible: Bool) {
+        overlayView.setDualDisplayQuickHintVisible(visible)
+    }
 }
 
 /// 覆盖层视图：蒙层 / 橡皮筋选框 / 尺寸角标 + 编辑态（冻结底图 + 标注 + 手势）
@@ -305,6 +316,11 @@ final class OverlayView: NSView {
     private var isRecordingDrawingMode = false
     private var recordingRectLocal: CGRect = .zero
     private var recordingBorderView: RecordingRegionBorderView?
+    private var isDualDisplayFullScreenPreparing = false
+    private var dualDisplayBadgeText: String?
+    private var dualDisplayQuickHintVisible = false
+    private var dualDisplayQuickBannerRect: CGRect?
+    private var dualDisplayQuickHovered = false
 
     /// 文字输入框（text 工具）
     private var textField: NSTextField?
@@ -471,11 +487,26 @@ final class OverlayView: NSView {
     /// 选区等待态由 MCP `request_user_capture` 注入的顶部人工框选提示文案
     var mcpHintBannerText: String?
 
+    func setDualDisplayQuickHintVisible(_ visible: Bool) {
+        guard dualDisplayQuickHintVisible != visible else { return }
+        dualDisplayQuickHintVisible = visible
+        if !visible {
+            dualDisplayQuickBannerRect = nil
+            dualDisplayQuickHovered = false
+        }
+        needsDisplay = true
+    }
+
     /// 复用重置：彻底清空上一轮选区/编辑/滚动/悬停状态，避免销毁重建 4K OverlayWindow
     func resetForReuse() {
         frozenSamplerTask?.cancel()
         frozenSamplerTask = nil
         mcpHintBannerText = nil
+        dualDisplayQuickHintVisible = false
+        dualDisplayQuickBannerRect = nil
+        dualDisplayQuickHovered = false
+        isDualDisplayFullScreenPreparing = false
+        dualDisplayBadgeText = nil
         resetSmartSelectionState()
         standaloneZoomHudWork?.cancel()
         standaloneZoomHudWork = nil
@@ -602,6 +633,12 @@ final class OverlayView: NSView {
         recordingBorderView?.removeFromSuperview()
         recordingBorderView = nil
 
+        isDualDisplayFullScreenPreparing = false
+        dualDisplayBadgeText = nil
+        dualDisplayQuickHintVisible = false
+        dualDisplayQuickBannerRect = nil
+        dualDisplayQuickHovered = false
+
         let frame = window?.frame ?? .zero
         recordingRectLocal = CGRect(
             x: globalRect.minX - frame.minX,
@@ -615,9 +652,37 @@ final class OverlayView: NSView {
         needsDisplay = true
     }
 
+    func enterDualDisplayPreparingMode(badgeText: String) {
+        textField?.removeFromSuperview()
+        textField = nil
+        pendingAnnotation = nil
+        editorSession = nil
+        editGesture = .none
+        hoverEdge = nil
+        clearHover()
+        recordingBorderView?.removeFromSuperview()
+        recordingBorderView = nil
+
+        isDualDisplayFullScreenPreparing = true
+        dualDisplayBadgeText = badgeText
+        dualDisplayQuickHintVisible = false
+        dualDisplayQuickBannerRect = nil
+        dualDisplayQuickHovered = false
+        recordingRectLocal = bounds
+        recordingMode = .preparing
+        isRecordingDrawingMode = false
+        phase = .confirmed
+        needsDisplay = true
+    }
+
     func enterRecordingActiveMode(globalRect: CGRect, paused: Bool) {
         editGesture = .none
         hoverEdge = nil
+        isDualDisplayFullScreenPreparing = false
+        dualDisplayBadgeText = nil
+        dualDisplayQuickHintVisible = false
+        dualDisplayQuickBannerRect = nil
+        dualDisplayQuickHovered = false
         let frame = window?.frame ?? .zero
         let local = CGRect(
             x: globalRect.minX - frame.minX,
@@ -669,6 +734,11 @@ final class OverlayView: NSView {
         recordingMode = .none
         isRecordingDrawingMode = false
         recordingRectLocal = .zero
+        isDualDisplayFullScreenPreparing = false
+        dualDisplayBadgeText = nil
+        dualDisplayQuickHintVisible = false
+        dualDisplayQuickBannerRect = nil
+        dualDisplayQuickHovered = false
         editGesture = .none
         hoverEdge = nil
         recordingBorderView?.removeFromSuperview()
@@ -785,6 +855,8 @@ final class OverlayView: NSView {
         phase = .waitingForDrag
         selectionLocal = .zero
         axHintHovered = false
+        dualDisplayQuickHovered = false
+        dualDisplayQuickBannerRect = nil
         clearHover()
     }
 
@@ -809,17 +881,25 @@ final class OverlayView: NSView {
         cursorLocal = local
         if scrollMode { return }
         if case .preparing = recordingMode {
+            if isDualDisplayFullScreenPreparing {
+                NSCursor.arrow.set()
+                return
+            }
             updateHoverEdge(at: local)
             return
         }
         if case .active = recordingMode { return }
         switch phase {
         case .waitingForDrag:
-            // 轻提示条上：手型光标（可点），且不抢占下方框选逻辑
-            let overHint = shouldShowAXHint && axHintBannerRect?.contains(local) == true
-            if overHint != axHintHovered {
-                axHintHovered = overHint
+            // 轻提示条 / 双屏快捷入口胶囊：手型光标（可点），且不抢占下方框选逻辑
+            let overAXHint = shouldShowAXHint && axHintBannerRect?.contains(local) == true
+            let overDualHint = dualDisplayQuickHintVisible && dualDisplayQuickBannerRect?.contains(local) == true
+            let overHint = overAXHint || overDualHint
+            if overAXHint != axHintHovered || overDualHint != dualDisplayQuickHovered {
+                axHintHovered = overAXHint
+                dualDisplayQuickHovered = overDualHint
                 (overHint ? NSCursor.pointingHand : NSCursor.crosshair).set()
+                needsDisplay = true
             } else if overHint {
                 NSCursor.pointingHand.set()
             }
@@ -1673,6 +1753,10 @@ final class OverlayView: NSView {
 
     override func resetCursorRects() {
         if case .preparing = recordingMode {
+            if isDualDisplayFullScreenPreparing {
+                addCursorRect(bounds, cursor: .arrow)
+                return
+            }
             addCursorRect(recordingRectLocal, cursor: .openHand)
             addCursorRect(bounds.minus(recordingRectLocal), cursor: .arrow)
             return
@@ -1695,6 +1779,8 @@ final class OverlayView: NSView {
     /// mouseDown 正常路径不受影响（phase guard 幂等）。
     func beginDragIfNeeded(from point: CGPoint) {
         guard phase == .waitingForDrag else { return }
+        if shouldShowAXHint, axHintBannerRect?.contains(point) == true { return }
+        if dualDisplayQuickHintVisible, dualDisplayQuickBannerRect?.contains(point) == true { return }
         ignoreNextMouseUpAfterEarlyCommit = false
         phase = .dragging(start: point)
         selectionLocal = CGRect(origin: point, size: .zero)
@@ -1710,6 +1796,9 @@ final class OverlayView: NSView {
             "phase": phaseLabel, "pt": "\(Int(point.x)),\(Int(point.y))",
         ])
         if case .preparing = recordingMode {
+            if isDualDisplayFullScreenPreparing {
+                return
+            }
             if let edge = SelectionGeometry.edge(atLocal: point, in: recordingRectLocal) {
                 editGesture = .resize(edge: edge, startRect: recordingRectLocal)
             } else if recordingRectLocal.contains(point) {
@@ -1719,6 +1808,12 @@ final class OverlayView: NSView {
         }
         switch phase {
         case .waitingForDrag:
+            if dualDisplayQuickHintVisible,
+               let dualBanner = dualDisplayQuickBannerRect,
+               dualBanner.contains(point) {
+                controller.enterDualDisplayRecordingFromSelection()
+                return
+            }
             // 辅助功能轻提示条优先吃点击：点主区 = 退出截图并直达授权；点 × = 不再提示
             // （两条路径都不进入拖选，也不影响后续继续截图）
             if shouldShowAXHint, let banner = axHintBannerRect, banner.contains(point) {
@@ -1758,6 +1853,9 @@ final class OverlayView: NSView {
             "sel": "\(Int(selectionLocal.width))x\(Int(selectionLocal.height))",
         ])
         if case .preparing = recordingMode {
+            if isDualDisplayFullScreenPreparing {
+                return
+            }
             let point = convert(event.locationInWindow, from: nil)
             switch editGesture {
             case .resize(let edge, let startRect):
@@ -1815,6 +1913,9 @@ final class OverlayView: NSView {
             return
         }
         if case .preparing = recordingMode {
+            if isDualDisplayFullScreenPreparing {
+                return
+            }
             commitRecordingEditGestureIfNeeded()
             return
         }
@@ -3119,6 +3220,7 @@ final class OverlayView: NSView {
             case kVK_Return, kVK_ANSI_KeypadEnter:
                 controller.startRecordingFromBar()
             case kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow:
+                if isDualDisplayFullScreenPreparing { break }
                 let step: CGFloat = event.modifierFlags.contains(.shift) ? 10 : 1
                 let dx: CGFloat = Int(event.keyCode) == kVK_LeftArrow ? -step : (Int(event.keyCode) == kVK_RightArrow ? step : 0)
                 let dy: CGFloat = Int(event.keyCode) == kVK_UpArrow ? -step : (Int(event.keyCode) == kVK_DownArrow ? step : 0)
@@ -3133,6 +3235,15 @@ final class OverlayView: NSView {
             default:
                 break
             }
+            return
+        }
+        if event.keyCode == UInt16(kVK_ANSI_D),
+           phase == .waitingForDrag,
+           !scrollMode,
+           recordingMode == .none,
+           dualDisplayQuickHintVisible,
+           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            controller.enterDualDisplayRecordingFromSelection()
             return
         }
         // 文字输入态：普通键给输入框（first responder 已是 field，事件不会到这）
@@ -3457,19 +3568,21 @@ final class OverlayView: NSView {
         switch phase {
         case .editing:
             drawEditor(ctx: ctx)
-            drawMCPHintBannerIfNeeded(ctx: ctx)
+            _ = drawMCPHintBannerIfNeeded(ctx: ctx)
         default:
             drawSelection(ctx: ctx)
             drawSelectionOverlays(ctx: ctx)
             drawAccessibilityHintIfNeeded(ctx: ctx)
-            drawMCPHintBannerIfNeeded(ctx: ctx)
+            let mcpRect = drawMCPHintBannerIfNeeded(ctx: ctx)
+            drawDualDisplayQuickHintIfNeeded(ctx: ctx, mcpBannerRect: mcpRect)
         }
     }
 
     /// MCP `request_user_capture` 人类在环顶部轻提示条（绝不静默偷截，明确告知用户 Agent 请求）
-    private func drawMCPHintBannerIfNeeded(ctx: CGContext) {
+    @discardableResult
+    private func drawMCPHintBannerIfNeeded(ctx: CGContext) -> CGRect? {
         guard let raw = mcpHintBannerText?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty else { return }
+              !raw.isEmpty else { return nil }
         let title = "AI 请求截图：\(raw)  ·  框选确认 / Esc 取消"
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 13, weight: .medium),
@@ -3507,9 +3620,122 @@ final class OverlayView: NSView {
             height: textSize.height
         )
         attributed.draw(in: drawRect)
+        return pillRect
+    }
+
+    private func drawDualDisplayQuickHintIfNeeded(ctx: CGContext, mcpBannerRect: CGRect?) {
+        guard dualDisplayQuickHintVisible,
+              phase == .waitingForDrag,
+              !scrollMode,
+              recordingMode == .none else {
+            dualDisplayQuickBannerRect = nil
+            return
+        }
+
+        let title = "按 D 或点击进入「双屏同时录制」"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.96),
+        ]
+        let attributed = NSAttributedString(string: title, attributes: attrs)
+        let textSize = attributed.size()
+        let padH: CGFloat = 16
+        let padV: CGFloat = 8
+        let pillW = min(bounds.width - 40, ceil(textSize.width) + padH * 2)
+        let pillH = ceil(textSize.height) + padV * 2
+
+        let menuBarInset = max(0, (hostScreen?.frame.maxY ?? 0) - (hostScreen?.visibleFrame.maxY ?? 0))
+        var pillY = menuBarInset + 16
+        if let mcpBannerRect {
+            pillY = max(pillY, mcpBannerRect.maxY + 10)
+        }
+        if let axRect = axHintBannerRect {
+            pillY = max(pillY, axRect.maxY + 10)
+        }
+
+        let pillRect = CGRect(
+            x: ((bounds.width - pillW) / 2).rounded(),
+            y: pillY.rounded(),
+            width: pillW,
+            height: pillH
+        )
+        dualDisplayQuickBannerRect = pillRect
+
+        ctx.saveGState()
+        let path = CGPath(roundedRect: pillRect, cornerWidth: pillH / 2, cornerHeight: pillH / 2, transform: nil)
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10, color: NSColor.black.withAlphaComponent(0.28).cgColor)
+        ctx.addPath(path)
+        ctx.setFillColor(NSColor(srgbRed: 0.08, green: 0.10, blue: 0.14, alpha: dualDisplayQuickHovered ? 0.94 : 0.86).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(path)
+        ctx.setStrokeColor(DesignTokens.accent.withAlphaComponent(dualDisplayQuickHovered ? 0.96 : 0.72).cgColor)
+        ctx.setLineWidth(dualDisplayQuickHovered ? 1.5 : 1.0)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let drawRect = CGRect(
+            x: pillRect.minX + padH,
+            y: pillRect.minY + (pillH - textSize.height) / 2,
+            width: pillRect.width - padH * 2,
+            height: textSize.height
+        )
+        attributed.draw(in: drawRect)
     }
 
     private func drawRecordingPreparing(ctx: CGContext) {
+        if isDualDisplayFullScreenPreparing {
+            let frameRect = bounds.insetBy(dx: 2.0, dy: 2.0)
+            ctx.saveGState()
+            ctx.setStrokeColor(DesignTokens.statusError.withAlphaComponent(0.92).cgColor)
+            ctx.setLineWidth(3.0)
+            ctx.stroke(frameRect)
+            ctx.restoreGState()
+
+            if let badge = dualDisplayBadgeText, !badge.isEmpty {
+                let menuBarInset = max(0, (hostScreen?.frame.maxY ?? 0) - (hostScreen?.visibleFrame.maxY ?? 0))
+                let attrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
+                    .foregroundColor: NSColor.white.withAlphaComponent(0.96),
+                ]
+                let textSize = (badge as NSString).size(withAttributes: attrs)
+                let padH: CGFloat = 12
+                let badgeHeight: CGFloat = 28
+                let badgeW = min(bounds.width - 32, ceil(textSize.width) + padH * 2)
+                let badgeRect = CGRect(
+                    x: 16,
+                    y: (menuBarInset + 14).rounded(),
+                    width: badgeW,
+                    height: badgeHeight
+                )
+                let path = CGPath(roundedRect: badgeRect, cornerWidth: 10, cornerHeight: 10, transform: nil)
+                ctx.saveGState()
+                ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10, color: NSColor.black.withAlphaComponent(0.30).cgColor)
+                ctx.setFillColor(NSColor(srgbRed: 24 / 255.0, green: 24 / 255.0, blue: 28 / 255.0, alpha: 0.84).cgColor)
+                ctx.addPath(path)
+                ctx.fillPath()
+                ctx.restoreGState()
+
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+                ctx.setLineWidth(0.5)
+                ctx.addPath(path)
+                ctx.strokePath()
+
+                (badge as NSString).draw(
+                    in: CGRect(
+                        x: badgeRect.minX + padH,
+                        y: badgeRect.minY + (badgeHeight - textSize.height) / 2,
+                        width: badgeRect.width - padH * 2,
+                        height: textSize.height
+                    ),
+                    withAttributes: attrs
+                )
+            }
+            return
+        }
+
         ctx.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
         ctx.fill(bounds)
         let rect = recordingRectLocal

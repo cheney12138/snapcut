@@ -136,7 +136,8 @@ final class AISavingsAuditStore {
     // MARK: - 异步快照读取与 MCP 收件箱合流
 
     func loadSnapshotOffMain(
-        for period: AISavingsPeriod
+        for period: AISavingsPeriod,
+        scope: AISavingsScope = .all
     ) async -> (summary: AISavingsPeriodSummary, records: [AISavingsRecord]) {
         ensureLoadedOffMain()
         if let loadTask {
@@ -162,7 +163,7 @@ final class AISavingsAuditStore {
             }
         }
 
-        return (ledger.summary(for: period), ledger.filteredRecords(for: period))
+        return (ledger.summary(for: period, scope: scope), ledger.filteredRecords(for: period, scope: scope))
     }
 
     func clearAll() {
