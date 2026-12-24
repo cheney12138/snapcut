@@ -2097,6 +2097,8 @@ final class SettingsGlassTextField: NSView, NSTextFieldDelegate {
 
     var onTextChange: ((String) -> Void)?
     var onCommit: ((String) -> Void)?
+    /// 为 false 时失焦不触发 `onCommit`（仅回车提交），避免“回车/点击添加按钮”双触发
+    var commitOnEndEditing: Bool = true
 
     init(width: CGFloat? = nil, placeholder: String = "") {
         self.placeholder = placeholder
@@ -2169,6 +2171,7 @@ final class SettingsGlassTextField: NSView, NSTextFieldDelegate {
             committedViaReturn = false
             return
         }
+        guard commitOnEndEditing else { return }
         onCommit?(textField.stringValue)
     }
 
@@ -2422,6 +2425,960 @@ final class GlassFilterChip: NSButton {
                 titleLabel.textColor = DesignTokens.label2
                 titleLabel.font = .systemFont(ofSize: 11.5, weight: .regular)
             }
+        }
+    }
+}
+
+// MARK: - 玻璃词条标签输入框（多行流式换行 + 批量粘贴拆分 + 去重脉冲提示 + 退格删末项）
+
+@MainActor
+final class GlassTokenChipField: NSView, NSTextFieldDelegate {
+    enum ChipTone {
+        case neutral
+        case accent
+    }
+
+    private static let horizontalPadding: CGFloat = 8
+    private static let verticalPadding: CGFloat = 6
+    private static let itemSpacing: CGFloat = 6
+    private static let rowSpacing: CGFloat = 6
+    private static let chipHeight: CGFloat = 22
+    private static let minInputWidth: CGFloat = 110
+
+    private let fixedWidth: CGFloat
+    private let chipTone: ChipTone
+    private let normalizer: ((String) -> String)?
+    private let displayFormatter: ((String) -> String)?
+    private let placeholderText: String
+
+    private let inputField = TokenInputTextField()
+    private let pasteEditor = TokenPasteFieldEditor()
+    private var chipViews: [TokenChipView] = []
+    private var heightConstraint: NSLayoutConstraint!
+    private var isFocused = false
+
+    private(set) var tokens: [String] = []
+    var onChange: (([String]) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    init(
+        width: CGFloat,
+        placeholder: String = "",
+        chipTone: ChipTone = .neutral,
+        normalizer: ((String) -> String)? = nil,
+        displayFormatter: ((String) -> String)? = nil
+    ) {
+        self.fixedWidth = width
+        self.placeholderText = placeholder
+        self.chipTone = chipTone
+        self.normalizer = normalizer
+        self.displayFormatter = displayFormatter
+        super.init(frame: .zero)
+
+        wantsLayer = true
+        translatesAutoresizingMaskIntoConstraints = false
+        layer?.cornerRadius = DesignTokens.Radius.md
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+
+        pasteEditor.isFieldEditor = true
+        pasteEditor.isEditable = true
+        pasteEditor.isSelectable = true
+        pasteEditor.isRichText = false
+        pasteEditor.drawsBackground = false
+        pasteEditor.allowsUndo = true
+        pasteEditor.isHorizontallyResizable = true
+        pasteEditor.isVerticallyResizable = false
+        pasteEditor.textContainer?.widthTracksTextView = false
+        pasteEditor.textContainer?.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        pasteEditor.onPasteMultiToken = { [weak self] pasted in
+            self?.ingestRawText(pasted, notify: true)
+            self?.clearInputText()
+        }
+
+        let cell = TokenFieldCell(customEditor: pasteEditor)
+        cell.isBordered = false
+        cell.drawsBackground = false
+        cell.isEditable = true
+        cell.isSelectable = true
+        cell.isScrollable = true
+        cell.wraps = false
+        cell.usesSingleLineMode = true
+        cell.focusRingType = .none
+        inputField.cell = cell
+
+        inputField.font = .systemFont(ofSize: 12, weight: .regular)
+        inputField.isBordered = false
+        inputField.drawsBackground = false
+        inputField.focusRingType = .none
+        inputField.usesSingleLineMode = true
+        inputField.maximumNumberOfLines = 1
+        inputField.lineBreakMode = .byClipping
+        inputField.delegate = self
+        inputField.onFocusGain = { [weak self] in
+            self?.setFocused(true)
+        }
+        addSubview(inputField)
+
+        heightConstraint = heightAnchor.constraint(equalToConstant: Self.chipHeight + Self.verticalPadding * 2)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width),
+            heightConstraint,
+        ])
+
+        applyStyle()
+        needsLayout = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("GlassTokenChipField 只走代码创建") }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: fixedWidth, height: heightConstraint?.constant ?? (Self.chipHeight + Self.verticalPadding * 2))
+    }
+
+    /// 外部同步词条（不触发 `onChange`）
+    func setTokens(_ newTokens: [String]) {
+        let normalized = deduplicate(newTokens)
+        guard normalized != tokens else {
+            updatePlaceholder()
+            return
+        }
+        tokens = normalized
+        rebuildChipViews()
+        updatePlaceholder()
+        relayoutItems()
+    }
+
+    /// 添加单个词条（经规范化与大小写不敏感去重，重复时脉冲高亮已有胶囊）
+    @discardableResult
+    func addToken(_ raw: String) -> Bool {
+        ingestRawText(raw, notify: true)
+    }
+
+    /// 提交当前输入框中尚未回车的残余文本
+    func commitPendingInput() {
+        let editorText = (window?.fieldEditor(false, for: inputField) as? NSTextView)?.string
+        if let tv = window?.fieldEditor(false, for: inputField) as? NSTextView, tv.hasMarkedText() {
+            return
+        }
+        let raw = editorText ?? inputField.stringValue
+        guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        ingestRawText(raw, notify: true)
+        clearInputText()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        for chip in chipViews where chip.frame.contains(point) {
+            return
+        }
+        window?.makeFirstResponder(inputField)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyStyle()
+        for chip in chipViews {
+            chip.refreshAppearance()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        relayoutItems()
+    }
+
+    // MARK: - NSTextFieldDelegate
+
+    func controlTextDidChange(_ obj: Notification) {
+        let textView = obj.userInfo?["NSFieldEditor"] as? NSTextView
+        if textView?.hasMarkedText() == true { return }
+        let value = textView?.string ?? inputField.stringValue
+        let delimiters = CharacterSet(charactersIn: ",，\n\r")
+        guard value.rangeOfCharacter(from: delimiters) != nil else { return }
+
+        // 若末尾包含分隔符则全量提交；若中间含分隔符（如拖动/粘贴），保留最后一段未结束文本
+        let endsWithDelimiter = value.unicodeScalars.last.map { delimiters.contains($0) } ?? false
+        if endsWithDelimiter {
+            ingestRawText(value, notify: true)
+            clearInputText()
+        } else {
+            let parts = value.components(separatedBy: delimiters)
+            guard parts.count >= 2 else { return }
+            let completed = parts.dropLast().joined(separator: ",")
+            let remainder = parts.last ?? ""
+            ingestRawText(completed, notify: true)
+            setInputText(remainder)
+        }
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        setFocused(false)
+        let textView = obj.userInfo?["NSFieldEditor"] as? NSTextView
+        if textView?.hasMarkedText() == true { return }
+        let value = textView?.string ?? inputField.stringValue
+        if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            ingestRawText(value, notify: true)
+            clearInputText()
+        }
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if textView.hasMarkedText() { return false }
+            let value = textView.string
+            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ingestRawText(value, notify: true)
+                clearInputText()
+            } else {
+                window?.makeFirstResponder(nil)
+            }
+            return true
+        }
+        if commandSelector == #selector(NSResponder.deleteBackward(_:)) {
+            if textView.string.isEmpty, !textView.hasMarkedText(), !tokens.isEmpty {
+                removeToken(at: tokens.count - 1)
+                return true
+            }
+            return false
+        }
+        if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            setFocused(false)
+            window?.makeFirstResponder(nil)
+            return true
+        }
+        return false
+    }
+
+    // MARK: - 内部词条操作与流式布局
+
+    @discardableResult
+    private func ingestRawText(_ raw: String, notify: Bool) -> Bool {
+        let separators = CharacterSet(charactersIn: ",，\n\r")
+        let pieces = raw.components(separatedBy: separators)
+        var addedAny = false
+        var duplicateIndex: Int?
+
+        for piece in pieces {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let candidate = (normalizer?(trimmed) ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !candidate.isEmpty else { continue }
+
+            let lower = candidate.lowercased()
+            if let existingIdx = tokens.firstIndex(where: { $0.lowercased() == lower }) {
+                duplicateIndex = existingIdx
+                continue
+            }
+            tokens.append(candidate)
+            addedAny = true
+        }
+
+        if addedAny {
+            rebuildChipViews()
+            updatePlaceholder()
+            relayoutItems()
+            if notify {
+                onChange?(tokens)
+            }
+        }
+        if let duplicateIndex, chipViews.indices.contains(duplicateIndex) {
+            chipViews[duplicateIndex].pulseDuplicateHighlight()
+        }
+        return addedAny
+    }
+
+    private func removeToken(at index: Int) {
+        guard tokens.indices.contains(index) else { return }
+        tokens.remove(at: index)
+        rebuildChipViews()
+        updatePlaceholder()
+        relayoutItems()
+        onChange?(tokens)
+    }
+
+    private func deduplicate(_ rawItems: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for item in rawItems {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let normalized = (normalizer?(trimmed) ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty, seen.insert(normalized.lowercased()).inserted else { continue }
+            result.append(normalized)
+        }
+        return result
+    }
+
+    private func rebuildChipViews() {
+        for view in chipViews {
+            view.removeFromSuperview()
+        }
+        chipViews.removeAll(keepingCapacity: true)
+
+        for (index, token) in tokens.enumerated() {
+            let label = displayFormatter?(token) ?? token
+            let chip = TokenChipView(
+                text: label,
+                tone: chipTone,
+                maxWidth: max(80, fixedWidth - Self.horizontalPadding * 2),
+                height: Self.chipHeight
+            )
+            chip.toolTip = token
+            chip.onRemove = { [weak self] in
+                self?.removeToken(at: index)
+            }
+            addSubview(chip)
+            chipViews.append(chip)
+        }
+    }
+
+    private func relayoutItems() {
+        let usableWidth = max(120, fixedWidth - Self.horizontalPadding * 2)
+        var x = Self.horizontalPadding
+        var y = Self.verticalPadding
+
+        for chip in chipViews {
+            let size = chip.fittingSize
+            let w = min(usableWidth, ceil(size.width))
+            if x > Self.horizontalPadding && x + w > Self.horizontalPadding + usableWidth {
+                x = Self.horizontalPadding
+                y += Self.chipHeight + Self.rowSpacing
+            }
+            chip.frame = NSRect(x: x, y: y, width: w, height: Self.chipHeight)
+            x += w + Self.itemSpacing
+        }
+
+        let remainingWidth = (Self.horizontalPadding + usableWidth) - x
+        if x > Self.horizontalPadding && remainingWidth < Self.minInputWidth {
+            x = Self.horizontalPadding
+            y += Self.chipHeight + Self.rowSpacing
+        }
+        let inputWidth = max(Self.minInputWidth, (Self.horizontalPadding + usableWidth) - x)
+        let inputHeight: CGFloat = 18
+        let inputY = y + floor((Self.chipHeight - inputHeight) / 2)
+        inputField.frame = NSRect(x: x, y: inputY, width: inputWidth, height: inputHeight)
+
+        let totalHeight = ceil(y + Self.chipHeight + Self.verticalPadding)
+        if abs(heightConstraint.constant - totalHeight) > 0.5 {
+            heightConstraint.constant = totalHeight
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    private func clearInputText() {
+        setInputText("")
+    }
+
+    private func setInputText(_ text: String) {
+        inputField.stringValue = text
+        if let tv = window?.fieldEditor(false, for: inputField) as? NSTextView, tv.string != text {
+            tv.string = text
+            let end = (text as NSString).length
+            tv.setSelectedRange(NSRange(location: end, length: 0))
+        }
+    }
+
+    private func setFocused(_ focused: Bool) {
+        guard isFocused != focused else { return }
+        isFocused = focused
+        applyStyle(animated: true)
+    }
+
+    private func updatePlaceholder() {
+        let shown = tokens.isEmpty ? placeholderText : "继续添加…"
+        inputField.placeholderAttributedString = NSAttributedString(
+            string: shown,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: DesignTokens.label3,
+            ]
+        )
+    }
+
+    private func applyStyle(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            GlassMotion.animateBackgroundColor(layer, to: DesignTokens.fillCard.cgColor, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(
+                layer,
+                to: (isFocused ? DesignTokens.accent : DesignTokens.stroke).cgColor,
+                duration: 0.16,
+                animated: shouldAnimate
+            )
+            GlassMotion.animateBorderWidth(layer, to: isFocused ? 1.0 : 0.5, duration: 0.16, animated: shouldAnimate)
+            inputField.textColor = DesignTokens.label1
+            pasteEditor.insertionPointColor = DesignTokens.label1
+            pasteEditor.textColor = DesignTokens.label1
+            updatePlaceholder()
+        }
+    }
+}
+
+@MainActor
+private final class TokenInputTextField: NSTextField {
+    var onFocusGain: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted {
+            onFocusGain?()
+        }
+        return accepted
+    }
+}
+
+@MainActor
+private final class TokenFieldCell: NSTextFieldCell {
+    private let customEditor: NSTextView
+
+    init(customEditor: NSTextView) {
+        self.customEditor = customEditor
+        super.init(textCell: "")
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("TokenFieldCell 只走代码创建") }
+
+    override func fieldEditor(for controlView: NSView) -> NSTextView? {
+        customEditor
+    }
+}
+
+@MainActor
+private final class TokenPasteFieldEditor: NSTextView {
+    var onPasteMultiToken: ((String) -> Void)?
+
+    override func paste(_ sender: Any?) {
+        if let pasted = NSPasteboard.general.string(forType: .string) {
+            let delimiters = CharacterSet(charactersIn: ",，\n\r")
+            if pasted.rangeOfCharacter(from: delimiters) != nil {
+                let merged = (string as NSString).replacingCharacters(in: selectedRange(), with: pasted)
+                onPasteMultiToken?(merged)
+                return
+            }
+        }
+        super.paste(sender)
+    }
+}
+
+@MainActor
+private final class TokenChipView: NSView {
+    private let tone: GlassTokenChipField.ChipTone
+    private let label = NSTextField(labelWithString: "")
+    private let removeButton = NSButton()
+    private let chipHeight: CGFloat
+    private let measuredWidth: CGFloat
+
+    var onRemove: (() -> Void)?
+
+    init(text: String, tone: GlassTokenChipField.ChipTone, maxWidth: CGFloat, height: CGFloat) {
+        self.tone = tone
+        self.chipHeight = height
+
+        label.stringValue = text
+        label.font = .systemFont(ofSize: 11.5, weight: .medium)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.maximumNumberOfLines = 1
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        let rawLabelW = ceil(label.fittingSize.width)
+        let chromeW: CGFloat = 8 + 4 + 14 + 5 // 左内距 + 间距 + 关闭钮 + 右内距
+        self.measuredWidth = min(maxWidth, max(40, rawLabelW + chromeW))
+
+        super.init(frame: NSRect(x: 0, y: 0, width: measuredWidth, height: height))
+        wantsLayer = true
+        layer?.cornerRadius = height / 2
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+
+        removeButton.isBordered = false
+        removeButton.focusRingType = .none
+        removeButton.bezelStyle = .regularSquare
+        removeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "移除")?
+            .withSymbolConfiguration(.init(pointSize: 8.5, weight: .bold))
+        removeButton.imageScaling = .scaleProportionallyDown
+        removeButton.imagePosition = .imageOnly
+        removeButton.target = self
+        removeButton.action = #selector(removeTapped)
+        removeButton.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(label)
+        addSubview(removeButton)
+
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.trailingAnchor.constraint(lessThanOrEqualTo: removeButton.leadingAnchor, constant: -3),
+
+            removeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            removeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            removeButton.widthAnchor.constraint(equalToConstant: 14),
+            removeButton.heightAnchor.constraint(equalToConstant: 14),
+        ])
+
+        refreshAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("TokenChipView 只走代码创建") }
+
+    override var fittingSize: NSSize {
+        NSSize(width: measuredWidth, height: chipHeight)
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(removeButton.frame.insetBy(dx: -2, dy: -2), cursor: .pointingHand)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    @objc private func removeTapped() {
+        onRemove?()
+    }
+
+    func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            switch tone {
+            case .neutral:
+                layer?.backgroundColor = DesignTokens.fillKbd.cgColor
+                layer?.borderColor = DesignTokens.stroke.cgColor
+                label.textColor = DesignTokens.label1
+                removeButton.contentTintColor = DesignTokens.label3
+            case .accent:
+                layer?.backgroundColor = DesignTokens.accentSoft.cgColor
+                layer?.borderColor = DesignTokens.accent.withAlphaComponent(0.35).cgColor
+                label.textColor = DesignTokens.accent
+                removeButton.contentTintColor = DesignTokens.accent.withAlphaComponent(0.8)
+            }
+        }
+    }
+
+    /// 重复添加时的轻快脉冲反馈（0.25s，无定时器）
+    func pulseDuplicateHighlight() {
+        guard let layer, !DesignTokens.Motion.reduceMotion else { return }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let baseBorder = (tone == .accent ? DesignTokens.accent.withAlphaComponent(0.35) : DesignTokens.stroke).cgColor
+            let baseBg = (tone == .accent ? DesignTokens.accentSoft : DesignTokens.fillKbd).cgColor
+            let peakBg = DesignTokens.accentSoft.cgColor
+            let peakBorder = DesignTokens.accent.cgColor
+
+            let borderAnim = CAKeyframeAnimation(keyPath: "borderColor")
+            borderAnim.values = [baseBorder, peakBorder, baseBorder]
+            borderAnim.keyTimes = [0, 0.35, 1]
+            borderAnim.duration = 0.25
+            layer.add(borderAnim, forKey: "token.dup.border")
+
+            let bgAnim = CAKeyframeAnimation(keyPath: "backgroundColor")
+            bgAnim.values = [baseBg, peakBg, baseBg]
+            bgAnim.keyTimes = [0, 0.35, 1]
+            bgAnim.duration = 0.25
+            layer.add(bgAnim, forKey: "token.dup.bg")
+
+            let widthAnim = CAKeyframeAnimation(keyPath: "borderWidth")
+            widthAnim.values = [0.5, 1.25, 0.5]
+            widthAnim.keyTimes = [0, 0.35, 1]
+            widthAnim.duration = 0.25
+            layer.add(widthAnim, forKey: "token.dup.width")
+        }
+    }
+}
+
+// MARK: - 脱敏常用词条一键添加栏（自动隐藏已添加项，全部添加后整栏隐藏）
+
+@MainActor
+final class RedactionSuggestionChipsBar: NSView {
+    private let prefixTitle: String
+    private let suggestions: [String]
+    private let maxWidth: CGFloat
+    private let displayFormatter: ((String) -> String)?
+
+    private let prefixLabel = NSTextField(labelWithString: "")
+    private var pillButtons: [SuggestionPillButton] = []
+    private var heightConstraint: NSLayoutConstraint!
+
+    var onPick: ((String) -> Void)?
+
+    override var isFlipped: Bool { true }
+
+    init(
+        label: String = "常用一键添加：",
+        suggestions: [String],
+        width: CGFloat,
+        displayFormatter: ((String) -> String)? = nil
+    ) {
+        self.prefixTitle = label
+        self.suggestions = suggestions
+        self.maxWidth = width
+        self.displayFormatter = displayFormatter
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        prefixLabel.stringValue = label
+        prefixLabel.font = DesignTokens.Font.note
+        prefixLabel.textColor = DesignTokens.label3
+        prefixLabel.setContentHuggingPriority(.required, for: .horizontal)
+        prefixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        addSubview(prefixLabel)
+
+        heightConstraint = heightAnchor.constraint(equalToConstant: 22)
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width),
+            heightConstraint,
+        ])
+
+        update(currentTokens: [])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("RedactionSuggestionChipsBar 只走代码创建") }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: maxWidth, height: isHidden ? 0 : heightConstraint.constant)
+    }
+
+    override func layout() {
+        super.layout()
+        relayoutPills()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        prefixLabel.textColor = DesignTokens.label3
+        for btn in pillButtons {
+            btn.refreshAppearance()
+        }
+    }
+
+    func update(currentTokens: [String]) {
+        let existing = Set(currentTokens.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let remaining = suggestions.filter { !existing.contains($0.lowercased()) }
+
+        for btn in pillButtons {
+            btn.removeFromSuperview()
+        }
+        pillButtons.removeAll(keepingCapacity: true)
+
+        guard !remaining.isEmpty else {
+            isHidden = true
+            invalidateIntrinsicContentSize()
+            return
+        }
+
+        isHidden = false
+        for raw in remaining {
+            let formatted = displayFormatter?(raw) ?? raw
+            let btn = SuggestionPillButton(title: "+ \(formatted)")
+            btn.onTap = { [weak self] in
+                self?.onPick?(raw)
+            }
+            addSubview(btn)
+            pillButtons.append(btn)
+        }
+        relayoutPills()
+    }
+
+    private func relayoutPills() {
+        guard !isHidden, !pillButtons.isEmpty else { return }
+        let pillHeight: CGFloat = 20
+        let hSpacing: CGFloat = 6
+        let vSpacing: CGFloat = 5
+
+        let labelSize = prefixLabel.fittingSize
+        let labelW = ceil(labelSize.width)
+        let labelH = ceil(labelSize.height)
+        prefixLabel.frame = NSRect(
+            x: 0,
+            y: floor((pillHeight - labelH) / 2),
+            width: labelW,
+            height: labelH
+        )
+
+        var x = labelW + 2
+        var y: CGFloat = 0
+        for btn in pillButtons {
+            let w = ceil(btn.intrinsicContentSize.width)
+            if x > 0 && x + w > maxWidth {
+                x = 0
+                y += pillHeight + vSpacing
+            }
+            btn.frame = NSRect(x: x, y: y, width: w, height: pillHeight)
+            x += w + hSpacing
+        }
+
+        let totalHeight = ceil(y + pillHeight)
+        if abs(heightConstraint.constant - totalHeight) > 0.5 {
+            heightConstraint.constant = totalHeight
+            invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+@MainActor
+private final class SuggestionPillButton: NSButton {
+    private let labelText: String
+    private var isHot = false
+    private var trackingArea: NSTrackingArea?
+
+    var onTap: (() -> Void)?
+
+    init(title: String) {
+        self.labelText = title
+        super.init(frame: .zero)
+        isBordered = false
+        focusRingType = .none
+        bezelStyle = .regularSquare
+        self.title = ""
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.cornerCurve = .continuous
+        layer?.borderWidth = 0.5
+        target = self
+        action = #selector(handleTap)
+        refreshAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("SuggestionPillButton 只走代码创建") }
+
+    override var intrinsicContentSize: NSSize {
+        let w = ceil(attributedTitle.size().width)
+        return NSSize(width: max(36, w + 14), height: 20)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHot = true
+        refreshAppearance(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHot = false
+        refreshAppearance(animated: true)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        TactilePress.animate(view: self, pressed: true)
+        super.mouseDown(with: event)
+        TactilePress.animate(view: self, pressed: false)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance(animated: false)
+    }
+
+    @objc private func handleTap() {
+        onTap?()
+    }
+
+    func refreshAppearance(animated: Bool = false) {
+        let shouldAnimate = animated && window != nil
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let bg = isHot ? DesignTokens.accentSoft : DesignTokens.fillCard
+            let border = isHot ? DesignTokens.accent.withAlphaComponent(0.45) : DesignTokens.stroke
+            let fg = isHot ? DesignTokens.accent : DesignTokens.label2
+            GlassMotion.animateBackgroundColor(layer, to: bg.cgColor, duration: 0.14, animated: shouldAnimate)
+            GlassMotion.animateBorderColor(layer, to: border.cgColor, duration: 0.14, animated: shouldAnimate)
+            attributedTitle = NSAttributedString(string: labelText, attributes: [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                .foregroundColor: fg,
+            ])
+        }
+    }
+}
+
+// MARK: - 脱敏规则即时测试沙盒（仅展开时构建挂载，零闲置开销）
+
+@MainActor
+final class RedactionTestSandboxView: NSView {
+    private let sampleField: SettingsGlassTextField
+    private let previewCard = NSView()
+    private let previewLabel = NSTextField(wrappingLabelWithString: "")
+    private let summaryLabel = NSTextField(wrappingLabelWithString: "")
+    private var currentConfig: RedactionRuleConfig = .default
+
+    init(width: CGFloat) {
+        sampleField = SettingsGlassTextField(
+            width: width,
+            placeholder: "粘贴一行日志或 URL 试试，如 order_id=AB123456 email=a@example.com"
+        )
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        previewCard.wantsLayer = true
+        previewCard.translatesAutoresizingMaskIntoConstraints = false
+        previewCard.layer?.cornerRadius = DesignTokens.Radius.md
+        previewCard.layer?.cornerCurve = .continuous
+        previewCard.layer?.borderWidth = 0.5
+
+        previewLabel.isSelectable = true
+        previewLabel.isEditable = false
+        previewLabel.drawsBackground = false
+        previewLabel.isBordered = false
+        previewLabel.lineBreakMode = .byCharWrapping
+        previewLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewCard.addSubview(previewLabel)
+
+        summaryLabel.font = DesignTokens.Font.note
+        summaryLabel.isSelectable = false
+        summaryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let stack = NSStackView(views: [sampleField, previewCard, summaryLabel])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: width),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            previewCard.widthAnchor.constraint(equalToConstant: width),
+            previewLabel.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 8),
+            previewLabel.bottomAnchor.constraint(equalTo: previewCard.bottomAnchor, constant: -8),
+            previewLabel.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 10),
+            previewLabel.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -10),
+            summaryLabel.widthAnchor.constraint(equalToConstant: width),
+        ])
+
+        sampleField.onTextChange = { [weak self] _ in
+            self?.render()
+        }
+        sampleField.onCommit = { [weak self] _ in
+            self?.render()
+        }
+
+        render()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("RedactionTestSandboxView 只走代码创建") }
+
+    func refresh(with config: RedactionRuleConfig) {
+        currentConfig = config
+        render()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        render()
+    }
+
+    private func render() {
+        let sample = sampleField.text
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            previewCard.layer?.backgroundColor = DesignTokens.fillCard.cgColor
+            previewCard.layer?.borderColor = DesignTokens.stroke.cgColor
+
+            let monoFont = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+            guard !sample.isEmpty else {
+                previewLabel.attributedStringValue = NSAttributedString(
+                    string: "输入或粘贴任意日志、URL、JSON 片段，实时预览命中与豁免…",
+                    attributes: [
+                        .font: DesignTokens.Font.note,
+                        .foregroundColor: DesignTokens.label3,
+                    ]
+                )
+                summaryLabel.textColor = DesignTokens.label3
+                summaryLabel.stringValue = "当前规则不会上传任何文本，全部在本地即时匹配"
+                return
+            }
+
+            let spans = SensitiveTextDetector.previewMatches(in: sample, config: currentConfig)
+            let attr = NSMutableAttributedString(
+                string: sample,
+                attributes: [
+                    .font: monoFont,
+                    .foregroundColor: DesignTokens.label1,
+                ]
+            )
+
+            var activeCounts: [String: Int] = [:]
+            var activeOrder: [String] = []
+            var activeTotal = 0
+            var whitelistedTotal = 0
+
+            for span in spans {
+                let nsRange = NSRange(span.range, in: sample)
+                if span.isWhitelisted {
+                    whitelistedTotal += 1
+                    attr.addAttributes([
+                        .backgroundColor: DesignTokens.statusOK.withAlphaComponent(0.18),
+                        .foregroundColor: DesignTokens.label2,
+                        .strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                        .strikethroughColor: DesignTokens.statusOK.withAlphaComponent(0.85),
+                    ], range: nsRange)
+                } else {
+                    activeTotal += 1
+                    let label = span.source.displayLabel
+                    if activeCounts[label] == nil {
+                        activeOrder.append(label)
+                    }
+                    activeCounts[label, default: 0] += 1
+                    attr.addAttributes([
+                        .backgroundColor: DesignTokens.statusError.withAlphaComponent(0.20),
+                        .foregroundColor: DesignTokens.label1,
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                        .underlineColor: DesignTokens.statusError.withAlphaComponent(0.55),
+                    ], range: nsRange)
+                }
+            }
+
+            previewLabel.attributedStringValue = attr
+
+            if activeTotal == 0 && whitelistedTotal == 0 {
+                summaryLabel.textColor = DesignTokens.label2
+                summaryLabel.stringValue = "未命中敏感内容"
+                return
+            }
+
+            var parts: [String] = []
+            if activeTotal > 0 {
+                let details = activeOrder.compactMap { key -> String? in
+                    guard let count = activeCounts[key] else { return nil }
+                    return "\(key) ×\(count)"
+                }.joined(separator: " · ")
+                parts.append("命中 \(activeTotal) 处：\(details)")
+            } else {
+                parts.append("生效命中 0 处")
+            }
+            if whitelistedTotal > 0 {
+                parts.append("白名单豁免 \(whitelistedTotal) 处")
+            }
+
+            summaryLabel.textColor = activeTotal > 0 ? DesignTokens.statusError : DesignTokens.statusOK
+            summaryLabel.stringValue = parts.joined(separator: " · ")
         }
     }
 }

@@ -237,8 +237,8 @@ final class PinLiveTextHostView: NSView {
     private var trackingArea: NSTrackingArea?
     private var isShowingIBeam = false
     private var translationEpoch: UInt64 = 0
-    private var translationTask: Task<Void, Never>?
-    private var translateBubblePanel: PinTranslateBubblePanel?
+    nonisolated(unsafe) private var translationTask: Task<Void, Never>?
+    nonisolated(unsafe) private var translateBubblePanel: PinTranslateBubblePanel?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -251,12 +251,13 @@ final class PinLiveTextHostView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("PinLiveTextHostView 只走代码创建") }
 
-    isolated deinit {
-        translationEpoch &+= 1
+    deinit {
         translationTask?.cancel()
-        translationTask = nil
-        translateBubblePanel?.dismiss()
-        translateBubblePanel = nil
+        if let panel = translateBubblePanel {
+            DispatchQueue.main.async {
+                panel.dismiss()
+            }
+        }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -844,10 +845,10 @@ final class PinTranslateBubblePanel: NSPanel {
     private let copyButton = PinTranslateCopyButton()
 
     private var currentTranslatedText: String = ""
-    private var localKeyMonitor: Any?
-    private var localMouseMonitor: Any?
-    private var globalMouseMonitor: Any?
-    private var copyFeedbackTask: Task<Void, Never>?
+    nonisolated(unsafe) private var localKeyMonitor: Any?
+    nonisolated(unsafe) private var localMouseMonitor: Any?
+    nonisolated(unsafe) private var globalMouseMonitor: Any?
+    nonisolated(unsafe) private var copyFeedbackTask: Task<Void, Never>?
 
     init() {
         self.shadowHost = OuterShadowView(
@@ -880,10 +881,17 @@ final class PinTranslateBubblePanel: NSPanel {
 
     override var canBecomeKey: Bool { true }
 
-    isolated deinit {
-        removeMonitors()
+    deinit {
+        if let localKeyMonitor {
+            NSEvent.removeMonitor(localKeyMonitor)
+        }
+        if let localMouseMonitor {
+            NSEvent.removeMonitor(localMouseMonitor)
+        }
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+        }
         copyFeedbackTask?.cancel()
-        copyFeedbackTask = nil
     }
 
     func presentLoading(anchorScreenRect: CGRect, ownerWindow: NSWindow?) {

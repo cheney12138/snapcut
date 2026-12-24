@@ -31,8 +31,13 @@ struct VisionSmartDetector: SmartVisionDetecting {
     private static let maxVisualObservations = 20
     private static let visualRectMinWidth: CGFloat = 48
     private static let visualRectMinHeight: CGFloat = 32
+    /// 各 Vision 通道的长边降采样上限（归一化坐标回推零误差，显著降低 Retina 7.7MP+ 像素开销）
+    private static let textDetectionMaxLongEdge = 1440
+    private static let rectDetectionMaxLongEdge = 1440
+    private static let barcodeDetectionMaxLongEdge = 2048
 
     func detectTextLines(in image: CGImage, screenFrame: CGRect) async -> [CGRect] {
+        if Task.isCancelled { return [] }
         let start = ContinuousClock.now
         let normalizedBoxes = await runTextRectangles(image)
         if Task.isCancelled { return [] }
@@ -62,6 +67,7 @@ struct VisionSmartDetector: SmartVisionDetecting {
     /// 所以这里的参数向大块矩形倾斜（更多观测 / 更低置信度 / 更小最小尺寸），
     /// 再用 48×32 的下限与「贴满整屏」闸门把碎块和背景排掉。
     func detectVisualRects(in image: CGImage, screenFrame: CGRect) async -> [CGRect] {
+        if Task.isCancelled { return [] }
         let start = ContinuousClock.now
         let normalizedBoxes = await runRectangleDetection(image)
         if Task.isCancelled { return [] }
@@ -131,9 +137,12 @@ struct VisionSmartDetector: SmartVisionDetecting {
                     continuation.resume(returning: [])
                     return
                 }
+                let inputImage = Self.downscaledIfNeeded(
+                    image, maxLongEdge: Self.barcodeDetectionMaxLongEdge
+                )
                 let request = VNDetectBarcodesRequest()
                 request.symbologies = [.qr, .microQR, .aztec, .dataMatrix, .pdf417]
-                let handler = VNImageRequestHandler(cgImage: image, options: [:])
+                let handler = VNImageRequestHandler(cgImage: inputImage, options: [:])
                 do {
                     try handler.perform([request])
                 } catch {
@@ -153,9 +162,16 @@ struct VisionSmartDetector: SmartVisionDetecting {
     private func runTextRectangles(_ image: CGImage) async -> [CGRect] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                if Task.isCancelled {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let inputImage = Self.downscaledIfNeeded(
+                    image, maxLongEdge: Self.textDetectionMaxLongEdge
+                )
                 let request = VNDetectTextRectanglesRequest()
                 request.reportCharacterBoxes = false
-                let handler = VNImageRequestHandler(cgImage: image, options: [:])
+                let handler = VNImageRequestHandler(cgImage: inputImage, options: [:])
                 do {
                     try handler.perform([request])
                 } catch {
@@ -173,9 +189,17 @@ struct VisionSmartDetector: SmartVisionDetecting {
 
     /// 规整矩形检测（返回严格正交校验后的 Vision 归一化框，Y 上）
     private func runRectangleDetection(_ image: CGImage) async -> [CGRect] {
-        let imageAspect = image.height > 0 ? CGFloat(image.width) / CGFloat(image.height) : 1
-        return await withCheckedContinuation { continuation in
+        await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                if Task.isCancelled {
+                    continuation.resume(returning: [])
+                    return
+                }
+                let inputImage = Self.downscaledIfNeeded(
+                    image, maxLongEdge: Self.rectDetectionMaxLongEdge
+                )
+                let imageAspect = inputImage.height > 0
+                    ? CGFloat(inputImage.width) / CGFloat(inputImage.height) : 1
                 let request = VNDetectRectanglesRequest()
                 request.maximumObservations = Self.maxVisualObservations
                 request.minimumConfidence = 0.72
@@ -183,7 +207,7 @@ struct VisionSmartDetector: SmartVisionDetecting {
                 request.maximumAspectRatio = 1.0
                 request.minimumSize = 0.04
                 request.quadratureTolerance = 5
-                let handler = VNImageRequestHandler(cgImage: image, options: [:])
+                let handler = VNImageRequestHandler(cgImage: inputImage, options: [:])
                 do {
                     try handler.perform([request])
                 } catch {
@@ -199,6 +223,35 @@ struct VisionSmartDetector: SmartVisionDetecting {
                 continuation.resume(returning: boxes)
             }
         }
+    }
+
+    /// 长边超限时按比例降采样到 8-bit sRGB 位图；未超限直接零拷贝返回原图
+    private static func downscaledIfNeeded(_ image: CGImage, maxLongEdge: Int) -> CGImage {
+        let srcW = image.width
+        let srcH = image.height
+        let longEdge = max(srcW, srcH)
+        guard maxLongEdge > 0, longEdge > maxLongEdge, srcW > 0, srcH > 0 else {
+            return image
+        }
+        let scale = CGFloat(maxLongEdge) / CGFloat(longEdge)
+        let dstW = max(1, srcW >= srcH ? maxLongEdge : Int((CGFloat(srcW) * scale).rounded()))
+        let dstH = max(1, srcH > srcW ? maxLongEdge : Int((CGFloat(srcH) * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: dstW,
+            height: dstH,
+            bitsPerComponent: 8,
+            bytesPerRow: dstW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return image
+        }
+        context.interpolationQuality = .medium
+        context.draw(image, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+        return context.makeImage() ?? image
     }
 
     /// 四顶点严格正交校验：换算回等比例坐标后验证四边贴近水平/竖直轴（<= 2.5°）且面积占比 >= 0.94，
@@ -253,7 +306,7 @@ struct VisionSmartDetector: SmartVisionDetecting {
         if Task.isCancelled { return nil }
         let start = ContinuousClock.now
         let gray: OrthogonalGrayImage? = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .utility).async {
                 continuation.resume(returning: Self.buildOrthogonalGrayImage(from: image, screenFrame: screenFrame))
             }
         }
@@ -283,7 +336,7 @@ struct VisionSmartDetector: SmartVisionDetecting {
         if Task.isCancelled { return [] }
         let start = ContinuousClock.now
         let tables: [DetectedVisualTable] = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .utility).async {
                 guard let gray = precomputedGray ?? Self.buildOrthogonalGrayImage(from: image, screenFrame: screenFrame) else {
                     continuation.resume(returning: [])
                     return

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// AI Agent 宿主投递模式
@@ -380,5 +381,175 @@ public enum AgentHostRegistry {
             }
         }
         return hosts.first
+    }
+}
+
+/// GUI Agent 窗口内可聚焦输入框候选（供纯 Core 评分筛选，脱离 AppKit/AX 依赖）
+public struct AgentChatInputCandidate: Equatable, Sendable {
+    public let role: String
+    public let subrole: String
+    public let label: String
+    public let frame: CGRect
+    public let isEnabled: Bool
+    public let isFocusSettable: Bool
+    public let supportsPress: Bool
+
+    public init(
+        role: String,
+        subrole: String = "",
+        label: String = "",
+        frame: CGRect,
+        isEnabled: Bool = true,
+        isFocusSettable: Bool = true,
+        supportsPress: Bool = false
+    ) {
+        self.role = role
+        self.subrole = subrole
+        self.label = label
+        self.frame = frame
+        self.isEnabled = isEnabled
+        self.isFocusSettable = isFocusSettable
+        self.supportsPress = supportsPress
+    }
+}
+
+/// GUI Agent 聊天输入框候选评分器：
+/// 从窗口 AX 扫描到的输入框中精准挑出底部对话输入区，并排除搜索框、筛选框、大块代码编辑区与终端区。
+public enum AgentChatInputSelector {
+    private static let supportedRoles: Set<String> = [
+        "AXTextArea",
+        "AXTextField",
+        "AXComboBox",
+    ]
+
+    private static let chatKeywords: [String] = [
+        "message",
+        "chat",
+        "ask",
+        "prompt",
+        "reply",
+        "composer",
+        "follow-up",
+        "follow up",
+        "send a",
+        "type a",
+        "write a",
+        "输入",
+        "消息",
+        "对话",
+        "提问",
+        "回复",
+        "发送",
+    ]
+
+    private static let excludedKeywords: [String] = [
+        "search",
+        "find",
+        "filter",
+        "replace",
+        "command palette",
+        "quick open",
+        "go to",
+        "address",
+        "rename",
+        "搜索",
+        "查找",
+        "筛选",
+        "替换",
+        "地址",
+    ]
+
+    private static let codeEditorKeywords: [String] = [
+        "editor content",
+        "code editor",
+        "terminal",
+        "xterm",
+        "debug console",
+    ]
+
+    /// 计算单个候选分值；不符合对话输入框特征时返回 `nil`
+    public static func score(_ candidate: AgentChatInputCandidate, windowFrame: CGRect?) -> Int? {
+        guard candidate.isEnabled,
+              candidate.isFocusSettable || candidate.supportsPress else {
+            return nil
+        }
+        guard supportedRoles.contains(candidate.role) else { return nil }
+        guard candidate.subrole != "AXSearchField" else { return nil }
+        guard candidate.frame.width >= 80, candidate.frame.height >= 18 else { return nil }
+
+        let lowered = candidate.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let hasChatKeyword = !lowered.isEmpty && chatKeywords.contains(where: { lowered.contains($0) })
+        let hasExcludedKeyword = !lowered.isEmpty && excludedKeywords.contains(where: { lowered.contains($0) })
+        let hasCodeEditorKeyword = !lowered.isEmpty && codeEditorKeywords.contains(where: { lowered.contains($0) })
+
+        if !hasChatKeyword && (hasExcludedKeyword || hasCodeEditorKeyword) {
+            return nil
+        }
+
+        if let win = windowFrame, win.width > 0, win.height > 0 {
+            guard candidate.frame.intersects(win) else { return nil }
+            // 超过窗口高度 55% 且没有对话语义标签的多行框通常是代码编辑器/文档画布，而非聊天输入栏
+            if !hasChatKeyword && candidate.frame.height > win.height * 0.55 {
+                return nil
+            }
+        }
+
+        var total = 0
+        if hasChatKeyword {
+            total += 1000
+        }
+        if candidate.role == "AXTextArea" {
+            total += 200
+        } else if candidate.role == "AXTextField" {
+            total += 40
+        }
+        if candidate.isFocusSettable {
+            total += 100
+        }
+        if candidate.frame.width >= 200 {
+            total += 40
+        }
+        if candidate.frame.height >= 24 && candidate.frame.height <= 280 {
+            total += 60
+        }
+        if let win = windowFrame, win.height > 0 {
+            // CG 全局坐标 Y 向下，ratio 越接近 1 表示越靠近窗口底部（聊天输入框常驻区）
+            let ratio = min(1.0, max(0.0, (candidate.frame.midY - win.minY) / win.height))
+            if ratio >= 0.45 {
+                total += 150
+            }
+            total += Int((ratio * 100.0).rounded())
+        }
+        return total > 0 ? total : nil
+    }
+
+    /// 选出得分最高的聊天输入框下标；无合格候选时返回 `nil`
+    public static func selectBestIndex(
+        in candidates: [AgentChatInputCandidate],
+        windowFrame: CGRect?
+    ) -> Int? {
+        var bestIndex: Int?
+        var bestScore = Int.min
+        var bestMidY = -CGFloat.greatestFiniteMagnitude
+        var bestWidth: CGFloat = 0
+
+        for (index, candidate) in candidates.enumerated() {
+            guard let candidateScore = score(candidate, windowFrame: windowFrame) else { continue }
+            let isBetter: Bool
+            if candidateScore != bestScore {
+                isBetter = candidateScore > bestScore
+            } else if abs(candidate.frame.midY - bestMidY) > 1 {
+                isBetter = candidate.frame.midY > bestMidY
+            } else {
+                isBetter = candidate.frame.width > bestWidth
+            }
+            if isBetter {
+                bestIndex = index
+                bestScore = candidateScore
+                bestMidY = candidate.frame.midY
+                bestWidth = candidate.frame.width
+            }
+        }
+        return bestIndex
     }
 }

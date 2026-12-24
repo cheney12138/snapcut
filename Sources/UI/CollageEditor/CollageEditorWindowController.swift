@@ -26,6 +26,7 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
     var editorSession: EditorSession { session }
     private var toolbar: ToolbarPanel?
     private let exporter = ExportCoordinator()
+    private var isAutoRedacting = false
     /// 显示缩放（窗口内容小于图像 point 尺寸时 < 1；标注坐标 = 本地 / displayScale）
     let displayScale: CGFloat
     let imagePtSize: CGSize
@@ -219,8 +220,10 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
                 "preset": session.backdropStyle.preset.rawValue,
                 "host": "collage",
             ])
-        case .scroll, .record, .recordGIF, .autoRedact, .toggleRuler:
-            // 滚动截图、录屏、自动脱敏与像素测距由截图主编辑器承载
+        case .autoRedact:
+            runAutoRedact()
+        case .scroll, .record, .recordGIF, .toggleRuler:
+            // 滚动截图、录屏与像素测距由截图主编辑器承载
             break
         }
     }
@@ -336,9 +339,106 @@ final class CollageEditorWindowController: NSWindowController, NSWindowDelegate 
         }
     }
 
+    /// 智能一键脱敏（与截图主编辑器同源：本地 Vision 词级定位 → 批量生成 `.mosaic` 标注，一次 ⌘Z 整体撤销）
+    private func runAutoRedact() {
+        guard !isAutoRedacting else { return }
+        guard let recognizer = AppCoordinatorShared.deps?.textRecognizer else { return }
+        editorView?.flushPendingAnnotationForExport()
+
+        let config = AppCoordinatorShared.coordinator?.settings.redactionConfig ?? .default
+        if !config.hasAnyActiveRule {
+            CaptureToast.show(message: "未启用任何自动脱敏规则，请在设置中开启", status: .warn)
+            return
+        }
+
+        isAutoRedacting = true
+        toolbar?.setAutoRedactBusy(true)
+        editorView?.showEditorToast("正在本地识别敏感信息…", duration: 0)
+        let baseImage = session.baseImage
+        let canvasSize = imagePtSize
+
+        Task { @MainActor [weak self] in
+            defer {
+                self?.isAutoRedacting = false
+                self?.toolbar?.setAutoRedactBusy(false)
+            }
+            let regions: [DetectedSensitiveRegion]
+            do {
+                regions = try await recognizer.detectSensitiveRegions(baseImage, config: config)
+            } catch {
+                guard let self else { return }
+                self.editorView?.showEditorToast("敏感信息识别失败，请重试", duration: 2.2)
+                CaptureToast.show(message: "敏感信息识别失败，请重试", status: .warn)
+                Log.error(.editor, "collage.redact.detect.fail", ["error": error.localizedDescription])
+                return
+            }
+            guard let self else { return }
+
+            let existingMosaics: [CGRect] = self.session.store.annotations.compactMap { ann in
+                if case .mosaic(let r) = ann.shape { return r }
+                return nil
+            }
+
+            var newItems: [AnnotationModel] = []
+            var flashRects: [CGRect] = []
+            var kindCounts: [SensitiveKind: Int] = [:]
+            let mosaicStroke = max(3.5, self.session.strokeWidth)
+
+            for region in regions {
+                let rect = SensitiveTextDetector.localRect(
+                    fromNormalizedTopLeft: region.normalizedRect,
+                    canvasSize: canvasSize
+                )
+                guard rect.width >= 4, rect.height >= 4 else { continue }
+                let alreadyCovered = existingMosaics.contains {
+                    SensitiveTextDetector.overlapRatio(rect, $0) >= 0.65
+                } || flashRects.contains {
+                    SensitiveTextDetector.overlapRatio(rect, $0) >= 0.65
+                }
+                if alreadyCovered { continue }
+
+                newItems.append(AnnotationModel(
+                    shape: .mosaic(rect),
+                    colorIndex: self.session.colorIndex,
+                    strokeWidth: mosaicStroke,
+                    text: nil,
+                    index: nil,
+                    isAutoRedacted: true,
+                    redactStyle: self.session.redactStyle
+                ))
+                self.session.recordAutoRedactMeta(kind: region.kind, matchedText: region.matchedText, rect: rect)
+                kindCounts[region.kind, default: 0] += 1
+                flashRects.append(rect)
+            }
+
+            if !newItems.isEmpty {
+                self.session.store.addBatch(newItems)
+                self.refreshAfterStoreChange("collage.redact.applied")
+                self.editorView?.flashAutoRedactRects(flashRects)
+                let breakdown = EditorSession.redactionBreakdownText(from: kindCounts)
+                let message = breakdown.isEmpty
+                    ? "已脱敏 \(newItems.count) 处"
+                    : "已脱敏 \(newItems.count) 处（\(breakdown)）"
+                self.editorView?.showEditorToast(message, duration: 2.8)
+                CaptureToast.show(message: message, status: .ok)
+                Log.event(.editor, "collage.redact.applied", [
+                    "added": "\(newItems.count)",
+                    "detected": "\(regions.count)",
+                ])
+            } else if !regions.isEmpty {
+                self.editorView?.showEditorToast("敏感信息已全部脱敏")
+                CaptureToast.show(message: "敏感信息已全部脱敏", status: .ok)
+            } else {
+                self.editorView?.showEditorToast("未检测到敏感信息")
+                CaptureToast.show(message: "未检测到敏感信息", status: .ok)
+            }
+        }
+    }
+
     func closeEditor() {
         toolbar?.orderOut(nil)
         toolbar = nil
+        session.clearAutoRedactMeta()
         window?.orderOut(nil)
         Self.live.removeAll { $0 === self }
         Log.event(.editor, "collage.editor.close")
@@ -400,6 +500,39 @@ final class CollageEditorContentView: NSView {
     /// 文字输入框（text 工具）
     private var textField: NSTextField?
     private var textFieldAnchor: CGPoint?
+    /// 自动脱敏瞬时闪框与顶部提示胶囊（仅屏幕可见，绝不入导出图）
+    private var flashedAutoRedactRects: [CGRect] = []
+    private var autoRedactFlashWork: DispatchWorkItem?
+    private var editorToastText: String?
+    private var editorToastWork: DispatchWorkItem?
+
+    func flashAutoRedactRects(_ rects: [CGRect]) {
+        autoRedactFlashWork?.cancel()
+        flashedAutoRedactRects = rects
+        needsDisplay = true
+        let work = DispatchWorkItem { [weak self] in
+            self?.flashedAutoRedactRects = []
+            self?.autoRedactFlashWork = nil
+            self?.needsDisplay = true
+        }
+        autoRedactFlashWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
+    }
+
+    func showEditorToast(_ text: String, duration: TimeInterval = 1.8) {
+        editorToastWork?.cancel()
+        editorToastWork = nil
+        editorToastText = text
+        needsDisplay = true
+        guard duration > 0 else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.editorToastText = nil
+            self?.editorToastWork = nil
+            self?.needsDisplay = true
+        }
+        editorToastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
 
     override var isFlipped: Bool { true }  // 统一 Y 向下（与标注几何一致）
     override var acceptsFirstResponder: Bool { true }
@@ -772,6 +905,13 @@ final class CollageEditorContentView: NSView {
             controller?.toolbarAction(.done)
         default:
             if textField == nil,
+               Int(event.keyCode) == kVK_ANSI_M,
+               event.modifierFlags.contains(.shift),
+               !event.modifierFlags.contains(.command) {
+                controller?.toolbarAction(.autoRedact)
+                return
+            }
+            if textField == nil,
                Int(event.keyCode) == kVK_ANSI_B,
                event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
                 controller?.toolbarAction(.toggleBackdrop)
@@ -852,6 +992,7 @@ final class CollageEditorContentView: NSView {
             CGRenderer.render(
                 annotations: annotations, in: ptSize, context: ctx, contextIsYDown: true, scale: session.scale
             )
+            drawAutoRedactFeedback(in: ctx, origin: .zero, scale: 1)
             ctx.restoreGState()
 
             ctx.restoreGState()
@@ -863,6 +1004,7 @@ final class CollageEditorContentView: NSView {
                 lineWidth: 0.5,
                 context: ctx
             )
+            drawEditorToastIfNeeded(in: ctx)
             return
         }
 
@@ -881,7 +1023,60 @@ final class CollageEditorContentView: NSView {
         CGRenderer.render(
             annotations: annotations, in: ptSize, context: ctx, contextIsYDown: true, scale: session.scale
         )
+        drawAutoRedactFeedback(in: ctx, origin: .zero, scale: 1)
         ctx.restoreGState()
+        drawEditorToastIfNeeded(in: ctx)
+    }
+
+    private func drawAutoRedactFeedback(in ctx: CGContext, origin: CGPoint, scale: CGFloat) {
+        guard !flashedAutoRedactRects.isEmpty else { return }
+        ctx.saveGState()
+        ctx.setStrokeColor(DesignTokens.accent.withAlphaComponent(0.85).cgColor)
+        ctx.setFillColor(DesignTokens.accent.withAlphaComponent(0.10).cgColor)
+        ctx.setLineWidth(1.5 / max(0.01, scale))
+        for r in flashedAutoRedactRects {
+            let scaled = CGRect(
+                x: origin.x + r.minX * scale,
+                y: origin.y + r.minY * scale,
+                width: r.width * scale,
+                height: r.height * scale
+            )
+            let p = CGPath(roundedRect: scaled, cornerWidth: 3, cornerHeight: 3, transform: nil)
+            ctx.addPath(p)
+            ctx.fillPath()
+            ctx.addPath(p)
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+    }
+
+    private func drawEditorToastIfNeeded(in ctx: CGContext) {
+        guard let text = editorToastText else { return }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+        ]
+        let textSize = (text as NSString).size(withAttributes: attrs)
+        let padH: CGFloat = 11
+        let size = CGSize(width: ceil(textSize.width + padH * 2), height: 24)
+        let x = min(max(bounds.midX - size.width / 2, 10), bounds.width - size.width - 10)
+        let y: CGFloat = 12
+        let pillRect = CGRect(x: x.rounded(), y: y.rounded(), width: size.width, height: size.height)
+        let path = CGPath(roundedRect: pillRect, cornerWidth: size.height / 2, cornerHeight: size.height / 2, transform: nil)
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 10, color: NSColor.black.withAlphaComponent(0.28).cgColor)
+        ctx.setFillColor(NSColor(srgbRed: 24/255.0, green: 24/255.0, blue: 28/255.0, alpha: 0.84).cgColor)
+        ctx.addPath(path)
+        ctx.fillPath()
+        ctx.restoreGState()
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+        ctx.setLineWidth(0.5)
+        ctx.addPath(path)
+        ctx.strokePath()
+        (text as NSString).draw(
+            at: CGPoint(x: pillRect.minX + padH, y: pillRect.minY + (size.height - textSize.height) / 2),
+            withAttributes: attrs
+        )
     }
 }
 

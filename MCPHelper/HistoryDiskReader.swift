@@ -68,7 +68,7 @@ struct HistoryDiskReader: Sendable {
 
     /// 读取 `index.json` 并转换为 `[HistoryRecord]`（缺失、空文件或损坏时安全降级返回 `[]`）
     func loadRecords() -> [HistoryRecord] {
-        let indexURL = historyDirectory.appendingPathComponent("index.json", isDirectory: false)
+        let indexURL = HistoryDiskCodec.indexURL(in: historyDirectory)
         guard let data = try? Data(contentsOf: indexURL), !data.isEmpty else {
             return []
         }
@@ -118,26 +118,12 @@ struct HistoryDiskReader: Sendable {
 
     /// 读取 `<id>.annotations.json` 可重编矢量标注载荷
     func loadAnnotations(for id: String) -> EditableSessionPayload? {
-        guard Self.isSafeRecordID(id) else { return nil }
-        let url = historyDirectory.appendingPathComponent("\(id).annotations.json", isDirectory: false)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty else {
-            return nil
-        }
-        return try? JSONDecoder().decode(EditableSessionPayload.self, from: data)
+        HistoryDiskCodec.decodeAnnotations(in: historyDirectory, id: id)
     }
 
     /// 读取 `<id>.events.json` 录屏遥测事件文件
     func loadTelemetry(for id: String) -> RecordingTelemetryFile? {
-        guard Self.isSafeRecordID(id) else { return nil }
-        let url = historyDirectory.appendingPathComponent("\(id).events.json", isDirectory: false)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty else {
-            return nil
-        }
-        return try? JSONDecoder().decode(RecordingTelemetryFile.self, from: data)
+        HistoryDiskCodec.decodeTelemetry(in: historyDirectory, id: id)
     }
 
     /// 读取 `<hash>.motion.json` 录屏运动体检旁路缓存（校验 `mediaMtime` 与 `mediaFileSize`，视频被裁剪替换后自动失效）
@@ -266,32 +252,27 @@ struct HistoryDiskReader: Sendable {
 
     // MARK: - 图像解码、裁切与 MCP 瘦身编码
 
-    /// 解码记录主图并附带来源标记：截图在 `includeAnnotations == false` 时优先读取 `<id>.base.png` 干净底图；
-    /// 否则回退读取 `<id>.png` / `<id>.jpg`
+    /// 解码记录主图并附带来源标记：统一走 Pure Core `HistoryDiskCodec.resolveImageCandidateURLs`，
+    /// 保证凡含 `.mosaic` 脱敏区域的截图绝不返回 `<id>.base.png` 未脱敏底图。
     func loadCGImageWithOrigin(
         for record: HistoryRecord,
         includeAnnotations: Bool = true
     ) -> (image: CGImage, usedCleanBase: Bool)? {
-        guard Self.isSafeRecordID(record.id) else { return nil }
-        let baseURL = historyDirectory.appendingPathComponent("\(record.id).base.png", isDirectory: false)
-        let pngURL = historyDirectory.appendingPathComponent("\(record.id).png", isDirectory: false)
-        let jpgURL = historyDirectory.appendingPathComponent("\(record.id).jpg", isDirectory: false)
-
-        if record.mediaKind == .image && !includeAnnotations,
-           FileManager.default.fileExists(atPath: baseURL.path),
-           let source = CGImageSourceCreateWithURL(baseURL as CFURL, nil),
-           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-            return (image, true)
-        }
-
-        let candidateURLs: [URL] = record.mediaKind == .image
-            ? [pngURL, jpgURL]
-            : [jpgURL, pngURL]
-
-        for url in candidateURLs where FileManager.default.fileExists(atPath: url.path) {
+        let annotations = (record.mediaKind == .image && !includeAnnotations)
+            ? loadAnnotations(for: record.id)?.annotations
+            : nil
+        let resolved = HistoryDiskCodec.resolveImageCandidateURLs(
+            in: historyDirectory,
+            recordID: record.id,
+            mediaKind: record.mediaKind,
+            includeAnnotations: includeAnnotations,
+            annotations: annotations
+        )
+        let baseURL = HistoryDiskCodec.baseImageURL(in: historyDirectory, id: record.id)
+        for url in resolved.urls where FileManager.default.fileExists(atPath: url.path) {
             if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                return (image, false)
+                return (image, resolved.allowCleanBase && url == baseURL)
             }
         }
         return nil
@@ -509,8 +490,7 @@ struct HistoryDiskReader: Sendable {
     // MARK: - 内部渲染与安全辅助
 
     private static func isSafeRecordID(_ id: String) -> Bool {
-        guard !id.isEmpty, id != ".", id != ".." else { return false }
-        return !id.contains("/") && !id.contains("\\")
+        HistoryDiskCodec.isSafeRecordID(id)
     }
 
     private static func renderImage(

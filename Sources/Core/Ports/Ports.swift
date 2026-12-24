@@ -673,6 +673,30 @@ public protocol OfflineTranslating: Sendable {
     func translate(_ text: String, preferredTargetLanguage: String) async throws -> OfflineTranslationResult
 }
 
+// MARK: - 本地离线诊断与黑匣子
+
+/// 单个交互会话期内的主线程卡顿摘要（空闲期不采样）
+public struct SessionHitchMetrics: Sendable, Equatable {
+    public let hitchCount: Int
+    public let maxHitchMs: Int
+
+    public init(hitchCount: Int = 0, maxHitchMs: Int = 0) {
+        self.hitchCount = hitchCount
+        self.maxHitchMs = maxHitchMs
+    }
+}
+
+/// 离线诊断黑匣子端口。适配器：`LocalTraceLogSink`
+@MainActor
+public protocol DiagnosticTracing {
+    func startSessionWatchdog(sessionID: String)
+    func stopSessionWatchdog() -> SessionHitchMetrics
+    func currentPhysicalMemoryMB() -> Int
+    func flushAsync()
+    func flushSync()
+    func exportDiagnosticReport(headerLines: [String]) throws -> URL
+}
+
 // MARK: - 依赖容器（合成根用）
 
 /// 依赖集合：只在合成根（`AppCoordinator`）构造一次，向下注入。
@@ -693,6 +717,7 @@ public struct Dependencies {
     public let videoPostProcessor: any VideoPostProcessing
     public let aiOptimizer: any AIImageOptimizing
     public let agentDeliverer: any AgentDelivering
+    public let diagnostics: DiagnosticTracing
 
     public init(
         screen: ScreenCapturing,
@@ -708,7 +733,8 @@ public struct Dependencies {
         smartVisionDetector: SmartVisionDetecting,
         videoPostProcessor: any VideoPostProcessing,
         aiOptimizer: any AIImageOptimizing,
-        agentDeliverer: any AgentDelivering
+        agentDeliverer: any AgentDelivering,
+        diagnostics: DiagnosticTracing
     ) {
         self.screen = screen
         self.clipboard = clipboard
@@ -724,5 +750,6 @@ public struct Dependencies {
         self.videoPostProcessor = videoPostProcessor
         self.aiOptimizer = aiOptimizer
         self.agentDeliverer = agentDeliverer
+        self.diagnostics = diagnostics
     }
 }

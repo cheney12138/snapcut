@@ -27,6 +27,14 @@ final class AgentDeliveryAdapter: AgentDelivering {
         )
     }
 
+    private struct AutoFocusResult {
+        let attempted: Bool
+        let focused: Bool
+        let candidateCount: Int
+
+        static let skipped = AutoFocusResult(attempted: false, focused: false, candidateCount: 0)
+    }
+
     @MainActor
     private final class DeliveryPasteboardProbe: NSObject, NSPasteboardItemDataProvider {
         enum Payload {
@@ -242,6 +250,7 @@ final class AgentDeliveryAdapter: AgentDelivering {
         var pasteMethod = "none"
         var readBeforePaste = false
         var focusedState = FocusedAXState.unavailable
+        var autoFocusResult = AutoFocusResult.skipped
 
         if willAutoPaste {
             let (activated, targetPID) = await activateAndWaitForFrontmost(bundleIdentifier: target.bundleIdentifier)
@@ -250,14 +259,28 @@ final class AgentDeliveryAdapter: AgentDelivering {
                 clearPreservedSnapshot()
                 status = .copiedAndActivated
             } else {
-                // 对 GUI 宿主（Antigravity/Cursor/Claude 等）先检出当前聚焦元素：
-                // Electron 即使焦点不在输入框，收到 Paste 也会先读剪贴板构造 DOM ClipboardEvent 再丢弃；
-                // 确认焦点不在输入区时直接保留图片在剪贴板并诚实提示，绝不误报“已发送”也不清剪贴板。
+                // 对 GUI 宿主（Antigravity/Cursor/Claude 等）：
+                // 用户截屏前通常刚滚动聊天记录、点过按钮或从其他 App 切回，光标自然不在输入框。
+                // 当焦点未落在输入区时，优先通过 AX 在当前窗口自动定位并聚焦聊天输入框（零鼠标劫持）；
+                // 仅当当前页确实找不到可用输入框且焦点明确位于非编辑区时，才诚实回退剪贴板。
                 if target.mode == .guiImage {
                     focusedState = Self.focusedAXState(pid: targetPID)
-                    if focusedState.isExplicitlyNonEditable {
-                        try? await Task.sleep(for: .milliseconds(120))
+                    if !focusedState.isConfirmedEditable {
+                        autoFocusResult = await Self.tryAutoFocusChatInput(pid: targetPID)
                         focusedState = Self.focusedAXState(pid: targetPID)
+                        if !focusedState.isConfirmedEditable && focusedState.isExplicitlyNonEditable {
+                            try? await Task.sleep(for: .milliseconds(100))
+                            focusedState = Self.focusedAXState(pid: targetPID)
+                            if !focusedState.isConfirmedEditable {
+                                let retryFocus = await Self.tryAutoFocusChatInput(pid: targetPID)
+                                autoFocusResult = AutoFocusResult(
+                                    attempted: true,
+                                    focused: autoFocusResult.focused || retryFocus.focused,
+                                    candidateCount: max(autoFocusResult.candidateCount, retryFocus.candidateCount)
+                                )
+                                focusedState = Self.focusedAXState(pid: targetPID)
+                            }
+                        }
                     }
                 } else {
                     focusedState = Self.focusedAXState(pid: targetPID)
@@ -365,7 +388,8 @@ final class AgentDeliveryAdapter: AgentDelivering {
             readBeforePaste: readBeforePaste,
             pasteMethod: pasteMethod,
             retries: retries,
-            focusedState: focusedState
+            focusedState: focusedState,
+            autoFocusResult: autoFocusResult
         )
         return outcome
     }
@@ -705,6 +729,176 @@ final class AgentDeliveryAdapter: AgentDelivering {
         )
     }
 
+    private static func axFrame(of element: AXUIElement) -> CGRect {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        var pos = CGPoint.zero
+        var size = CGSize.zero
+        if AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+           let posRef,
+           CFGetTypeID(posRef) == AXValueGetTypeID() {
+            AXValueGetValue(posRef as! AXValue, .cgPoint, &pos)
+        }
+        if AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+           let sizeRef,
+           CFGetTypeID(sizeRef) == AXValueGetTypeID() {
+            AXValueGetValue(sizeRef as! AXValue, .cgSize, &size)
+        }
+        return CGRect(origin: pos, size: size)
+    }
+
+    private static func axBoolAttribute(_ element: AXUIElement, _ attr: CFString) -> Bool? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attr, &ref) == .success else { return nil }
+        return ref as? Bool
+    }
+
+    private static func axIsSettable(_ element: AXUIElement, _ attr: CFString) -> Bool {
+        var flag: DarwinBoolean = false
+        guard AXUIElementIsAttributeSettable(element, attr, &flag) == .success else { return false }
+        return flag.boolValue
+    }
+
+    private static func axSupportsAction(_ element: AXUIElement, _ action: CFString) -> Bool {
+        var actionsRef: CFArray?
+        guard AXUIElementCopyActionNames(element, &actionsRef) == .success,
+              let actions = actionsRef as? [String] else {
+            return false
+        }
+        return actions.contains(action as String)
+    }
+
+    /// 自动在当前聚焦/主窗口内定位对话输入框并通过 AX 直接置焦（不移动鼠标、不模拟点击）：
+    /// - 浅层 BFS 仅遍历到 `AXWebArea` 壳层即停（~15 节点），绝不手工深搜整个 DOM；
+    /// - 对每个 `AXWebArea` 调 Chromium/WebKit 原生 `AXUIElementsForSearchPredicate(AXTextFieldSearchKey)`（~1–2ms）；
+    /// - 候选经纯 Core `AgentChatInputSelector` 过滤搜索框/代码编辑区后，对首选输入框写入 `kAXFocusedAttribute = true`（必要时回退 `AXPress`）。
+    private static func tryAutoFocusChatInput(pid: pid_t?) async -> AutoFocusResult {
+        guard let pid, AXIsProcessTrusted() else { return .skipped }
+
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(axApp, 0.12)
+
+        var windowRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &windowRef) != .success
+            || windowRef == nil {
+            _ = AXUIElementCopyAttributeValue(axApp, kAXMainWindowAttribute as CFString, &windowRef)
+        }
+        guard let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID() else {
+            return AutoFocusResult(attempted: true, focused: false, candidateCount: 0)
+        }
+        let window = windowRef as! AXUIElement
+        AXUIElementSetMessagingTimeout(window, 0.12)
+        let windowFrame = Self.axFrame(of: window)
+
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var visited = 0
+        let maxNodes = 140
+        let maxDepth = 16
+        var webAreas: [AXUIElement] = []
+        var candidateElements: [AXUIElement] = []
+
+        while !queue.isEmpty && visited < maxNodes {
+            let (el, depth) = queue.removeFirst()
+            visited += 1
+            let role = Self.axStringAttribute(el, kAXRoleAttribute as CFString) ?? ""
+            if role == "AXWebArea" {
+                webAreas.append(el)
+                continue
+            }
+            if role == "AXTextArea" || role == "AXTextField" || role == "AXComboBox" {
+                candidateElements.append(el)
+            }
+            if depth < maxDepth {
+                var childrenRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+                   let children = childrenRef as? [AXUIElement] {
+                    for child in children {
+                        if queue.count + visited >= maxNodes * 2 { break }
+                        queue.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+
+        let searchPredicate: [String: Any] = [
+            "AXDirection": "AXDirectionNext",
+            "AXImmediateDescendantsOnly": false,
+            "AXResultsLimit": 24,
+            "AXSearchKey": "AXTextFieldSearchKey",
+        ]
+        for webArea in webAreas {
+            AXUIElementSetMessagingTimeout(webArea, 0.12)
+            var resultRef: CFTypeRef?
+            let err = AXUIElementCopyParameterizedAttributeValue(
+                webArea,
+                "AXUIElementsForSearchPredicate" as CFString,
+                searchPredicate as CFDictionary,
+                &resultRef
+            )
+            if err == .success, let found = resultRef as? [AXUIElement] {
+                candidateElements.append(contentsOf: found)
+            }
+        }
+
+        guard !candidateElements.isEmpty else {
+            return AutoFocusResult(attempted: true, focused: false, candidateCount: 0)
+        }
+
+        let candidates: [AgentChatInputCandidate] = candidateElements.map { el in
+            AXUIElementSetMessagingTimeout(el, 0.08)
+            let role = Self.axStringAttribute(el, kAXRoleAttribute as CFString) ?? ""
+            let subrole = Self.axStringAttribute(el, kAXSubroleAttribute as CFString) ?? ""
+            let parts = [
+                Self.axStringAttribute(el, kAXDescriptionAttribute as CFString),
+                Self.axStringAttribute(el, "AXPlaceholderValue" as CFString),
+                Self.axStringAttribute(el, kAXTitleAttribute as CFString),
+            ].compactMap { $0 }
+            let label = parts.joined(separator: " ")
+            let frame = Self.axFrame(of: el)
+            let enabled = Self.axBoolAttribute(el, kAXEnabledAttribute as CFString) ?? true
+            let focusSettable = Self.axIsSettable(el, kAXFocusedAttribute as CFString)
+            let supportsPress = Self.axSupportsAction(el, kAXPressAction as CFString)
+            return AgentChatInputCandidate(
+                role: role,
+                subrole: subrole,
+                label: label,
+                frame: frame,
+                isEnabled: enabled,
+                isFocusSettable: focusSettable,
+                supportsPress: supportsPress
+            )
+        }
+
+        let effectiveWindowFrame = (windowFrame.width > 0 && windowFrame.height > 0) ? windowFrame : nil
+        guard let bestIndex = AgentChatInputSelector.selectBestIndex(
+            in: candidates,
+            windowFrame: effectiveWindowFrame
+        ) else {
+            return AutoFocusResult(attempted: true, focused: false, candidateCount: candidates.count)
+        }
+
+        let bestElement = candidateElements[bestIndex]
+        let bestCandidate = candidates[bestIndex]
+
+        if bestCandidate.isFocusSettable {
+            _ = AXUIElementSetAttributeValue(bestElement, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            try? await Task.sleep(for: .milliseconds(45))
+            if Self.focusedAXState(pid: pid).isConfirmedEditable {
+                return AutoFocusResult(attempted: true, focused: true, candidateCount: candidates.count)
+            }
+        }
+
+        if bestCandidate.supportsPress {
+            _ = AXUIElementPerformAction(bestElement, kAXPressAction as CFString)
+            try? await Task.sleep(for: .milliseconds(55))
+            if Self.focusedAXState(pid: pid).isConfirmedEditable {
+                return AutoFocusResult(attempted: true, focused: true, candidateCount: candidates.count)
+            }
+        }
+
+        return AutoFocusResult(attempted: true, focused: false, candidateCount: candidates.count)
+    }
+
     private func activateAndWaitForFrontmost(bundleIdentifier: String) async -> (activated: Bool, pid: pid_t?) {
         let key = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty else { return (false, nil) }
@@ -783,7 +977,8 @@ final class AgentDeliveryAdapter: AgentDelivering {
         readBeforePaste: Bool = false,
         pasteMethod: String = "none",
         retries: Int = 0,
-        focusedState: FocusedAXState = .unavailable
+        focusedState: FocusedAXState = .unavailable,
+        autoFocusResult: AutoFocusResult = .skipped
     ) {
         let statusName: String
         switch outcome.status {
@@ -791,6 +986,13 @@ final class AgentDeliveryAdapter: AgentDelivering {
         case .activatedPasteUnconfirmed: statusName = "activatedPasteUnconfirmed"
         case .copiedAndActivated: statusName = "copiedAndActivated"
         case .fallbackCopiedOnly: statusName = "fallbackCopiedOnly"
+        }
+
+        let autoFocusLabel: String
+        if !autoFocusResult.attempted {
+            autoFocusLabel = "skip"
+        } else {
+            autoFocusLabel = autoFocusResult.focused ? "ok" : "miss"
         }
 
         var fields: [String: String] = [
@@ -805,6 +1007,8 @@ final class AgentDeliveryAdapter: AgentDelivering {
             "readBeforePaste": "\(readBeforePaste)",
             "editable": "\(focusedState.isConfirmedEditable)",
             "nonEditable": "\(focusedState.isExplicitlyNonEditable)",
+            "autoFocus": autoFocusLabel,
+            "autoFocusN": "\(autoFocusResult.candidateCount)",
             "path": outcome.shortPath,
         ]
         if let consumed {

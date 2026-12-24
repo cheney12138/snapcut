@@ -180,6 +180,10 @@ final class ScrollPreviewPanel: NSPanel {
         if isVisible {
             orderOut(nil)
         }
+        let idleFrame = NSRect(x: -10000, y: -10000, width: 1, height: 1)
+        if frame != idleFrame {
+            setFrame(idleFrame, display: false)
+        }
         dismissHandler?()
     }
 
@@ -731,6 +735,15 @@ private final class ScrollPreviewCanvasView: NSView {
     private var drawRect: CGRect = .zero
     private var drawBorder = false
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.contentsFormat = .RGBA8Uint
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override var focusRingType: NSFocusRingType {
@@ -742,6 +755,7 @@ private final class ScrollPreviewCanvasView: NSView {
         self.image = image
         self.drawRect = drawRect
         self.drawBorder = drawBorder
+        layer?.contentsFormat = .RGBA8Uint
         setFrameSize(frameSize)
         needsDisplay = true
     }
@@ -750,7 +764,8 @@ private final class ScrollPreviewCanvasView: NSView {
         image = nil
         drawRect = .zero
         drawBorder = false
-        needsDisplay = true
+        layer?.contents = nil
+        setFrameSize(.zero)
     }
 
     override func draw(_ dirtyRect: NSRect) {

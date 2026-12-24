@@ -49,6 +49,21 @@ public struct AppSettings: Equatable, Sendable, Codable {
         }
     }
 
+    /// 发送给 AI 前的脱敏守护策略
+    public enum AISendRedactionGuard: String, Equatable, Sendable, CaseIterable, Codable {
+        case off = "off"
+        case warn = "warn"
+        case autoRedact = "autoRedact"
+
+        public var displayName: String {
+            switch self {
+            case .off: return "关闭"
+            case .warn: return "发现时提醒"
+            case .autoRedact: return "发前自动脱敏"
+            }
+        }
+    }
+
     /// 截图完成后默认动作（默认 copy）
     public var afterCapture: AfterCaptureAction
     /// 默认保存目录（默认 ~/Pictures/Snapcut）
@@ -117,6 +132,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
     public var hotkeyTextClipboard: String
     /// AI 工作流与宿主投递配置（图片瘦身档位、TUI 路径模板、分镜默认帧数等）
     public var aiWorkflowConfig: AIWorkflowSettings
+    /// 发送给 AI 前的脱敏守护策略（默认 `.off`）
+    public var aiSendRedactionGuard: AISendRedactionGuard
 
     /// 便捷导出参数快照
     public var imageExportOptions: ImageExportOptions {
@@ -124,13 +141,13 @@ public struct AppSettings: Equatable, Sendable, Codable {
     }
 
     /// 工具组出厂默认序（纯标注工具 1-8；滚动截图已独立置于后段「取字」前）
-    public static let defaultToolbarOrder: [Int] = EditorSession.Tool.allCases
+    public static let defaultToolbarOrder: [Int] = EditorToolKind.allCases
         .filter { $0 != .none }
         .map { $0.rawValue }
 
     /// 排序查找（兼容旧存档：自动剔除早期混在工具组里的 206 滚动截图并补全缺漏工具）
     public func toolbarOrderSafe() -> [Int] {
-        let valid = Set(EditorSession.Tool.allCases.filter { $0 != .none }.map { $0.rawValue })
+        let valid = Set(EditorToolKind.allCases.filter { $0 != .none }.map { $0.rawValue })
         var filtered = toolbarOrder.filter { valid.contains($0) }
         for raw in Self.defaultToolbarOrder where !filtered.contains(raw) {
             filtered.append(raw)
@@ -209,7 +226,8 @@ public struct AppSettings: Equatable, Sendable, Codable {
         textClipboardDirectPaste: Bool = false,
         textClipboardIgnoredApps: [String] = [],
         hotkeyTextClipboard: String = "ctrl+cmd+v",
-        aiWorkflowConfig: AIWorkflowSettings = .default
+        aiWorkflowConfig: AIWorkflowSettings = .default,
+        aiSendRedactionGuard: AISendRedactionGuard = .off
     ) {
         self.afterCapture = afterCapture
         self.saveDirectoryPath = saveDirectoryPath
@@ -241,6 +259,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         self.textClipboardIgnoredApps = textClipboardIgnoredApps
         self.hotkeyTextClipboard = hotkeyTextClipboard
         self.aiWorkflowConfig = aiWorkflowConfig
+        self.aiSendRedactionGuard = aiSendRedactionGuard
     }
 
     /// 出厂默认值
@@ -277,6 +296,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         case textClipboardIgnoredApps
         case hotkeyTextClipboard
         case aiWorkflowConfig
+        case aiSendRedactionGuard
     }
 
     /// 兼容旧存档：editorHotkeys 是 2026-11-15 加的字段，旧 JSON 没有 →
@@ -326,6 +346,7 @@ public struct AppSettings: Equatable, Sendable, Codable {
         textClipboardIgnoredApps = (try? container.decodeIfPresent([String].self, forKey: .textClipboardIgnoredApps)) ?? []
         hotkeyTextClipboard = (try? container.decodeIfPresent(String.self, forKey: .hotkeyTextClipboard)) ?? "ctrl+cmd+v"
         aiWorkflowConfig = ((try? container.decodeIfPresent(AIWorkflowSettings.self, forKey: .aiWorkflowConfig)) ?? .default).sanitized()
+        aiSendRedactionGuard = (try? container.decodeIfPresent(AISendRedactionGuard.self, forKey: .aiSendRedactionGuard)) ?? .off
     }
 
     /// 显式 encode：与上面的 CodingKeys 一一对应（新增字段必须同步两处，避免静默丢配置）
@@ -361,5 +382,6 @@ public struct AppSettings: Equatable, Sendable, Codable {
         try container.encode(textClipboardIgnoredApps, forKey: .textClipboardIgnoredApps)
         try container.encode(hotkeyTextClipboard, forKey: .hotkeyTextClipboard)
         try container.encode(aiWorkflowConfig, forKey: .aiWorkflowConfig)
+        try container.encode(aiSendRedactionGuard, forKey: .aiSendRedactionGuard)
     }
 }

@@ -12,14 +12,14 @@ private enum HistoryPaths {
         .urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("Snapcut/history", isDirectory: true)
     /// 索引文件：目录里每张 png 的元数据（尺寸/时间/来源/OCR/可重编标记）都记在这里
-    static let indexURL = directory.appendingPathComponent("index.json")
+    static let indexURL = HistoryDiskCodec.indexURL(in: directory)
 
     static func imageURL(for id: String) -> URL {
-        directory.appendingPathComponent("\(id).png")
+        HistoryDiskCodec.imageURL(in: directory, id: id)
     }
 
     static func mediaThumbnailURL(for id: String) -> URL {
-        directory.appendingPathComponent("\(id).jpg")
+        HistoryDiskCodec.mediaThumbnailURL(in: directory, id: id)
     }
 
     static func thumbnailStorageURL(for id: String, mediaKind: HistoryMediaKind) -> URL {
@@ -39,19 +39,19 @@ private enum HistoryPaths {
     }
 
     static func baseImageURL(for id: String) -> URL {
-        directory.appendingPathComponent("\(id).base.png")
+        HistoryDiskCodec.baseImageURL(in: directory, id: id)
     }
 
     static func annotationsURL(for id: String) -> URL {
-        directory.appendingPathComponent("\(id).annotations.json")
+        HistoryDiskCodec.annotationsURL(in: directory, id: id)
     }
 
     static func eventsURL(for id: String) -> URL {
-        directory.appendingPathComponent("\(id).events.json")
+        HistoryDiskCodec.eventsURL(in: directory, id: id)
     }
 
     static func motionURL(for id: String) -> URL {
-        directory.appendingPathComponent("\(id).motion.json")
+        HistoryDiskCodec.motionURL(in: directory, id: id)
     }
 
     static func motionCacheURL(forStandardizedMediaPath standardizedPath: String) -> URL {
@@ -1082,7 +1082,7 @@ final class HistoryStore {
                         if !existingRegionOCR.isEmpty {
                             regionOCR = existingRegionOCR
                         } else {
-                            let hasMosaic = AnnotationManifestFormatter.hasMosaicRedaction(in: payload.annotations)
+                            let hasMosaic = HistoryDiskCodec.shouldForbidCleanBaseImage(annotations: payload.annotations)
                             let cropSource: CGImage?
                             if hasMosaic {
                                 cropSource = decodedMainImage ?? Self.decodeCGImage(at: HistoryPaths.imageURL(for: id))
@@ -1366,7 +1366,7 @@ final class HistoryStore {
             var resolvedAnnotationText: String?
             var didIndexAnnotations = false
             if !annotations.isEmpty, let canvasSize, canvasSize.width > 0, canvasSize.height > 0 {
-                let cropSource = AnnotationManifestFormatter.hasMosaicRedaction(in: annotations)
+                let cropSource = HistoryDiskCodec.shouldForbidCleanBaseImage(annotations: annotations)
                     ? image
                     : (baseImage ?? image)
                 let regionOCR = await Self.recognizeAnnotationRegions(

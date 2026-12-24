@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import os
 
 /// 1x 逻辑分辨率双通道灰度图（无损保留 0.5pt 细线与明暗台阶）。
 ///
@@ -18,12 +19,48 @@ public struct OrthogonalGrayImage: Sendable {
     /// 逻辑点 2x2 采样块最大亮度（无损保留暗底 0.5pt 亮细线）
     public let maxLuma: [UInt8]
 
+    fileprivate struct VerdictKey: Hashable, Sendable {
+        let x0: Int
+        let y0: Int
+        let x1: Int
+        let y1: Int
+    }
+
+    private final class VerdictCache: Sendable {
+        private static let maxEntries = 2048
+        private let lock = OSAllocatedUnfairLock<[VerdictKey: VisualBoundsVerdict]>(initialState: [:])
+
+        func get(_ key: VerdictKey) -> VisualBoundsVerdict? {
+            lock.withLock { $0[key] }
+        }
+
+        func set(_ value: VisualBoundsVerdict, for key: VerdictKey) {
+            lock.withLock { dict in
+                if dict.count >= Self.maxEntries && dict[key] == nil {
+                    dict.removeAll(keepingCapacity: true)
+                }
+                dict[key] = value
+            }
+        }
+    }
+
+    /// 绑定当前灰度图实例生命周期的可见边界验真缓存（会话结束随图像自动释放，零全局状态）。
+    private let verdictCache = VerdictCache()
+
     public init(width: Int, height: Int, luma: [UInt8], minLuma: [UInt8], maxLuma: [UInt8]) {
         self.width = width
         self.height = height
         self.luma = luma
         self.minLuma = minLuma
         self.maxLuma = maxLuma
+    }
+
+    fileprivate func cachedVisualBoundsVerdict(for key: VerdictKey) -> VisualBoundsVerdict? {
+        verdictCache.get(key)
+    }
+
+    fileprivate func storeVisualBoundsVerdict(_ verdict: VisualBoundsVerdict, for key: VerdictKey) {
+        verdictCache.set(verdict, for: key)
     }
 }
 
@@ -281,7 +318,12 @@ public enum OrthogonalTableGridAnalyzer {
             return VisualBoundsVerdict(hasVisibleBounds: false, clipsText: false, borderScore: 0)
         }
 
-        return gray.luma.withUnsafeBufferPointer { lumaBuf in
+        let cacheKey = OrthogonalGrayImage.VerdictKey(x0: x0, y0: y0, x1: x1, y1: y1)
+        if let cached = gray.cachedVisualBoundsVerdict(for: cacheKey) {
+            return cached
+        }
+
+        let verdict: VisualBoundsVerdict = gray.luma.withUnsafeBufferPointer { lumaBuf in
             gray.minLuma.withUnsafeBufferPointer { minBuf in
                 gray.maxLuma.withUnsafeBufferPointer { maxBuf in
                     guard let luma = lumaBuf.baseAddress,
@@ -406,6 +448,9 @@ public enum OrthogonalTableGridAnalyzer {
                 }
             }
         }
+
+        gray.storeVisualBoundsVerdict(verdict, for: cacheKey)
+        return verdict
     }
 
     // MARK: - 可见边界验真辅助

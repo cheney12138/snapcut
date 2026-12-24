@@ -19,41 +19,7 @@ struct EditableExportSnapshot: Sendable {
 /// 工具栏天然不可能进图。
 @MainActor
 final class EditorSession {
-    enum Tool: Int, CaseIterable {
-        /// 无工具（用户裁定 2026-11-16：编辑器默认态——拖动=移动选区；
-        /// 数字键选工具、再按同键取消回 none）
-        ///
-        /// case 声明序 = 工具栏按钮序（allCases 建按钮）：重设计版工具组顺序
-        /// 「箭头 矩形 椭圆 文字 马赛克 序号 高亮 聚光灯」——椭圆紧贴矩形成形状组，
-        /// 聚光灯（M7）排在最后 ⇒ 默认即工具栏第 8 位、数字快键 8。
-        /// rawValue 保持原值不动：数字热键（EditorKeyRouter 按名映射 1-8）、
-        /// 按钮 tag / Tool(rawValue:) 全部不受影响。
-        case none = 0
-        case arrow = 1
-        case rect = 2
-        /// 椭圆/圆（圆心起拖：用户裁定 2026-11-16 新增「圆心圈选」）
-        case ellipse = 7
-        case text = 3
-        case mosaic = 4
-        case sequence = 5
-        case highlight = 6
-        /// 聚光灯（压暗高亮）：拖出矩形洞口，其余画面统一压暗；支持多洞口共享一层暗罩
-        case spotlight = 8
-
-        var label: String {
-            switch self {
-            case .none: return "移动"
-            case .arrow: return "箭头"
-            case .ellipse: return "椭圆"
-            case .rect: return "矩形"
-            case .text: return "文字"
-            case .mosaic: return "马赛克"
-            case .sequence: return "序号"
-            case .highlight: return "高亮"
-            case .spotlight: return "聚光灯"
-            }
-        }
-    }
+    typealias Tool = EditorToolKind
 
     /// 冻结底图（选区像素，scale 已含）。选区调整后会按新选区从冻结帧重裁
     private(set) var baseImage: CGImage
@@ -66,6 +32,7 @@ final class EditorSession {
     /// 选区调整（拖手柄 / 方向键）：换底图 + 平移既有标注，保证标注钉在图像上
     func applySelectionChange(newSelection: CGRect, newBase: CGImage, annotationOffset: CGSize) {
         store.offsetAll(dx: annotationOffset.width, dy: annotationOffset.height)
+        offsetAutoRedactMeta(dx: annotationOffset.width, dy: annotationOffset.height)
         baseImage = newBase
         cachedEdgeColor = nil
         selectionGlobal = newSelection
@@ -82,12 +49,153 @@ final class EditorSession {
         let ratio = newSelection.width / oldWidth
         if abs(ratio - 1) > 0.0001 {
             store.scaleAll(by: ratio)
+            scaleAutoRedactMeta(by: ratio)
         }
         selectionGlobal = newSelection
         scale = CGFloat(baseImage.width) / max(1, newSelection.width)
     }
 
     let store = AnnotationStore()
+
+    /// 单次自动脱敏命中的纯内存元数据（严格禁止写入 AnnotationModel.text、annotations.json、HistoryRecord 或 Log）
+    struct AutoRedactHitMeta: Equatable {
+        let kind: SensitiveKind
+        let matchedText: String?
+        var rect: CGRect
+    }
+
+    /// 当前会话自动脱敏元信息（AnnotationModel 无 id 字段，按当前矩形匹配，随选区平移/缩放同步；会话结束清空）
+    private(set) var autoRedactMetas: [AutoRedactHitMeta] = []
+
+    func recordAutoRedactMeta(kind: SensitiveKind, matchedText: String?, rect: CGRect) {
+        let cleaned = matchedText?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = (cleaned?.isEmpty == false) ? cleaned : nil
+        autoRedactMetas.removeAll { SensitiveTextDetector.overlapRatio($0.rect, rect) >= 0.85 }
+        autoRedactMetas.append(AutoRedactHitMeta(kind: kind, matchedText: token, rect: rect))
+    }
+
+    func autoRedactMeta(for rect: CGRect) -> AutoRedactHitMeta? {
+        if let exact = autoRedactMetas.first(where: {
+            abs($0.rect.minX - rect.minX) <= 1.5 &&
+            abs($0.rect.minY - rect.minY) <= 1.5 &&
+            abs($0.rect.width - rect.width) <= 1.5 &&
+            abs($0.rect.height - rect.height) <= 1.5
+        }) {
+            return exact
+        }
+        return autoRedactMetas
+            .map { ($0, SensitiveTextDetector.overlapRatio($0.rect, rect)) }
+            .filter { $0.1 >= 0.65 }
+            .max { $0.1 < $1.1 }?
+            .0
+    }
+
+    func removeAutoRedactMeta(for rect: CGRect) {
+        if let idx = autoRedactMetas.firstIndex(where: {
+            abs($0.rect.minX - rect.minX) <= 1.5 &&
+            abs($0.rect.minY - rect.minY) <= 1.5 &&
+            abs($0.rect.width - rect.width) <= 1.5 &&
+            abs($0.rect.height - rect.height) <= 1.5
+        }) {
+            autoRedactMetas.remove(at: idx)
+            return
+        }
+        if let best = autoRedactMetas.enumerated()
+            .map({ ($0.offset, SensitiveTextDetector.overlapRatio($0.element.rect, rect)) })
+            .filter({ $0.1 >= 0.65 })
+            .max(by: { $0.1 < $1.1 })?.0 {
+            autoRedactMetas.remove(at: best)
+        }
+    }
+
+    func updateAutoRedactMetaRect(from oldRect: CGRect, to newRect: CGRect) {
+        guard oldRect != newRect else { return }
+        if let idx = autoRedactMetas.firstIndex(where: {
+            abs($0.rect.minX - oldRect.minX) <= 1.5 &&
+            abs($0.rect.minY - oldRect.minY) <= 1.5 &&
+            abs($0.rect.width - oldRect.width) <= 1.5 &&
+            abs($0.rect.height - oldRect.height) <= 1.5
+        }) {
+            autoRedactMetas[idx].rect = newRect
+            return
+        }
+        if let best = autoRedactMetas.enumerated()
+            .map({ ($0.offset, SensitiveTextDetector.overlapRatio($0.element.rect, oldRect)) })
+            .filter({ $0.1 >= 0.65 })
+            .max(by: { $0.1 < $1.1 })?.0 {
+            autoRedactMetas[best].rect = newRect
+        }
+    }
+
+    func clearAutoRedactMeta() {
+        autoRedactMetas.removeAll()
+    }
+
+    private func offsetAutoRedactMeta(dx: CGFloat, dy: CGFloat) {
+        guard dx != 0 || dy != 0 else { return }
+        for i in autoRedactMetas.indices {
+            autoRedactMetas[i].rect = autoRedactMetas[i].rect.offsetBy(dx: dx, dy: dy)
+        }
+    }
+
+    private func scaleAutoRedactMeta(by factor: CGFloat) {
+        guard factor > 0, abs(factor - 1) > 0.0001 else { return }
+        for i in autoRedactMetas.indices {
+            let r = autoRedactMetas[i].rect
+            autoRedactMetas[i].rect = CGRect(
+                x: r.minX * factor,
+                y: r.minY * factor,
+                width: r.width * factor,
+                height: r.height * factor
+            )
+        }
+    }
+
+    /// 脱敏命中类别摘要（如 `"API Key×1 · 邮箱×2"`），仅含类别名与数量，零敏感原文
+    static func redactionBreakdownText(from counts: [SensitiveKind: Int]) -> String {
+        let ordered = counts.keys.sorted { lhs, rhs in
+            let lc = counts[lhs] ?? 0
+            let rc = counts[rhs] ?? 0
+            if lc != rc { return lc > rc }
+            return lhs.displayName < rhs.displayName
+        }
+        return ordered.compactMap { kind in
+            guard let count = counts[kind], count > 0 else { return nil }
+            return "\(kind.displayName)×\(count)"
+        }.joined(separator: " · ")
+    }
+
+    /// 右键菜单标题用的脱敏预览：仅对非高危短文本类别给出掩码提示，密钥/JWT/鉴权/连接串/身份证绝不展示原文片段
+    static func maskedPreviewText(for meta: AutoRedactHitMeta) -> String? {
+        guard let raw = meta.matchedText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        switch meta.kind {
+        case .apiKey, .jwt, .urlSecret, .dbConnection, .httpAuth, .idCard:
+            return nil
+        case .email:
+            guard let at = raw.firstIndex(of: "@") else { return nil }
+            let local = raw[..<at]
+            let domain = raw[at...]
+            guard let first = local.first else { return nil }
+            return "\(first)***\(domain)"
+        case .phone:
+            let chars = Array(raw)
+            guard chars.count >= 7 else { return "***" }
+            return "\(String(chars.prefix(3)))****\(String(chars.suffix(4)))"
+        case .ipAddress:
+            let parts = raw.split(separator: ".")
+            guard parts.count == 4 else { return nil }
+            return "\(parts[0]).\(parts[1]).*.*"
+        case .custom:
+            let chars = Array(raw)
+            guard chars.count > 2 else { return "**" }
+            if chars.count <= 4 {
+                return "\(chars[0])**\(chars[chars.count - 1])"
+            }
+            return "\(String(chars.prefix(1)))***\(String(chars.suffix(1)))"
+        }
+    }
 
     var currentTool: Tool = .none
     var colorIndex = 0 {

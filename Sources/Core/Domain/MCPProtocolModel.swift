@@ -345,7 +345,7 @@ public enum MCPProtocol {
     public static let supportedVersions: [String] = ["2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
     public static let serverName = "snapcut-mcp"
-    public static let serverVersion = "0.8.4"
+    public static let serverVersion = "0.8.4.1"
     public static let supportedMediaFileExtensions: Set<String> = ["mp4", "mov", "m4v", "gif"]
 
     public static let serverInstructions: String = """
@@ -579,7 +579,7 @@ public enum MCPProtocol {
                     ]),
                     "include_annotations": .object([
                         "type": .string("boolean"),
-                        "description": .string("Whether to include user annotations (rendered pixels and text manifest). When false, returns the clean unannotated base image if available."),
+                        "description": .string("Whether to include user annotations (rendered pixels and text manifest). When false, returns the clean unannotated base image if available. Note: if the capture contains mosaic redaction, the redacted final image is always returned for privacy protection."),
                         "default": .bool(true),
                     ]),
                 ]),

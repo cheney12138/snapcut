@@ -5,23 +5,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+source scripts/_core_sources.sh
+
 OUT_DIR=/tmp/recording_motion_e2e_test
 MOD_CACHE=/tmp/swift_modcache
 mkdir -p "$OUT_DIR" "$MOD_CACHE"
 
 SRC_FILES=(
-    Sources/Core/Domain/AIExportPolicy.swift
-    Sources/Core/Domain/AISavingsAuditModel.swift
-    Sources/Core/Domain/AgentHostModel.swift
-    Sources/Core/Domain/AnnotationModel.swift
-    Sources/Core/Domain/AnnotationEditing.swift
-    Sources/Core/Domain/AnnotationManifestFormatter.swift
-    Sources/Core/Domain/RGBAColor.swift
-    Sources/Core/Domain/HistoryRecord.swift
-    Sources/Core/Domain/RecordingModel.swift
-    Sources/Core/Domain/RecordingMotionDiagnostics.swift
-    Sources/Core/Domain/RecordingTimelineModel.swift
-    Sources/Core/Shared/Log.swift
+    "${SNAPCUT_CORE_MCP_SOURCES[@]}"
     Sources/Adapters/Recording/VideoStoryboardGenerator.swift
     MCPHelper/HistoryDiskReader.swift
     scripts/TestRecordingMotionE2EMain.swift

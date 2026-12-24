@@ -7,6 +7,7 @@ import CoreGraphics
 /// 必须 O(1)，不能走 `NSBitmapImageRep.colorAt`（每次都要过 CG 桥）。
 /// 安装冻结帧时一次性把像素解到连续缓冲，之后纯数组索引。
 struct FrozenSampler {
+    let id = UUID()
     let width: Int
     let height: Int
     private let bytesPerRow: Int
@@ -159,7 +160,7 @@ enum ColorCopyFormat: String, CaseIterable, Sendable {
 @MainActor
 enum ColorHistoryStore {
     static let defaultsKey = "snapcut.colorHistory.v1"
-    static let didChangeNotification = Notification.Name("app.snapcut.colorHistory.didChange")
+    static let didChangeNotification = AppNotificationName.colorHistoryDidChange
 
     static func load() -> ColorHistoryStack {
         guard let data = UserDefaults.standard.data(forKey: defaultsKey),
@@ -216,6 +217,7 @@ enum ColorHistoryStore {
 /// RGB / HSL 口径的色值比 HEX 长得多（`hsl(360, 100%, 100%)` 约 126pt），
 /// 底栏放不下就按 24pt 步进加宽卡片（每侧多出整数列 12pt 源像素，方格仍是正方形、
 /// 左右严格对称），实际像素也照真实采样补画，绝不拉伸出非方形像素或留黑边。
+@MainActor
 enum MagnifierPainter {
     static let sampleCount = 11
     static let zoom: CGFloat = 12
@@ -236,6 +238,52 @@ enum MagnifierPainter {
     private static let fullHint = "C 复制 · ⌥C 连取 · ⇧C 切"
     private static let compactHint = "C · ⌥C · ⇧C"
 
+    // 静态缓存字体、属性字典与最坏字宽，消除每帧 mouseMoved 重复分配与排版测算
+    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private static var reusablePixelBuffer: [UInt8] = []
+    private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+    private static let coordFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+    private static let hintFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+    private static let valueAttrs: [NSAttributedString.Key: Any] = [
+        .font: valueFont,
+        .foregroundColor: NSColor.white.withAlphaComponent(0.95),
+    ]
+    private static let hintAttrs: [NSAttributedString.Key: Any] = [
+        .font: hintFont,
+        .foregroundColor: NSColor.white.withAlphaComponent(0.46),
+    ]
+    private static let coordAttrs: [NSAttributedString.Key: Any] = [
+        .font: coordFont,
+        .foregroundColor: NSColor.white.withAlphaComponent(0.58),
+    ]
+    private static let fullHintWidth: CGFloat = (fullHint as NSString).size(withAttributes: [.font: hintFont]).width
+    private static let compactHintWidth: CGFloat = (compactHint as NSString).size(withAttributes: [.font: hintFont]).width
+    private static let hexProbeWidth: CGFloat = ("#FFFFFF" as NSString).size(withAttributes: [.font: valueFont]).width
+    private static let rgbProbeWidth: CGFloat = ("rgb(255, 255, 255)" as NSString).size(withAttributes: [.font: valueFont]).width
+    private static let hslProbeWidth: CGFloat = ("hsl(360, 100%, 100%)" as NSString).size(withAttributes: [.font: valueFont]).width
+    private static var coordProbeWidthCache: [Int: CGFloat] = [:]
+
+    /// 放大镜卡片矩形（绘制与脏矩形失效共用单一真相源）
+    static func cardFrame(
+        cursorLocal: CGPoint,
+        bounds: CGRect,
+        format: ColorCopyFormat,
+        screenPoints: CGSize,
+        recentColorCount: Int
+    ) -> CGRect {
+        let metrics = layoutMetrics(format: format, screenPoints: screenPoints)
+        let recentRowHeight: CGFloat = recentColorCount > 0 ? recentStripHeight : 0
+        let cardWidth = metrics.cardWidth
+        let cardHeight = gridSize + footerHeight + recentRowHeight
+
+        var origin = CGPoint(x: cursorLocal.x + gap + 2, y: cursorLocal.y + gap + 2)
+        if origin.x + cardWidth + 10 > bounds.maxX { origin.x = cursorLocal.x - gap - 2 - cardWidth }
+        if origin.y + cardHeight + 10 > bounds.maxY { origin.y = cursorLocal.y - gap - 2 - cardHeight }
+        origin.x = max(8, min(origin.x, bounds.maxX - cardWidth - 8))
+        origin.y = max(8, min(origin.y, bounds.maxY - cardHeight - 8))
+        return CGRect(x: origin.x, y: origin.y, width: cardWidth, height: cardHeight)
+    }
+
     /// - Parameters:
     ///   - sampler: 冻结帧采样器
     ///   - cursorLocal: 光标在本视图的本地坐标（Y 向下）
@@ -243,6 +291,8 @@ enum MagnifierPainter {
     ///   - imageSize: 冻结帧像素尺寸（用于本地点 → 像素换算）
     ///   - screenPoints: 屏幕逻辑尺寸（用于坐标读数）
     ///   - globalOrigin: 本窗在全局坐标的原点（用于换算屏幕坐标读数）
+    /// - Returns: 实际绘制的卡片矩形（越界未绘制时返回 nil）
+    @discardableResult
     static func draw(
         sampler: FrozenSampler,
         cursorLocal: CGPoint,
@@ -253,69 +303,68 @@ enum MagnifierPainter {
         ctx: CGContext,
         format: ColorCopyFormat = .hex,
         recentColors: [ColorHistoryEntry] = []
-    ) {
-        guard imageSize.width > 0, imageSize.height > 0 else { return }
+    ) -> CGRect? {
+        guard imageSize.width > 0, imageSize.height > 0 else { return nil }
         // 本地点 → 图像像素
         let px = Int(cursorLocal.x / bounds.width * imageSize.width)
         let py = Int(cursorLocal.y / bounds.height * imageSize.height)
-        guard px >= 0, px < sampler.width, py >= 0, py < sampler.height else { return }
+        guard px >= 0, px < sampler.width, py >= 0, py < sampler.height else { return nil }
 
         let metrics = layoutMetrics(format: format, screenPoints: screenPoints)
         let displayedRecent = Array(recentColors.prefix(5))
-        let recentRowHeight: CGFloat = displayedRecent.isEmpty ? 0 : recentStripHeight
-        let cardWidth = metrics.cardWidth
-        let cardHeight = gridSize + footerHeight + recentRowHeight
+        let cardRect = cardFrame(
+            cursorLocal: cursorLocal,
+            bounds: bounds,
+            format: format,
+            screenPoints: screenPoints,
+            recentColorCount: displayedRecent.count
+        )
+        let origin = cardRect.origin
+        let cardWidth = cardRect.width
         let cornerR: CGFloat = 10
 
-        // 面板位置：光标右下 18pt，右侧/下方放不下则翻到另一侧
-        var origin = CGPoint(x: cursorLocal.x + gap + 2, y: cursorLocal.y + gap + 2)
-        if origin.x + cardWidth + 10 > bounds.maxX { origin.x = cursorLocal.x - gap - 2 - cardWidth }
-        if origin.y + cardHeight + 10 > bounds.maxY { origin.y = cursorLocal.y - gap - 2 - cardHeight }
-        origin.x = max(8, min(origin.x, bounds.maxX - cardWidth - 8))
-        origin.y = max(8, min(origin.y, bounds.maxY - cardHeight - 8))
-
-        // 背景卡片（Apple Digital Color Meter 风格：柔和圆角投影 + 深半透底 + 0.5pt 发丝边）
-        let cardRect = CGRect(x: origin.x, y: origin.y, width: cardWidth, height: cardHeight)
+        // 背景卡片（Apple Digital Color Meter 风格：深半透底 + 0.5pt 发丝边；阴影已迁移至 GPU layer.shadowPath）
         let cardPath = CGPath(roundedRect: cardRect, cornerWidth: cornerR, cornerHeight: cornerR, transform: nil)
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 0, height: 6), blur: 18, color: NSColor.black.withAlphaComponent(0.38).cgColor)
         ctx.setFillColor(NSColor(srgbRed: 22/255.0, green: 22/255.0, blue: 26/255.0, alpha: 0.90).cgColor)
         ctx.addPath(cardPath)
         ctx.fillPath()
-        ctx.restoreGState()
 
         // 放大区裁进卡片圆角内
         ctx.saveGState()
         ctx.addPath(cardPath)
         ctx.clip()
-        ctx.clip(to: CGRect(x: origin.x, y: origin.y, width: cardWidth, height: gridSize))
+        let gridRect = CGRect(x: origin.x, y: origin.y, width: cardWidth, height: gridSize)
+        ctx.clip(to: gridRect)
 
         // 11×11 采样区在卡片内水平居中；加宽出来的两侧照真实像素补画（方格恒为正方）
         let half = sampleCount / 2
         let extraCols = Int(((cardWidth - gridSize) / 2 / zoom).rounded())
         let gridOriginX = origin.x + (cardWidth - gridSize) / 2
+        let gridCols = sampleCount + extraCols * 2
+        let gridRows = sampleCount
 
-        // 逐源像素绘制 12×12 方块（最近邻，不插值）
-        for dy in 0..<sampleCount {
-            for dx in (-extraCols)..<(sampleCount + extraCols) {
-                let sx = px - half + dx
-                let sy = py - half + dy
-                guard sx >= 0, sx < sampler.width, sy >= 0, sy < sampler.height else { continue }
-                let color = sampler.rgba(x: sx, y: sy) ?? (0, 0, 0, 0)
-                ctx.setFillColor(
-                    NSColor(
-                        srgbRed: CGFloat(color.r) / 255,
-                        green: CGFloat(color.g) / 255,
-                        blue: CGFloat(color.b) / 255,
-                        alpha: color.a == 0 ? 0.35 : 1
-                    ).cgColor
-                )
-                ctx.fill(CGRect(
-                    x: gridOriginX + CGFloat(dx) * zoom,
-                    y: origin.y + CGFloat(dy) * zoom,
-                    width: zoom, height: zoom
-                ))
-            }
+        // 单次 RGBA 缓冲 → CGImage 最近邻绘制（按精确 12pt 方格对齐中心准星，替代最多 231 次独立 fill）
+        if let gridImage = makeGridImage(
+            sampler: sampler,
+            startX: px - half - extraCols,
+            startY: py - half,
+            cols: gridCols,
+            rows: gridRows
+        ) {
+            let imageDrawRect = CGRect(
+                x: gridOriginX - CGFloat(extraCols) * zoom,
+                y: origin.y,
+                width: CGFloat(gridCols) * zoom,
+                height: gridSize
+            )
+            ctx.saveGState()
+            // OverlayView 为 isFlipped == true（Y 向下），翻转 CTM 对齐位图原点
+            ctx.translateBy(x: imageDrawRect.minX, y: imageDrawRect.maxY)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.translateBy(x: -imageDrawRect.minX, y: -imageDrawRect.minY)
+            ctx.interpolationQuality = .none
+            ctx.draw(gridImage, in: imageDrawRect)
+            ctx.restoreGState()
         }
 
         // 精细像素网格线（克制白 α.07）
@@ -395,14 +444,6 @@ enum MagnifierPainter {
         ctx.setLineWidth(0.5)
         ctx.strokeEllipse(in: swatchRect)
 
-        let valueAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.95),
-        ]
-        let hintAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.46),
-        ]
         let valueX = origin.x + hPad + swatchSide + swatchGap
         (colorText as NSString).draw(
             at: CGPoint(x: valueX, y: origin.y + gridSize + 6),
@@ -411,7 +452,7 @@ enum MagnifierPainter {
 
         // 次行：左侧精确坐标（等宽数字），右侧紧凑快捷键提示（右对齐，永不相撞）
         let hintText = metrics.hintText
-        let hintWidth = (hintText as NSString).size(withAttributes: hintAttrs).width
+        let hintWidth = metrics.hintWidth
         (hintText as NSString).draw(
             at: CGPoint(x: origin.x + cardWidth - hPad - hintWidth, y: origin.y + gridSize + 27),
             withAttributes: hintAttrs
@@ -420,10 +461,6 @@ enum MagnifierPainter {
         let screenX = Int(cursorLocal.x.rounded())
         let screenY = Int(cursorLocal.y.rounded())
         let coordText = "X \(screenX)  Y \(screenY)"
-        let coordAttrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
-            .foregroundColor: NSColor.white.withAlphaComponent(0.58),
-        ]
         (coordText as NSString).draw(
             at: CGPoint(x: origin.x + hPad, y: origin.y + gridSize + 26),
             withAttributes: coordAttrs
@@ -450,6 +487,60 @@ enum MagnifierPainter {
                 ctx.strokeEllipse(in: dotRect)
             }
         }
+        return cardRect
+    }
+
+    private static func makeGridImage(
+        sampler: FrozenSampler,
+        startX: Int,
+        startY: Int,
+        cols: Int,
+        rows: Int
+    ) -> CGImage? {
+        guard cols > 0, rows > 0 else { return nil }
+        let bytesPerRow = cols * 4
+        let requiredBytes = bytesPerRow * rows
+        if reusablePixelBuffer.count != requiredBytes {
+            reusablePixelBuffer = [UInt8](repeating: 0, count: requiredBytes)
+        } else {
+            reusablePixelBuffer.withUnsafeMutableBytes { raw in
+                _ = raw.initializeMemory(as: UInt8.self, repeating: 0)
+            }
+        }
+        for row in 0..<rows {
+            let sy = startY + row
+            guard sy >= 0, sy < sampler.height else { continue }
+            let rowOffset = row * bytesPerRow
+            for col in 0..<cols {
+                let sx = startX + col
+                guard let c = sampler.rgba(x: sx, y: sy) else { continue }
+                let idx = rowOffset + col * 4
+                if c.a == 0 {
+                    reusablePixelBuffer[idx] = 0
+                    reusablePixelBuffer[idx + 1] = 0
+                    reusablePixelBuffer[idx + 2] = 0
+                    reusablePixelBuffer[idx + 3] = 89 // 0.35 * 255
+                } else {
+                    reusablePixelBuffer[idx] = UInt8(c.r)
+                    reusablePixelBuffer[idx + 1] = UInt8(c.g)
+                    reusablePixelBuffer[idx + 2] = UInt8(c.b)
+                    reusablePixelBuffer[idx + 3] = 255
+                }
+            }
+        }
+        return reusablePixelBuffer.withUnsafeMutableBytes { raw -> CGImage? in
+            guard let base = raw.baseAddress,
+                  let bitmapCtx = CGContext(
+                      data: base,
+                      width: cols,
+                      height: rows,
+                      bitsPerComponent: 8,
+                      bytesPerRow: bytesPerRow,
+                      space: colorSpace,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else { return nil }
+            return bitmapCtx.makeImage()
+        }
     }
 
     // MARK: - 底栏排版（宽度按真实字宽算，宁可加宽卡片也绝不压字/裁切）
@@ -457,44 +548,35 @@ enum MagnifierPainter {
     private struct LayoutMetrics {
         var cardWidth: CGFloat
         var hintText: String
+        var hintWidth: CGFloat
     }
 
-    /// 最坏情况色值样本：宽度只按「该格式最长可能输出」算，避免光标移动时卡片宽度抖动
-    private static func valueProbe(format: ColorCopyFormat) -> String {
+    private static func cachedValueWidth(format: ColorCopyFormat) -> CGFloat {
         switch format {
-        case .hex: return "#FFFFFF"
-        case .rgb: return "rgb(255, 255, 255)"
-        case .hsl: return "hsl(360, 100%, 100%)"
+        case .hex: return hexProbeWidth
+        case .rgb: return rgbProbeWidth
+        case .hsl: return hslProbeWidth
         }
     }
 
-    /// 坐标样本：位数按当前屏幕逻辑尺寸取（同一个 tabular 字体下等宽，宽度即最坏值）
-    private static func coordinateProbe(screenPoints: CGSize) -> String {
+    private static func cachedCoordinateWidth(screenPoints: CGSize) -> CGFloat {
         let longest = Int(max(screenPoints.width, screenPoints.height).rounded())
         let digits = max(3, String(max(1, longest)).count)
+        if let cached = coordProbeWidthCache[digits] {
+            return cached
+        }
         let blank = String(repeating: "0", count: digits)
-        return "X \(blank)  Y \(blank)"
-    }
-
-    private static func textWidth(_ text: String, font: NSFont) -> CGFloat {
-        (text as NSString).size(withAttributes: [.font: font]).width
+        let width = ("X \(blank)  Y \(blank)" as NSString).size(withAttributes: [.font: coordFont]).width
+        coordProbeWidthCache[digits] = width
+        return width
     }
 
     private static func layoutMetrics(
         format: ColorCopyFormat,
         screenPoints: CGSize
     ) -> LayoutMetrics {
-        let valueWidth = textWidth(
-            valueProbe(format: format),
-            font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        )
-        let coordWidth = textWidth(
-            coordinateProbe(screenPoints: screenPoints),
-            font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-        )
-        let hintFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
-        let fullHintWidth = textWidth(fullHint, font: hintFont)
-        let compactHintWidth = textWidth(compactHint, font: hintFont)
+        let valueWidth = cachedValueWidth(format: format)
+        let coordWidth = cachedCoordinateWidth(screenPoints: screenPoints)
 
         func neededWidth(hintWidth: CGFloat) -> CGFloat {
             let valueLine = hPad + swatchSide + swatchGap + valueWidth + hPad
@@ -511,12 +593,13 @@ enum MagnifierPainter {
 
         let full = neededWidth(hintWidth: fullHintWidth)
         if full <= maxCardWidth {
-            return LayoutMetrics(cardWidth: fitted(full), hintText: fullHint)
+            return LayoutMetrics(cardWidth: fitted(full), hintText: fullHint, hintWidth: fullHintWidth)
         }
         // 超宽屏 + 5 位坐标仍放不下完整提示时才退到紧凑口径
         return LayoutMetrics(
             cardWidth: fitted(neededWidth(hintWidth: compactHintWidth)),
-            hintText: compactHint
+            hintText: compactHint,
+            hintWidth: compactHintWidth
         )
     }
 }

@@ -119,9 +119,7 @@ enum TextRecognizer {
         _ image: CGImage,
         config: RedactionRuleConfig
     ) async throws -> [DetectedSensitiveRegion] {
-        if config.enabledBuiltInKinds.isEmpty
-            && config.customKeywords.isEmpty
-            && config.customRegexPatterns.isEmpty {
+        if !config.hasAnyActiveRule {
             Log.event(.ocr, "redact.detect", ["ms": "0", "matches": "0", "skipped": "empty-config"])
             return []
         }
@@ -133,7 +131,7 @@ enum TextRecognizer {
             return regions
         } catch {
             Log.error(.ocr, "redact.detect.fail", ["err": "\(error.localizedDescription)"])
-            return []
+            throw error
         }
     }
 
@@ -147,6 +145,7 @@ enum TextRecognizer {
                     let request = VNRecognizeTextRequest()
                     request.recognitionLevel = .accurate
                     request.recognitionLanguages = ["zh-Hans", "en-US"]
+                    request.automaticallyDetectsLanguage = false
                     request.usesLanguageCorrection = false
                     let handler = VNImageRequestHandler(cgImage: image, options: [:])
                     try handler.perform([request])
@@ -186,7 +185,13 @@ enum TextRecognizer {
                                 width: visionRect.width,
                                 height: visionRect.height
                             )
-                            regions.append(DetectedSensitiveRegion(kind: match.kind, normalizedRect: topLeftRect))
+                            regions.append(
+                                DetectedSensitiveRegion(
+                                    kind: match.kind,
+                                    normalizedRect: topLeftRect,
+                                    matchedText: String(text[match.range])
+                                )
+                            )
                         }
                     }
                     continuation.resume(returning: regions)

@@ -561,8 +561,13 @@ final class MCPToolDispatcher: Sendable {
            !title.isEmpty {
             summaryLines.append("window_title: \(title)")
         }
+        let annotationPayload = reader.loadAnnotations(for: record.id)
+        let hasMosaic = annotationPayload.map {
+            AnnotationManifestFormatter.hasMosaicRedaction(in: $0.annotations)
+        } ?? false
+        let redactionProtected = !includeAnnotations && hasMosaic
         if includeAnnotations {
-            if let payload = reader.loadAnnotations(for: record.id),
+            if let payload = annotationPayload,
                let manifest = AnnotationManifestFormatter.format(
                    annotations: payload.annotations,
                    canvasSize: payload.canvasSize,
@@ -576,6 +581,9 @@ final class MCPToolDispatcher: Sendable {
                ) {
                 summaryLines.append(manifest)
             }
+        } else if redactionProtected {
+            summaryLines.append("redaction_protected: true")
+            summaryLines.append("annotations: redacted final image returned for privacy protection (mosaic redaction present)")
         } else if record.hasEditableAnnotations {
             if loaded.usedCleanBase {
                 summaryLines.append("annotations: excluded (clean base image)")

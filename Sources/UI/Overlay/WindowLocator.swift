@@ -2,13 +2,57 @@ import AppKit
 import CoreGraphics
 
 /// 屏幕上某个点命中的窗口（用于悬停高亮 / 单击整窗截图）
-struct HoveredWindow: Equatable {
+struct HoveredWindow: Equatable, Sendable {
     let windowID: CGWindowID
     let ownerPID: pid_t
     /// AppKit 全局坐标（Y 向上，原点=主屏左下）
     let rectGlobal: CGRect
     let ownerName: String
     let title: String
+}
+
+/// 单次冻结会话内的窗口 z-order 内存快照（消除 mouseMoved 高频同步 CGWindowListCopyWindowInfo IPC）
+struct WindowSnapshot: Sendable {
+    /// 已按过滤规则筛选、保持从顶层到底层 z-order 的可见普通窗口
+    let windows: [HoveredWindow]
+    let mainHeight: CGFloat
+
+    static func capture(excludingPID pid: pid_t) -> WindowSnapshot {
+        guard let mainScreen = NSScreen.screens.first else {
+            return WindowSnapshot(windows: [], mainHeight: 0)
+        }
+        let mainHeight = mainScreen.frame.height
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return WindowSnapshot(windows: [], mainHeight: mainHeight)
+        }
+
+        var captured: [HoveredWindow] = []
+        captured.reserveCapacity(min(list.count, 32))
+        for info in list {
+            guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID != pid else { continue }
+            guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
+                  let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+            guard cgRect.width >= 40, cgRect.height >= 40 else { continue }
+
+            let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+            guard alpha > 0.05 else { continue }
+
+            captured.append(WindowLocator.makeHoveredWindow(
+                from: info,
+                ownerPID: ownerPID,
+                cgBounds: cgRect,
+                mainHeight: mainHeight
+            ))
+        }
+        return WindowSnapshot(windows: captured, mainHeight: mainHeight)
+    }
+
+    /// 纯内存 O(N) 命中查询（< 0.01ms，零 WindowServer IPC）
+    func window(atGlobalPoint point: CGPoint) -> HoveredWindow? {
+        windows.first { $0.rectGlobal.contains(point) }
+    }
 }
 
 /// 窗口枚举与坐标换算（F2 窗口截图）
@@ -173,7 +217,7 @@ enum WindowLocator {
         return (nil, nil, nil)
     }
 
-    private static func makeHoveredWindow(
+    fileprivate static func makeHoveredWindow(
         from info: [String: Any],
         ownerPID: pid_t,
         cgBounds: CGRect,

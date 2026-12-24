@@ -3,16 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+source scripts/_core_sources.sh
+
 OUT_DIR=/tmp/mcp_protocol_test
 MOD_CACHE=/tmp/swift_modcache
 mkdir -p "$OUT_DIR" "$MOD_CACHE"
 
 SRC_FILES=(
-    Sources/Core/Domain/AIExportPolicy.swift
-    Sources/Core/Domain/RecordingModel.swift
-    Sources/Core/Domain/RecordingMotionDiagnostics.swift
-    Sources/Core/Domain/RecordingTimelineModel.swift
-    Sources/Core/Domain/MCPProtocolModel.swift
+    "${SNAPCUT_CORE_MCP_SOURCES[@]}"
     scripts/TestMCPProtocolMain.swift
 )
 

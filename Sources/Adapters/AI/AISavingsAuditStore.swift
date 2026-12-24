@@ -26,7 +26,7 @@ private enum AISavingsPaths {
 @MainActor
 final class AISavingsAuditStore {
     static let shared = AISavingsAuditStore()
-    static let didChangeNotification = Notification.Name("app.snapcut.aiSavingsAuditDidChange")
+    static let didChangeNotification = AppNotificationName.aiSavingsAuditDidChange
 
     private struct PendingHistoryPNGSlot {
         let recordID: String

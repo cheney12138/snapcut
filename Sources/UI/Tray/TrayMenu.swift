@@ -378,6 +378,7 @@ final class TrayPopoverController: NSObject {
 
     private var isPresented: Bool = false
     private var isClosing: Bool = false
+    var isPresentedOrClosing: Bool { isPresented || isClosing }
     private var isHandlingTrigger: Bool = false
     private var startupHookScheduled: Bool = false
     private var animationGeneration: Int = 0

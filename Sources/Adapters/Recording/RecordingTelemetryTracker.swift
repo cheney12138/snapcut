@@ -29,11 +29,13 @@ final class RecordingTelemetryTracker {
     private var pauseBeganAt: TimeInterval?
 
     private var events: [RecordingTelemetryEvent] = []
-    private var monitors: [Any] = []
+    nonisolated(unsafe) private var monitors: [Any] = []
     private var didLogSecureInputSuppression = false
 
-    isolated deinit {
-        removeMonitors()
+    deinit {
+        for monitor in monitors {
+            NSEvent.removeMonitor(monitor)
+        }
     }
 
     // MARK: - 生命周期

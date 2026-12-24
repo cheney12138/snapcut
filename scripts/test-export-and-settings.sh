@@ -3,19 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+source scripts/_core_sources.sh
+
 OUT_DIR=/tmp/export_and_settings_test
 MOD_CACHE=/tmp/swift_modcache
 mkdir -p "$OUT_DIR" "$MOD_CACHE"
 
 SRC_FILES=(
-    Sources/Core/Domain/ImageExportPolicy.swift
-    Sources/Core/Domain/ColorHistoryModel.swift
-    Sources/Core/Domain/SensitiveTextDetector.swift
-    Sources/Core/Domain/RecordingModel.swift
-    Sources/Core/Domain/AIExportPolicy.swift
-    Sources/Core/Domain/AgentHostModel.swift
-    Sources/Core/Domain/AppSettings.swift
-    Sources/Core/Domain/AppSettingsTransfer.swift
+    "${SNAPCUT_CORE_SETTINGS_SOURCES[@]}"
     scripts/TestExportAndSettingsMain.swift
 )
 

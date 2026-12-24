@@ -153,7 +153,7 @@ final class RecordingControlBar: NSPanel {
     private var widthVelocity: CGFloat = 0
     private var centerXVelocity: CGFloat = 0
     /// 形变驱动（60/120Hz）：只在动画期间存在，收敛 / 拖拽 / dismiss 后立即 invalidate
-    private var morphDisplayLink: CADisplayLink?
+    nonisolated(unsafe) private var morphDisplayLink: CADisplayLink?
     private var morphProxy: BarMorphLinkProxy?
     private var lastMorphTimestamp: CFTimeInterval = 0
     /// 目标窗口底边 Y（玻璃条底边 = windowY，窗口 origin.y = windowY - shadowMargin）
@@ -399,7 +399,7 @@ final class RecordingControlBar: NSPanel {
         orderOut(nil)
     }
 
-    isolated deinit {
+    deinit {
         // display link 由视图 / run loop 持有；此处兜底失效，避免退出路径上残留 vsync 回调
         morphDisplayLink?.invalidate()
     }

@@ -358,7 +358,10 @@ final class ToolbarPanel: NSPanel {
                 let button = TBToolButton(tool: tool)
                 button.target = self
                 button.action = #selector(toolTapped(_:))
-                button.onHover = { [weak self] inside in self?.handleHover(inside, button: button, text: tool.tipText) }
+                button.onHover = { [weak self, weak button] inside in
+                    guard let self, let button else { return }
+                    self.handleHover(inside, button: button, text: tool.tipText)
+                }
                 toolButtons[tool] = button
                 stack.addArrangedSubview(button)
             }
@@ -371,14 +374,20 @@ final class ToolbarPanel: NSPanel {
         undoButton.target = self
         undoButton.action = #selector(actionTapped(_:))
         undoButton.tag = 100
-        undoButton.onHover = { [weak self] inside in self?.handleHover(inside, button: self?.undoButton, text: "撤销 \(Self.hotkeyTip("undo"))") }
+        undoButton.onHover = { [weak self] inside in
+            guard let self, let button = self.undoButton else { return }
+            self.handleHover(inside, button: button, text: "撤销 \(Self.hotkeyTip("undo"))")
+        }
         stack.addArrangedSubview(undoButton)
 
         redoButton = TBIconButton(icon: .redo, fallback: "↪︎")
         redoButton.target = self
         redoButton.action = #selector(actionTapped(_:))
         redoButton.tag = 101
-        redoButton.onHover = { [weak self] inside in self?.handleHover(inside, button: self?.redoButton, text: "重做 \(Self.hotkeyTip("redo"))") }
+        redoButton.onHover = { [weak self] inside in
+            guard let self, let button = self.redoButton else { return }
+            self.handleHover(inside, button: button, text: "重做 \(Self.hotkeyTip("redo"))")
+        }
         stack.addArrangedSubview(redoButton)
 
         stack.addArrangedSubview(makeSeparator())
@@ -388,7 +397,10 @@ final class ToolbarPanel: NSPanel {
         scrollBtn.tag = 206
         scrollBtn.target = self
         scrollBtn.action = #selector(actionTapped(_:))
-        scrollBtn.onHover = { [weak self] inside in self?.handleHover(inside, button: scrollBtn, text: "滚动截图 \(Self.hotkeyTip("scroll"))") }
+        scrollBtn.onHover = { [weak self, weak scrollBtn] inside in
+            guard let self, let scrollBtn else { return }
+            self.handleHover(inside, button: scrollBtn, text: "滚动截图 \(Self.hotkeyTip("scroll"))")
+        }
         scrollButton = scrollBtn
         stack.addArrangedSubview(scrollBtn)
 
@@ -396,7 +408,10 @@ final class ToolbarPanel: NSPanel {
         recordBtn.tag = 209
         recordBtn.target = self
         recordBtn.action = #selector(actionTapped(_:))
-        recordBtn.onHover = { [weak self] inside in self?.handleHover(inside, button: recordBtn, text: "录制视频 \(Self.hotkeyTip("record"))") }
+        recordBtn.onHover = { [weak self, weak recordBtn] inside in
+            guard let self, let recordBtn else { return }
+            self.handleHover(inside, button: recordBtn, text: "录制视频 \(Self.hotkeyTip("record"))")
+        }
         recordButton = recordBtn
         stack.addArrangedSubview(recordBtn)
 
@@ -405,7 +420,10 @@ final class ToolbarPanel: NSPanel {
         pin.tag = 205
         pin.target = self
         pin.action = #selector(actionTapped(_:))
-        pin.onHover = { [weak self] inside in self?.handleHover(inside, button: pin, text: "贴图 \(Self.hotkeyTip("pin"))") }
+        pin.onHover = { [weak self, weak pin] inside in
+            guard let self, let pin else { return }
+            self.handleHover(inside, button: pin, text: "贴图 \(Self.hotkeyTip("pin"))")
+        }
         stack.addArrangedSubview(pin)
 
         let more = TBIconButton(icon: .more, fallback: "…")
@@ -413,7 +431,10 @@ final class ToolbarPanel: NSPanel {
         more.usesSelfSelectedBackdrop = true
         more.target = self
         more.action = #selector(actionTapped(_:))
-        more.onHover = { [weak self] inside in self?.handleHover(inside, button: more, text: "更多操作") }
+        more.onHover = { [weak self, weak more] inside in
+            guard let self, let more else { return }
+            self.handleHover(inside, button: more, text: "更多操作")
+        }
         moreButton = more
         stack.addArrangedSubview(more)
 
@@ -442,21 +463,30 @@ final class ToolbarPanel: NSPanel {
         copy.tag = 201
         copy.target = self
         copy.action = #selector(actionTapped(_:))
-        copy.onHover = { [weak self] inside in self?.handleHover(inside, button: copy, text: "复制并完成 \(Self.hotkeyTip("done"))") }
+        copy.onHover = { [weak self, weak copy] inside in
+            guard let self, let copy else { return }
+            self.handleHover(inside, button: copy, text: "复制并完成 \(Self.hotkeyTip("done"))")
+        }
         stack.addArrangedSubview(copy)
 
         let save = TBIconButton(icon: .save, fallback: "存")
         save.tag = 202
         save.target = self
         save.action = #selector(actionTapped(_:))
-        save.onHover = { [weak self] inside in self?.handleHover(inside, button: save, text: "保存 \(Self.hotkeyTip("save"))") }
+        save.onHover = { [weak self, weak save] inside in
+            guard let self, let save else { return }
+            self.handleHover(inside, button: save, text: "保存 \(Self.hotkeyTip("save"))")
+        }
         stack.addArrangedSubview(save)
 
         let close = TBIconButton(icon: .cancel, fallback: "×")
         close.tag = 203
         close.target = self
         close.action = #selector(actionTapped(_:))
-        close.onHover = { [weak self] inside in self?.handleHover(inside, button: close, text: "取消 \(Self.hotkeyTip("cancel"))") }
+        close.onHover = { [weak self, weak close] inside in
+            guard let self, let close else { return }
+            self.handleHover(inside, button: close, text: "取消 \(Self.hotkeyTip("cancel"))")
+        }
         stack.addArrangedSubview(close)
 
         contentView = outer
@@ -576,6 +606,38 @@ final class ToolbarPanel: NSPanel {
         smartMorePanel?.hide(immediate: true)
         plannedBarFrameGlobal = nil
         super.orderOut(sender)
+    }
+
+    override func close() {
+        resetCanvasDrawingInteractionState()
+        anchorSelectionGlobal = nil
+        selectedAnnotationGlobalRect = nil
+        plannedBarFrameGlobal = nil
+        dismissEpoch += 1
+        teardownChildPanels()
+        super.close()
+    }
+
+    private func teardownChildPanels() {
+        if let tip = tooltip {
+            tip.close()
+            tooltip = nil
+        }
+        if let pill = smartAttributePill {
+            pill.hide(immediate: true)
+            pill.close()
+            smartAttributePill = nil
+        }
+        if let pill = smartBackdropPill {
+            pill.hide(immediate: true)
+            pill.close()
+            smartBackdropPill = nil
+        }
+        if let more = smartMorePanel {
+            more.hide(immediate: true)
+            more.close()
+            smartMorePanel = nil
+        }
     }
 
     /// 键盘快捷键（H）高频切换显隐：零延迟直切，不做位移弹跳（Emil Animation Standards）
@@ -878,6 +940,8 @@ final class ToolbarPanel: NSPanel {
             return String(format: "模糊 %.0f pt", CGRenderer.blurRadius(for: width))
         case .pixelate:
             return "马赛克 \(CGRenderer.mosaicBlockSize(for: width)) px"
+        case .solid:
+            return "纯色遮挡"
         }
     }
 
@@ -2578,6 +2642,15 @@ private final class ToolbarTooltipWindow: NSPanel {
             self.alphaValue = 1
         })
     }
+
+    override func close() {
+        work?.cancel()
+        work = nil
+        hideEpoch += 1
+        orderOut(nil)
+        alphaValue = 1
+        super.close()
+    }
 }
 
 // MARK: - 工具 → SF Symbol / 提示文案
@@ -2990,21 +3063,22 @@ private final class SmartToolAttributePillPanel: NSPanel {
         colorSeparator.heightAnchor.constraint(equalToConstant: 16).isActive = true
         contentStack.addArrangedSubview(colorSeparator)
 
-        // 2.5) 马赛克「像素 | 模糊」二态胶囊（紧贴强度滑杆左侧）
+        // 2.5) 马赛克「像素 | 模糊 | 纯色」三态胶囊（紧贴强度滑杆左侧）
         redactStyleGroup.orientation = .horizontal
         redactStyleGroup.alignment = .centerY
         redactStyleGroup.spacing = 2
-        let redactStyles: [(style: AnnotationModel.RedactStyle, title: String)] = [
-            (.pixelate, "像素"),
-            (.blur, "模糊"),
+        let redactStyles: [(style: AnnotationModel.RedactStyle, title: String, tag: Int, tip: String)] = [
+            (.pixelate, "像素", 0, "像素马赛克：方块平均遮挡"),
+            (.blur, "模糊", 1, "高斯模糊：柔和遮挡敏感区域"),
+            (.solid, "纯色", 2, "纯色遮挡：彻底覆盖敏感文字，防像素反推"),
         ]
         for item in redactStyles {
             let btn = BackdropOptionPillButton(title: item.title, symbolName: nil, monospacedDigits: false)
             btn.target = self
             btn.action = #selector(redactStyleTapped(_:))
-            btn.tag = item.style == .pixelate ? 0 : 1
+            btn.tag = item.tag
             btn.onHover = { [weak self, weak btn] inside in
-                self?.onHoverTip(inside ? btn : nil, inside ? "打码风格：\(item.title)" : nil)
+                self?.onHoverTip(inside ? btn : nil, inside ? item.tip : nil)
             }
             redactStyleButtons[item.style] = btn
             redactStyleGroup.addArrangedSubview(btn)
@@ -3162,7 +3236,8 @@ private final class SmartToolAttributePillPanel: NSPanel {
         // 样式模式（选中已有标注）：按选中标注自身类型自适应露出的控件；
         // 选中的是文字 / 马赛克 / 聚光灯时改为呈献对应专属选项
         let showColors = !spotlightContext && !mosaicContext && (styleMode || tool != .none)
-        let showStroke = !spotlightContext && !textContext
+        let hideStrokeForSolidMosaic = mosaicContext && redactStyle == .solid
+        let showStroke = !spotlightContext && !textContext && !hideStrokeForSolidMosaic
             && (styleMode || (tool == .arrow || tool == .rect || tool == .ellipse
                               || tool == .highlight || tool == .sequence || tool == .mosaic))
         let showFontSize = textContext || (!styleMode && tool == .text)
@@ -3179,7 +3254,7 @@ private final class SmartToolAttributePillPanel: NSPanel {
         colorSeparator.isHidden = !(showColors && (showStroke || showFontSize || showRedactStyle))
         redactSeparator.isHidden = !(showStroke && showRedact)
         redactStyleGroup.isHidden = !showRedactStyle
-        redactStyleSeparator.isHidden = !showRedactStyle
+        redactStyleSeparator.isHidden = !(showRedactStyle && (showStroke || showRedact))
         spotlightCornerGroup.isHidden = !showSpotlightOptions
         spotlightSeparator.isHidden = !showSpotlightOptions
         dimSlider.isHidden = !showSpotlightOptions
@@ -3220,6 +3295,8 @@ private final class SmartToolAttributePillPanel: NSPanel {
             return String(format: "模糊 %.0f pt", CGRenderer.blurRadius(for: currentStrokeValue))
         case .pixelate:
             return "马赛克 \(CGRenderer.mosaicBlockSize(for: currentStrokeValue)) px"
+        case .solid:
+            return "纯色遮挡"
         }
     }
 
@@ -3444,7 +3521,12 @@ private final class SmartToolAttributePillPanel: NSPanel {
     }
 
     @objc private func redactStyleTapped(_ sender: NSButton) {
-        let style: AnnotationModel.RedactStyle = sender.tag == 1 ? .blur : .pixelate
+        let style: AnnotationModel.RedactStyle
+        switch sender.tag {
+        case 1: style = .blur
+        case 2: style = .solid
+        default: style = .pixelate
+        }
         onRedactStyleSelect(style)
     }
 
@@ -4288,8 +4370,8 @@ private final class SmartMoreMenuPanel: NSPanel {
     private let hideRow: MoreMenuItemRowButton
 
     private weak var triggerButton: NSView?
-    private var localEventMonitor: Any?
-    private var resignActiveObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var localEventMonitor: Any?
+    nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
     private var lastAnchorGlobalX: CGFloat = 0
     private var hideToken = 0
     private var isShown = false
@@ -4609,8 +4691,13 @@ private final class SmartMoreMenuPanel: NSPanel {
         }
     }
 
-    isolated deinit {
-        removeDismissMonitor()
+    deinit {
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+        }
+        if let resignActiveObserver {
+            NotificationCenter.default.removeObserver(resignActiveObserver)
+        }
     }
 
     @objc private func backdropTapped() {

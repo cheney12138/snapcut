@@ -1,21 +1,6 @@
 import CoreGraphics
 import Foundation
 
-/// `AppSettings.swift` 引用了 `EditorSession.Tool`，这里提供最小等价枚举以直接编译真实 Core 领域文件。
-enum EditorSession {
-    enum Tool: Int, CaseIterable {
-        case none = 0
-        case arrow = 1
-        case rect = 2
-        case text = 3
-        case mosaic = 4
-        case sequence = 5
-        case highlight = 6
-        case ellipse = 7
-        case spotlight = 8
-    }
-}
-
 /// 导出策略、取色历史栈与设置导入导出纯 Core 验证入口。
 /// 由 `scripts/test-export-and-settings.sh` 在 Release (-O) + Debug (-Onone) 双口径下以 Swift 6 编译运行。
 @main
@@ -246,6 +231,7 @@ struct TestExportAndSettingsMain {
         try expectEqual(decoded.imageExportOptions, ImageExportOptions(format: .png, scale: .native, quality: 0.86), "便捷属性一致")
         try expectEqual(decoded.textClipboardEnabled, false, "缺失 textClipboardEnabled 回落 false")
         try expectEqual(decoded.aiWorkflowConfig, .default, "缺失 aiWorkflowConfig 回落 .default")
+        try expectEqual(decoded.aiSendRedactionGuard, .off, "缺失 aiSendRedactionGuard 回落 .off")
         try expectEqual(decoded.editorHotkey(for: "sendToAI"), "cmd+return", "缺失 sendToAI 热键自动补齐 cmd+return")
     }
 
@@ -263,9 +249,11 @@ struct TestExportAndSettingsMain {
         custom.redactionConfig = RedactionRuleConfig(
             enabledBuiltInKinds: [.email, .apiKey],
             customKeywords: ["InternalSecret"],
+            customFieldNames: ["order_id"],
             customRegexPatterns: [#"EMP-\d{4,6}"#],
             whitelistKeywords: ["dev@example.com"]
         )
+        custom.aiSendRedactionGuard = .warn
 
         let exportedData = try AppSettingsTransfer.exportJSON(custom, exportedAt: Date(timeIntervalSince1970: 1_797_000_000))
         let imported = try AppSettingsTransfer.importJSON(exportedData)

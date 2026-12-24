@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Log.installSink { LocalTraceLogSink.shared.append($0) }
         let currentPID = ProcessInfo.processInfo.processIdentifier
         if let bundleID = Bundle.main.bundleIdentifier {
             let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
@@ -76,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         Log.event(.app, "app.exit")
         coordinator?.teardown()
+        LocalTraceLogSink.shared.flushSync()
     }
 }
 

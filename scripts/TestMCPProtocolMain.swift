@@ -164,7 +164,7 @@ struct TestMCPProtocolMain {
         try expectOptionalEqual(obj["protocolVersion"]?.stringValue, "2025-03-26", "negotiated protocolVersion")
         let serverInfo = try unwrap(obj["serverInfo"]?.objectValue, "serverInfo")
         try expectOptionalEqual(serverInfo["name"]?.stringValue, "snapcut-mcp", "serverInfo.name")
-        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.4", "serverInfo.version")
+        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.4.1", "serverInfo.version")
         try expectTrue(obj["capabilities"]?.objectValue?["tools"] != nil, "capabilities.tools 存在")
 
         let instructions = try unwrap(obj["instructions"]?.stringValue, "initialize.instructions")
@@ -292,6 +292,10 @@ struct TestMCPProtocolMain {
         try expectTrue(
             includeAnnotationsDesc.localizedCaseInsensitiveContains("clean unannotated base image"),
             "get_capture_image.include_annotations 应说明 false 时返回 clean unannotated base image"
+        )
+        try expectTrue(
+            includeAnnotationsDesc.localizedCaseInsensitiveContains("mosaic redaction"),
+            "get_capture_image.include_annotations 应说明含马赛克脱敏时强制返回已脱敏成品图"
         )
 
         // 图文混排结果结构校验

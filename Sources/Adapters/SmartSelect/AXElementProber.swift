@@ -41,11 +41,12 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     }
 
     /// 点下命中窗口（CG 全局坐标判定，AppKit 坐标由调用方换算）
-    private struct TargetWindow {
+    private struct TargetWindow: Sendable {
         let ownerPID: pid_t
         let ownerName: String
         let title: String
         let windowID: CGWindowID
+        let bounds: CGRect
     }
 
     /// 一轮 hit-test + 父链分类的结果（重试时与首轮对比取更优者）
@@ -65,6 +66,8 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     /// 是否处于一次智能框选会话（beginSession ... endSession）
     private var sessionActive = false
     private var activatedPIDs: [pid_t: ActivationLease] = [:]
+    /// 会话级窗口列表缓存（截屏期间画面冻结，避免每次悬停探测都同步调用 CGWindowListCopyWindowInfo）
+    private var cachedWindows: [TargetWindow]?
 
     /// 父链最大回溯层数（防病态 AX 树卡死）
     ///
@@ -88,6 +91,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
                 sessionActive = true
                 activatedPIDs.removeAll()
             }
+            cachedWindows = nil
             probeGeneration &+= 1
         }
     }
@@ -96,6 +100,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
         let leases: [ActivationLease] = lock.withLock {
             probeGeneration &+= 1
             sessionActive = false
+            cachedWindows = nil
             let snapshot = activatedPIDs.values.filter { $0.attributeName != nil }
             activatedPIDs.removeAll()
             return snapshot
@@ -152,7 +157,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
 
         // 1) 点 → CG 坐标（Y 下），穿透自身全屏遮罩找真目标窗口
         let cgPoint = CGPoint(x: point.x, y: mainScreenHeight - point.y)
-        guard let target = Self.topWindow(atCGPoint: cgPoint, excludingPID: pid) else {
+        guard let target = topWindow(atCGPoint: cgPoint, excludingPID: pid) else {
             Log.event(.overlay, "smartAX.hit", ["win": "none", "trusted": "\(isAccessibilityTrusted())"])
             return []
         }
@@ -255,6 +260,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
 
         while let element = cursor, chain.count < Self.maxAncestorDepth {
             guard isCurrent(generation) else { return nil }
+            AXUIElementSetMessagingTimeout(element, Self.messagingTimeout)
 
             let role = Self.stringAttribute(element, kAXRoleAttribute) ?? ""
             if role == "AXApplication" { break }
@@ -357,11 +363,18 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
         )
     }
 
-    /// 分段 sleep，前后都验代（用户移开鼠标就不该再等这 120ms）
+    /// 分段 sleep（15ms 切片）并逐片验代，用户移开鼠标立即中止等待
     private func sleepCheckingGeneration(_ seconds: TimeInterval, _ generation: UInt64) -> Bool {
-        guard isCurrent(generation) else { return false }
-        Thread.sleep(forTimeInterval: seconds)
-        return isCurrent(generation)
+        let slice: TimeInterval = 0.015
+        let deadline = ContinuousClock.now + .nanoseconds(Int64((seconds * 1_000_000_000).rounded()))
+        while true {
+            guard isCurrent(generation) else { return false }
+            let now = ContinuousClock.now
+            if now >= deadline { return true }
+            let (secs, attos) = (deadline - now).components
+            let remaining = Double(secs) + Double(attos) / 1e18
+            Thread.sleep(forTimeInterval: min(slice, max(0, remaining)))
+        }
     }
 
     // MARK: - 代际（过期保护）
@@ -428,10 +441,12 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     ///
     /// 旧实现靠 Chromium bundleID 白名单，白名单漏掉任何一个 Electron 壳
     /// （比如 Antigravity）就根本不会写开关，网页表格的 `AXCell`/`AXRow` 永远拿不到。
-    /// 现在反过来：只**排除**几个纯系统壳，其余全部试 `AXManualAccessibility`。
-    /// 代价极低：原生 AppKit App 对这种不存在的属性会 `1ms` 内返回不支持错误码，零副作用。
+    /// 现在排除 `com.apple.*` 原生系统与应用（它们自带完整原生 AX 树，无需 `AXManualAccessibility`）
+    /// 及系统壳，其余第三方壳（Electron/Chromium/Firefox/Tauri 等）全部懒激活。
     private static func activationAttribute(forBundleID bundleID: String) -> String? {
-        if skipActivationBundleIDs.contains(bundleID) { return nil }
+        if bundleID.hasPrefix("com.apple.") || skipActivationBundleIDs.contains(bundleID) {
+            return nil
+        }
         // Gecko 系只认这个开关（Firefox / Nightly / 各类 Mozilla 壳）
         if bundleID.contains("firefox") || bundleID.contains("mozilla") {
             return "AXEnhancedUserInterface"
@@ -589,29 +604,50 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
 
     // MARK: - 窗口穿透
 
-    /// 取点下最顶层的普通窗口（排除自身遮罩：layer 0 + 非本进程 + 有透明度 + 够大）
-    private static func topWindow(atCGPoint cgPoint: CGPoint, excludingPID pid: Int32) -> TargetWindow? {
+    /// 取点下最顶层的普通窗口（会话内复用快照，排除自身遮罩：layer 0 + 非本进程 + 有透明度 + 够大）
+    private func topWindow(atCGPoint cgPoint: CGPoint, excludingPID pid: Int32) -> TargetWindow? {
+        let (inSession, existing) = lock.withLock { (sessionActive, cachedWindows) }
+        let windows: [TargetWindow]
+        if inSession, let existing {
+            windows = existing
+        } else {
+            let fetched = Self.fetchOnScreenWindows()
+            if inSession {
+                lock.withLock {
+                    if sessionActive {
+                        cachedWindows = fetched
+                    }
+                }
+            }
+            windows = fetched
+        }
+        return windows.first { $0.ownerPID != pid && $0.bounds.contains(cgPoint) }
+    }
+
+    private static func fetchOnScreenWindows() -> [TargetWindow] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
-            return nil
+            return []
         }
+        var windows: [TargetWindow] = []
+        windows.reserveCapacity(list.count)
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0 else { continue }
-            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t, ownerPID != pid else { continue }
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? pid_t else { continue }
             guard let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let cgRect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
             let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
             guard alpha > 0.05 else { continue }
             guard cgRect.width >= 40, cgRect.height >= 40 else { continue }
-            guard cgRect.contains(cgPoint) else { continue }
-            return TargetWindow(
+            windows.append(TargetWindow(
                 ownerPID: ownerPID,
                 ownerName: info[kCGWindowOwnerName as String] as? String ?? "",
                 title: info[kCGWindowName as String] as? String ?? "",
-                windowID: info[kCGWindowNumber as String] as? CGWindowID ?? 0
-            )
+                windowID: info[kCGWindowNumber as String] as? CGWindowID ?? 0,
+                bounds: cgRect
+            ))
         }
-        return nil
+        return windows
     }
 
     // MARK: - AX 属性读取（全部在 AX 队列上同步调用）
@@ -634,7 +670,9 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
-        return unsafeDowncast(raw, to: AXUIElement.self)
+        let child = unsafeDowncast(raw, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(child, Self.messagingTimeout)
+        return child
     }
 
     private static func pointAttribute(_ element: AXUIElement, _ attribute: String) -> CGPoint? {

@@ -1,6 +1,39 @@
 import CoreGraphics
 import Foundation
 
+/// 编辑器标注工具类型（Pure Core 领域枚举；`EditorSession.Tool` 为其类型别名）。
+///
+/// case 声明序 = 工具栏按钮序（`allCases` 建按钮）：
+/// 「箭头 矩形 椭圆 文字 马赛克 序号 高亮 聚光灯」。
+/// rawValue 保持历史原值不动，保障持久化 `toolbarOrder` 与快捷键映射 100% 兼容。
+public enum EditorToolKind: Int, CaseIterable, Sendable, Equatable, Hashable, Codable {
+    case none = 0
+    case arrow = 1
+    case rect = 2
+    /// 椭圆/圆（圆心起拖）
+    case ellipse = 7
+    case text = 3
+    case mosaic = 4
+    case sequence = 5
+    case highlight = 6
+    /// 聚光灯（压暗高亮）
+    case spotlight = 8
+
+    public var label: String {
+        switch self {
+        case .none: return "移动"
+        case .arrow: return "箭头"
+        case .ellipse: return "椭圆"
+        case .rect: return "矩形"
+        case .text: return "文字"
+        case .mosaic: return "马赛克"
+        case .sequence: return "序号"
+        case .highlight: return "高亮"
+        case .spotlight: return "聚光灯"
+        }
+    }
+}
+
 /// 标注模型（docs/03 §6：AnnotationModel 纯数据，Codable）
 ///
 /// 唯一真相源原则：Annotation 只存几何+样式，绘制只发生在 CGRenderer 一处；
@@ -28,6 +61,8 @@ public struct AnnotationModel: Equatable, Codable, Sendable {
         case pixelate
         /// Apple 风格高斯模糊打码（CIGaussianBlur 局部裁切，零黑边）
         case blur
+        /// 实心遮盖（不透明深炭黑圆角矩形，彻底抹除底层像素）
+        case solid
     }
 
     /// 聚光灯洞口形态（仅 `.spotlight` 使用）

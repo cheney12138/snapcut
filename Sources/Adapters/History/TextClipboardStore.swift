@@ -20,7 +20,7 @@ private enum TextClipboardPaths {
 @MainActor
 final class TextClipboardStore {
     static let shared = TextClipboardStore()
-    static let didChangeNotification = Notification.Name("app.snapcut.textClipboardDidChange")
+    static let didChangeNotification = AppNotificationName.textClipboardDidChange
 
     var isEnabled: Bool = true
     var maxItems: Int = 100 {

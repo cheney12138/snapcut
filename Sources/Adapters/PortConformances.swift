@@ -145,7 +145,8 @@ extension Dependencies {
             smartVisionDetector: VisionSmartDetector(),
             videoPostProcessor: VideoPostProcessor(),
             aiOptimizer: AIImageOptimizer(),
-            agentDeliverer: AgentDeliveryAdapter(tracker: AgentHostTracker.shared)
+            agentDeliverer: AgentDeliveryAdapter(tracker: AgentHostTracker.shared),
+            diagnostics: LocalTraceLogSink.shared
         )
     }
 }

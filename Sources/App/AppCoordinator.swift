@@ -709,6 +709,9 @@ final class AppCoordinator {
         if HistorySpotlightPanel.shared.isVisible {
             HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
         }
+        if TrayPopoverController.shared.isPresentedOrClosing {
+            TrayPopoverController.shared.dismiss(animated: false, reason: "beginRecording")
+        }
         guard ensureCaptureReadiness() else { return }
         state = .overlay
         if overlayController == nil {
@@ -1294,6 +1297,9 @@ final class AppCoordinator {
             Log.event(.history, "history.spotlight.ignored", ["state": state.rawValue])
             return
         }
+        if TrayPopoverController.shared.isPresentedOrClosing {
+            TrayPopoverController.shared.dismiss(animated: false, reason: "historySpotlight")
+        }
         HistorySpotlightPanel.shared.show(
             callbacks: makeHistorySpotlightCallbacks(),
             initialTab: .visual
@@ -1318,6 +1324,9 @@ final class AppCoordinator {
             Log.event(.clipboard, "text_clipboard.spotlight.ignored", ["state": state.rawValue])
             return
         }
+        if TrayPopoverController.shared.isPresentedOrClosing {
+            TrayPopoverController.shared.dismiss(animated: false, reason: "textClipboardSpotlight")
+        }
         HistorySpotlightPanel.shared.show(
             callbacks: makeHistorySpotlightCallbacks(),
             initialTab: .text
@@ -1327,6 +1336,9 @@ final class AppCoordinator {
     /// 直达「录屏 / GIF 历史」筛选视图（托盘快捷菜单 / ⌥⌘H / 设置面板共用）
     func openRecordingsHistory() {
         if HistorySpotlightPanel.shared.isVisible {
+            if TrayPopoverController.shared.isPresentedOrClosing {
+                TrayPopoverController.shared.dismiss(animated: false, reason: "recordingsHistory")
+            }
             if HistorySpotlightPanel.shared.currentTab != .visual {
                 HistorySpotlightPanel.shared.switchTab(to: .visual)
             }
@@ -1336,6 +1348,9 @@ final class AppCoordinator {
         guard state == .idle else {
             Log.event(.history, "history.spotlight.ignored", ["state": state.rawValue])
             return
+        }
+        if TrayPopoverController.shared.isPresentedOrClosing {
+            TrayPopoverController.shared.dismiss(animated: false, reason: "recordingsHistory")
         }
         HistorySpotlightPanel.shared.show(
             callbacks: makeHistorySpotlightCallbacks(),
@@ -2317,7 +2332,7 @@ final class AppCoordinator {
                 let host = outcome.targetHostName ?? "Agent"
                 let kindLabel = outcome.targetMode == .tuiFilePath ? "路径" : "图片"
                 CaptureToast.show(
-                    message: "已切回 \(host)，但光标不在输入框 · \(kindLabel)已放剪贴板，点输入框按 ⌘V",
+                    message: "已切回 \(host)，当前页未定位到输入框 · \(kindLabel)已放剪贴板，点输入框按 ⌘V",
                     status: .warn
                 )
             case .copiedAndActivated:
@@ -2667,6 +2682,9 @@ final class AppCoordinator {
 
         if HistorySpotlightPanel.shared.isVisible {
             HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
+        }
+        if TrayPopoverController.shared.isPresentedOrClosing {
+            TrayPopoverController.shared.dismiss(animated: false, reason: "mcpCapture")
         }
 
         if overlayController == nil {
@@ -3280,6 +3298,9 @@ final class AppCoordinator {
         }
         if HistorySpotlightPanel.shared.isVisible {
             HistorySpotlightPanel.shared.dismissWithoutRestoringFocus()
+        }
+        if TrayPopoverController.shared.isPresentedOrClosing {
+            TrayPopoverController.shared.dismiss(animated: false, reason: "delayedCapture")
         }
         state = .countdown
         CountdownHUD.start(seconds: seconds) { [weak self] in

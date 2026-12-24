@@ -581,6 +581,7 @@ enum CGRenderer {
     private enum RedactOp {
         case pixelate(rect: CGRect, blockSize: Int)
         case blur(rect: CGRect, radius: CGFloat)
+        case solid(rect: CGRect, cornerRadius: CGFloat)
     }
 
     /// 块大小映射：strokeWidth 1→8px 2→16px 3→24px（预览/导出共用）
@@ -617,9 +618,13 @@ enum CGRenderer {
             ).integral
             switch annotation.redactStyle {
             case .pixelate:
-                ops.append(.pixelate(rect: pxRect, blockSize: mosaicBlockSize(for: annotation.strokeWidth)))
+                let blockSize = max(10, min(36, annotation.strokeWidth * 3.2)) * max(1, scale)
+                ops.append(.pixelate(rect: pxRect, blockSize: Int(blockSize.rounded())))
             case .blur:
                 ops.append(.blur(rect: pxRect, radius: blurRadius(for: annotation.strokeWidth) * max(1, scale)))
+            case .solid:
+                let radius = min(4 * max(1, scale), min(pxRect.width, pxRect.height) * 0.25)
+                ops.append(.solid(rect: pxRect, cornerRadius: radius))
             }
         }
         return applyRedactOps(ops, to: base)
@@ -660,6 +665,10 @@ enum CGRenderer {
             case .blur(let rect, let radius):
                 guard radius > 0.5, let pxRect = clampedRect(rect, width: width, height: height) else { continue }
                 clamped.append(.blur(rect: pxRect, radius: radius))
+            case .solid(let rect, let cornerRadius):
+                guard let pxRect = clampedRect(rect, width: width, height: height) else { continue }
+                let clampedRadius = min(max(0, cornerRadius), min(pxRect.width, pxRect.height) * 0.25)
+                clamped.append(.solid(rect: pxRect, cornerRadius: clampedRadius))
             }
         }
         guard !clamped.isEmpty,
@@ -698,6 +707,20 @@ enum CGRenderer {
                     width: pxRect.width,
                     height: pxRect.height
                 ))
+
+            case .solid(let pxRect, let cornerRadius):
+                let drawRect = CGRect(
+                    x: pxRect.minX,
+                    y: imageHeight - pxRect.maxY,
+                    width: pxRect.width,
+                    height: pxRect.height
+                )
+                let path = CGPath(roundedRect: drawRect, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+                ctx.saveGState()
+                ctx.setFillColor(CGColor(gray: 0.08, alpha: 1.0))
+                ctx.addPath(path)
+                ctx.fillPath()
+                ctx.restoreGState()
             }
         }
         return ctx.makeImage() ?? image

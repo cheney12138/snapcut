@@ -15,6 +15,7 @@ struct TestAIWorkflowCoreMain {
             try test6AIWorkflowSettingsCodableAndSanitization()
             try test7AIExportPolicyTallImageSlicing()
             try test8AIExportPolicySingleImageDelivery()
+            try test9AgentChatInputSelector()
             print("[TestAIWorkflowCore] ALL PASS ✅")
         } catch {
             print("[TestAIWorkflowCore] FAILED ❌: \(error)")
@@ -590,6 +591,113 @@ struct TestAIWorkflowCoreMain {
             AgentHostRegistry.isEnabledAgentHost(bundleIdentifier: nil, rules: hostRules),
             false,
             "nil bundleIdentifier 返回 false"
+        )
+    }
+
+    // MARK: - 场景 9：AgentChatInputSelector 聊天输入框候选评分与防误选
+
+    static func test9AgentChatInputSelector() throws {
+        print("[TestAIWorkflowCore] 场景9: AgentChatInputSelector 聊天输入框评分与排除")
+
+        let win = CGRect(x: 0, y: 0, width: 1920, height: 1050)
+
+        // 1. Antigravity 真实形态：顶部搜索框 + 底部 Message input
+        let agyCandidates = [
+            AgentChatInputCandidate(
+                role: "AXTextField",
+                subrole: "AXSearchField",
+                label: "Search conversations",
+                frame: CGRect(x: 24, y: 60, width: 240, height: 32)
+            ),
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "Message input",
+                frame: CGRect(x: 711, y: 979, width: 758, height: 40)
+            ),
+        ]
+        try expectOptionalEqual(
+            AgentChatInputSelector.selectBestIndex(in: agyCandidates, windowFrame: win),
+            1,
+            "Antigravity：排除顶部搜索框并选中底部 Message input"
+        )
+
+        // 2. Cursor / VS Code 形态：大块代码编辑区 + 右下角对话输入区
+        let ideCandidates = [
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "Editor content",
+                frame: CGRect(x: 260, y: 80, width: 1000, height: 780)
+            ),
+            AgentChatInputCandidate(
+                role: "AXTextField",
+                subrole: "",
+                label: "Find in files",
+                frame: CGRect(x: 300, y: 90, width: 320, height: 28)
+            ),
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "Ask anything",
+                frame: CGRect(x: 1320, y: 920, width: 540, height: 72)
+            ),
+        ]
+        try expectOptionalEqual(
+            AgentChatInputSelector.selectBestIndex(in: ideCandidates, windowFrame: win),
+            2,
+            "IDE：排除代码编辑器与查找框，精准选中右下角聊天输入框"
+        )
+
+        // 3. 设置页/无对话输入框页面：仅含搜索框或禁用/超小控件 → 返回 nil，不误聚焦
+        let settingsOnly = [
+            AgentChatInputCandidate(
+                role: "AXTextField",
+                subrole: "",
+                label: "Search settings",
+                frame: CGRect(x: 20, y: 40, width: 220, height: 28)
+            ),
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "Message input",
+                frame: CGRect(x: 700, y: 960, width: 600, height: 44),
+                isEnabled: false
+            ),
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "Message input",
+                frame: CGRect(x: 700, y: 960, width: 600, height: 44),
+                isFocusSettable: false,
+                supportsPress: false
+            ),
+        ]
+        try expectOptionalEqual(
+            AgentChatInputSelector.selectBestIndex(in: settingsOnly, windowFrame: win),
+            nil,
+            "设置页无可用对话输入框时返回 nil"
+        )
+
+        // 4. 无语义标签的原生 App 底部多行输入框 + 顶部大块未标注文档区
+        let nativeCandidates = [
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "",
+                frame: CGRect(x: 200, y: 80, width: 1200, height: 700)
+            ),
+            AgentChatInputCandidate(
+                role: "AXTextArea",
+                subrole: "",
+                label: "",
+                frame: CGRect(x: 320, y: 940, width: 900, height: 56)
+            ),
+        ]
+        try expectOptionalEqual(
+            AgentChatInputSelector.selectBestIndex(in: nativeCandidates, windowFrame: win),
+            1,
+            "无标签原生窗口：排除超 55% 窗高大框并选中底部对话输入栏"
         )
     }
 

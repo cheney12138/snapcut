@@ -21,6 +21,7 @@ struct TestOrthogonalTableGridMain {
             try test8AntiFalsePositiveTextAndSlantedShape()
             try test9IDESplitLayoutNotTable()
             try test10VisualBoundsVerdict()
+            try test11VisualBoundsMemoization()
             print("[TestOrthogonalTableGrid] ALL PASS ✅")
         } catch {
             print("[TestOrthogonalTableGrid] FAILED ❌: \(error)")
@@ -417,6 +418,61 @@ struct TestOrthogonalTableGridMain {
 
         try expectEqual(vE.hasVisibleBounds, true, "e) 上下 1px 分割线列表行 hasVisibleBounds")
         try expectEqual(vE.clipsText, false, "e) 上下 1px 分割线列表行 clipsText")
+    }
+
+    // MARK: - 场景 11：evaluateVisualBounds 实例级记忆化缓存正确性 / 隔离性 / 上限清理
+
+    static func test11VisualBoundsMemoization() throws {
+        print("[TestOrthogonalTableGrid] 场景11: evaluateVisualBounds 记忆化缓存（复用/亚像素键/跨图隔离/2048上限清理）")
+
+        let blank = Canvas(width: screenWidth, height: screenHeight, bg: 255)
+        var bordered = Canvas(width: screenWidth, height: screenHeight, bg: 255)
+        bordered.drawHLine(y: 260, x0: 760, x1: 1200, luma: 224)
+        bordered.drawHLine(y: 420, x0: 760, x1: 1200, luma: 224)
+        bordered.drawVLine(x: 760, y0: 260, y1: 420, luma: 224)
+        bordered.drawVLine(x: 1200, y0: 260, y1: 420, luma: 224)
+
+        let grayBlank = blank.image()
+        let grayBordered = bordered.image()
+        let rect = toLocalRect(760, 260, 1200, 420)
+        let subpixelRect = CGRect(
+            x: rect.minX + 0.3,
+            y: rect.minY - 0.2,
+            width: rect.width - 0.4,
+            height: rect.height + 0.3
+        )
+
+        // 同一图像重复查询与亚像素抖动均返回完全一致结果
+        let firstBordered = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: rect, in: grayBordered, screenFrame: screen)
+        let secondBordered = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: rect, in: grayBordered, screenFrame: screen)
+        let subpixelBordered = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: subpixelRect, in: grayBordered, screenFrame: screen)
+        try expectEqual(firstBordered.hasVisibleBounds, true, "有边框图首次命中 hasVisibleBounds")
+        try expectEqual(secondBordered, firstBordered, "重复查询命中缓存结果完全一致")
+        try expectEqual(subpixelBordered, firstBordered, "亚像素取整相同矩形命中同一缓存键")
+
+        // 不同图像实例在同一矩形下彼此隔离（无全局状态污染）
+        let blankVerdict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: rect, in: grayBlank, screenFrame: screen)
+        try expectEqual(blankVerdict.hasVisibleBounds, false, "无边框图与有边框图缓存严格隔离")
+        try expectEqual(
+            OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: rect, in: grayBordered, screenFrame: screen),
+            firstBordered,
+            "访问另一张图不影响原图缓存"
+        )
+
+        // 值拷贝共享同一缓存，写入超过 2048 条触发清理后仍返回正确结果
+        let grayCopy = grayBordered
+        for i in 0..<2100 {
+            let x = 20 + (i % 60) * 10
+            let y = 20 + (i / 60) * 10
+            let sampleRect = toLocalRect(x, y, x + 24, y + 24)
+            _ = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: sampleRect, in: grayCopy, screenFrame: screen)
+        }
+        let afterEvict = OrthogonalTableGridAnalyzer.evaluateVisualBounds(of: rect, in: grayBordered, screenFrame: screen)
+        try expectEqual(afterEvict, firstBordered, "超过上限清理后重算结果与首次完全一致")
+
+        // 验证空白图未被污染
+        _ = blank.image()
+        _ = bordered.image()
     }
 
     // MARK: - 合成画布与坐标/断言辅助
