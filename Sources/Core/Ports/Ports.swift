@@ -70,6 +70,12 @@ public protocol HistoryRecording {
     func saveRecordingTelemetry(_ telemetry: RecordingTelemetryFile, forFileURL url: URL)
     /// 读取录屏遥测 Sidecar 文件（不存在或损坏返回 nil）
     func loadRecordingTelemetry(forFileURL url: URL) -> RecordingTelemetryFile?
+    /// 保存录屏离线语音转写 Sidecar 文件（`<id>.transcript.json`）
+    func saveRecordingTranscript(_ transcript: RecordingTranscriptFile, forFileURL url: URL)
+    /// 读取录屏离线语音转写 Sidecar 文件（不存在或损坏返回 nil）
+    func loadRecordingTranscript(forFileURL url: URL) -> RecordingTranscriptFile?
+    /// 移除某媒体文件关联的旧转写 Sidecar（如原地裁剪覆盖视频后失效旧时间戳）
+    func invalidateRecordingTranscript(forFileURL url: URL)
 }
 
 public extension HistoryRecording {
@@ -84,6 +90,24 @@ public extension HistoryRecording {
     func saveRecordingTelemetry(_ telemetry: RecordingTelemetryFile, forFileURL url: URL) {}
 
     func loadRecordingTelemetry(forFileURL url: URL) -> RecordingTelemetryFile? { nil }
+
+    func saveRecordingTranscript(_ transcript: RecordingTranscriptFile, forFileURL url: URL) {}
+
+    func loadRecordingTranscript(forFileURL url: URL) -> RecordingTranscriptFile? { nil }
+
+    func invalidateRecordingTranscript(forFileURL url: URL) {}
+}
+
+// MARK: - 离线语音转写
+
+/// 本地 100% 离线语音转写端口（macOS 26+ 原生 SpeechTranscriber，macOS 15 优雅降级）
+public protocol SpeechTranscribing: Sendable {
+    /// 对音频或视频文件执行 100% 离线转写；无音轨或不支持时返回带状态标记的结果，绝不弹窗、绝不崩溃
+    func transcribe(
+        mediaURL: URL,
+        preferredLocaleIdentifier: String?,
+        audioSourceLabel: String
+    ) async -> RecordingTranscriptFile?
 }
 
 // MARK: - OCR
@@ -181,6 +205,11 @@ public struct ScreenRecordingRequest: Sendable {
     public let multiDisplayLayout: MultiDisplayRecordingLayout?
     /// 双屏录制时按显示器维度分组的白名单入镜叠加窗口 ID
     public let includedOverlayWindowIDsByDisplay: [CGDirectDisplayID: [CGWindowID]]
+    /// 控制条窗口 ID（可选）。`RecordingControlBar` 外围包含 28pt 透明阴影 padding，
+    /// 无法直接用 `SCWindow.frame` 判定与录屏区域的几何相交；由 UI 按真实视觉玻璃栏边界判定后传入。
+    public let controlBarWindowID: CGWindowID?
+    /// 控制条的真实视觉玻璃栏边界是否与当前录屏区域相交（仅当 `true` 时将 `controlBarWindowID` 加入排除列表）
+    public let controlBarIntersectsRegion: Bool
 
     public var isMultiDisplay: Bool { multiDisplayLayout != nil }
 
@@ -195,7 +224,9 @@ public struct ScreenRecordingRequest: Sendable {
         isTemporaryFile: Bool = false,
         includedOverlayWindowIDs: [CGWindowID] = [],
         multiDisplayLayout: MultiDisplayRecordingLayout? = nil,
-        includedOverlayWindowIDsByDisplay: [CGDirectDisplayID: [CGWindowID]] = [:]
+        includedOverlayWindowIDsByDisplay: [CGDirectDisplayID: [CGWindowID]] = [:],
+        controlBarWindowID: CGWindowID? = nil,
+        controlBarIntersectsRegion: Bool = false
     ) {
         self.regionGlobal = regionGlobal
         self.displayID = displayID
@@ -208,6 +239,8 @@ public struct ScreenRecordingRequest: Sendable {
         self.includedOverlayWindowIDs = includedOverlayWindowIDs
         self.multiDisplayLayout = multiDisplayLayout
         self.includedOverlayWindowIDsByDisplay = includedOverlayWindowIDsByDisplay
+        self.controlBarWindowID = controlBarWindowID
+        self.controlBarIntersectsRegion = controlBarIntersectsRegion
     }
 }
 
@@ -239,10 +272,16 @@ public protocol ScreenRecording: AnyObject {
     func cancel() async
     /// 通知录制器有显示器在录制过程中断开（双屏录制据此执行降级收尾或安全落盘）
     func handleDisplayDisconnected(_ displayID: CGDirectDisplayID, reason: String) async
+    /// 运行期动态更新需要入镜的本 App 叠加窗口白名单（如首次启用实时画板时原地刷新 `SCContentFilter`）
+    func updateIncludedOverlayWindowIDs(_ windowIDs: [CGWindowID]) async
+    /// 运行期通知控制条真实视觉边界是否与当前录屏区域相交（避免因 28pt 透明阴影 padding 误排除而丢失零排除 fast-path）
+    func updateControlBarIntersectsRegion(_ intersects: Bool, windowID: CGWindowID?) async
 }
 
 public extension ScreenRecording {
     func handleDisplayDisconnected(_ displayID: CGDirectDisplayID, reason: String) async {}
+    func updateIncludedOverlayWindowIDs(_ windowIDs: [CGWindowID]) async {}
+    func updateControlBarIntersectsRegion(_ intersects: Bool, windowID: CGWindowID?) async {}
 }
 
 // MARK: - 录屏后处理（头尾裁剪 / MP4 → GIF）
@@ -499,6 +538,22 @@ public protocol SmartElementProbing: Sendable {
         mainScreenHeight: CGFloat,
         excludingPID pid: Int32
     ) async -> [SmartSelectionCandidate]
+    /// 选区确认瞬间抓取 Desktop Grab 语义上下文（来源 URL + 选区高信号控件线索，绝不读敏感字段值）
+    func captureSemanticContext(
+        inGlobalRect rect: CGRect,
+        mainScreenHeight: CGFloat,
+        excludingPID pid: Int32
+    ) async -> CaptureSemanticContextFile?
+}
+
+public extension SmartElementProbing {
+    func captureSemanticContext(
+        inGlobalRect rect: CGRect,
+        mainScreenHeight: CGFloat,
+        excludingPID pid: Int32
+    ) async -> CaptureSemanticContextFile? {
+        nil
+    }
 }
 
 /// 视觉版面识别端口。适配器：`VisionLayoutDetector`（Vision，本地离线）

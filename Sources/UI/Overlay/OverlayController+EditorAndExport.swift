@@ -8,8 +8,22 @@ extension OverlayController {
 
     func enterEditor(base: CGImage, selection: CGRect, screen: NSScreen) {
         stopCursorScreenFollow()
-        // 进编辑态后不再需要 AX 探测：立刻释放会话租约（不让目标 App 一直挂 AX 激活状态）
-        endSmartSessionIfNeeded()
+        // 首次从截图选区进入编辑态时启动 Desktop Grab 语义抓取，并在任务结束后释放 AX 会话租约（保证读到热树）
+        if editorSession == nil, honorsAfterCapture {
+            if let task = startSemanticContextCapture(forGlobalRect: selection) {
+                pendingSemanticContextTask = task
+                let epoch = overlaySessionEpoch
+                Task { @MainActor [weak self] in
+                    _ = await task.value
+                    guard let self, self.overlaySessionEpoch == epoch else { return }
+                    self.endSmartSessionIfNeeded()
+                }
+            } else {
+                endSmartSessionIfNeeded()
+            }
+        } else {
+            endSmartSessionIfNeeded()
+        }
         // 幂等清理（病例 2026-11-16：enter.fromScroll 在 compose 回退链被调两次
         // ——旧工具栏不拆、双面板 + panel 负坐标）：重入先撤旧编辑视觉。
         // ⚠️ toolbar 实例保留（dismiss 视觉退场后复用——构建 440ms 太贵）
@@ -381,11 +395,38 @@ extension OverlayController {
         )
     }
 
+    /// 异步启动 Desktop Grab 语义上下文抓取（全程在 AXElementProber 专用串行队列执行，主线程零 IPC）
+    func startSemanticContextCapture(forGlobalRect rect: CGRect) -> Task<CaptureSemanticContextFile?, Never>? {
+        guard rect.width >= 4, rect.height >= 4,
+              let prober = AppCoordinatorShared.deps?.smartElementProber,
+              prober.isAccessibilityTrusted(),
+              let mainScreenHeight = NSScreen.screens.first?.frame.height,
+              mainScreenHeight > 0 else {
+            return nil
+        }
+        let excludingPID = getpid()
+        return Task.detached(priority: .userInitiated) {
+            await prober.captureSemanticContext(
+                inGlobalRect: rect,
+                mainScreenHeight: mainScreenHeight,
+                excludingPID: excludingPID
+            )
+        }
+    }
+
+    private nonisolated static func makeSemanticContextProvider(
+        from task: Task<CaptureSemanticContextFile?, Never>?
+    ) -> (@Sendable () async -> CaptureSemanticContextFile?)? {
+        guard let task else { return nil }
+        return { await task.value }
+    }
+
     func makeHistoryMetadata(
         for session: EditorSession,
         context: (sourceApp: String?, sourceBundleID: String?, windowTitle: String?)? = nil
     ) -> HistoryCaptureMetadata {
         let ctx = context ?? resolveCaptureContext(forGlobalRect: session.selectionGlobal)
+        let semanticTask = pendingSemanticContextTask
         return HistoryCaptureMetadata(
             sourceApp: ctx.sourceApp,
             sourceBundleID: ctx.sourceBundleID,
@@ -393,7 +434,8 @@ extension OverlayController {
             baseImage: session.baseImage,
             canvasSize: session.selectionGlobal.size,
             annotations: session.store.annotations,
-            strokeWidth: session.strokeWidth
+            strokeWidth: session.strokeWidth,
+            semanticContextProvider: Self.makeSemanticContextProvider(from: semanticTask)
         )
     }
 
@@ -511,6 +553,7 @@ extension OverlayController {
     /// 直达动作的历史元数据：没有编辑会话、也没有标注层，只留原图与来源 App
     func makeSmartDirectHistoryMetadata(for image: CGImage, rect: CGRect) -> HistoryCaptureMetadata {
         let ctx = resolveCaptureContext(forGlobalRect: rect)
+        let semanticTask = startSemanticContextCapture(forGlobalRect: rect)
         return HistoryCaptureMetadata(
             sourceApp: ctx.sourceApp,
             sourceBundleID: ctx.sourceBundleID,
@@ -518,7 +561,8 @@ extension OverlayController {
             baseImage: image,
             canvasSize: rect.size,
             annotations: [],
-            strokeWidth: 2
+            strokeWidth: 2,
+            semanticContextProvider: Self.makeSemanticContextProvider(from: semanticTask)
         )
     }
 
@@ -970,6 +1014,7 @@ extension OverlayController {
                 lastExportScale = max(1, screen.backingScaleFactor)
                 lastExportScreen = screen
                 let ctx = resolveCaptureContext(forGlobalRect: rect)
+                let semanticTask = startSemanticContextCapture(forGlobalRect: rect)
                 if isPinAfterCopy {
                     PinWindowController.recordExternalFrontmostApp(previousApp)
                 }
@@ -988,7 +1033,8 @@ extension OverlayController {
                                 baseImage: image,
                                 canvasSize: rect.size,
                                 annotations: [],
-                                strokeWidth: 2
+                                strokeWidth: 2,
+                                semanticContextProvider: Self.makeSemanticContextProvider(from: semanticTask)
                             )
                         )
                         switch action {

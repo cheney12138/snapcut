@@ -6,6 +6,7 @@ import CoreVideo
 import os
 import QuartzCore
 @preconcurrency import ScreenCaptureKit
+import VideoToolbox
 
 /// 屏幕录制适配器（ScreenCaptureKit `SCStream` + `AVAssetWriter` / `OptimizedGIFEncoder`）
 ///
@@ -41,7 +42,7 @@ final class SCKScreenRecorder: ScreenRecording {
     private var session: ActiveSession?
     private var multiSession: MultiDisplayScreenRecorderSession?
     private var progressTimer: Timer?
-    /// 实时音频电平轮询（15Hz）：只在 MP4 且启用系统声/麦克风时存在，随录制生命周期释放
+    /// 实时音频电平轮询（10Hz）：只在 MP4 且启用系统声/麦克风时存在，随录制生命周期释放
     private var audioMeterTimer: Timer?
     private var startedWallTime: Date?
     private var accumulatedActiveBeforePause: TimeInterval = 0
@@ -93,7 +94,9 @@ final class SCKScreenRecorder: ScreenRecording {
             isTemporaryFile: request.isTemporaryFile,
             includedOverlayWindowIDs: request.includedOverlayWindowIDs,
             multiDisplayLayout: request.multiDisplayLayout,
-            includedOverlayWindowIDsByDisplay: request.includedOverlayWindowIDsByDisplay
+            includedOverlayWindowIDsByDisplay: request.includedOverlayWindowIDsByDisplay,
+            controlBarWindowID: request.controlBarWindowID,
+            controlBarIntersectsRegion: request.controlBarIntersectsRegion
         )
 
         if let layout = effectiveRequest.multiDisplayLayout {
@@ -269,6 +272,16 @@ final class SCKScreenRecorder: ScreenRecording {
         await multiSession.handleDisplayDisconnected(displayID, reason: reason)
     }
 
+    func updateIncludedOverlayWindowIDs(_ windowIDs: [CGWindowID]) async {
+        guard isRecording, let session else { return }
+        await session.updateIncludedOverlayWindowIDs(windowIDs)
+    }
+
+    func updateControlBarIntersectsRegion(_ intersects: Bool, windowID: CGWindowID?) async {
+        guard isRecording, let session else { return }
+        await session.updateControlBarIntersectsRegion(intersects, windowID: windowID)
+    }
+
     // MARK: - 计时器
 
     private func currentElapsed() -> TimeInterval {
@@ -298,10 +311,10 @@ final class SCKScreenRecorder: ScreenRecording {
         progressTimer = nil
     }
 
-    /// 启动音频电平轮询（~15Hz）：只读当前会话的无锁快照，绝不参与编码路径
+    /// 启动音频电平轮询（~6Hz）：只读当前会话的无锁快照，绝不参与编码路径，避免悬浮玻璃控制条持续触发 120Hz CA 动画
     private func startAudioMeterTimer() {
         stopAudioMeterTimer()
-        let timer = Timer(timeInterval: 0.066, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.16, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isRecording, !self.isPaused else { return }
                 let levels: (system: Float, microphone: Float)
@@ -344,13 +357,24 @@ final class SCKScreenRecorder: ScreenRecording {
 
 private final class ActiveSession: @unchecked Sendable {
     private let request: ScreenRecordingRequest
-    private let mediaQueue = DispatchQueue(label: "app.snapcut.recording.media", qos: .userInitiated)
+    private let mediaQueue = DispatchQueue(label: "app.snapcut.recording.media", qos: .userInteractive)
     /// GIF 色彩量化与 Floyd-Steinberg 抖动较耗时，必须在独立串行队列执行，绝不阻塞 SCStream `sampleHandlerQueue` 导致掉帧
     private let gifEncodeQueue = DispatchQueue(label: "app.snapcut.recording.gif", qos: .utility)
     private let onAsyncError: @Sendable (String) -> Void
 
     private var stream: SCStream?
     private var streamDelegate: StreamDelegateProxy?
+    /// 当前需要入镜的本 App 叠加窗口 ID 白名单（仅由 `@MainActor` 调用方串行读写）
+    private var includedOverlayWindowIDs: Set<CGWindowID>
+    /// 控制条窗口 ID 及其真实视觉边界是否与录制区域相交（仅由 `@MainActor` 调用方串行读写）
+    private var controlBarWindowID: CGWindowID?
+    private var controlBarIntersectsRegion: Bool
+    /// 最近一次计算的显示器局部 `sourceRect`（用于运行期原地刷新 `SCContentFilter` 时复用）
+    private var lastSourceRect: CGRect = .zero
+    /// 当前 `SCContentFilter` 是否命中零排除 fast-path（跨线程只读遥测）
+    private let filterFastPathLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    /// 动态刷新过滤器的单调代次：防止并发 `SCShareableContent` 查询乱序回写旧白名单
+    private var filterUpdateGeneration: UInt64 = 0
 
     // 编码目标状态（仅在 mediaQueue 内读写）
     private var targetWidth = 0
@@ -364,6 +388,12 @@ private final class ActiveSession: @unchecked Sendable {
     private var lastAdjustedVideoPTS: CMTime?
     private var firstThumbnail: CGImage?
     private var writtenFrames = 0
+    private var videoNotReadyDrops = 0
+    private var videoAppendFails = 0
+    private var videoNonMonotonicDrops = 0
+    private var maxVideoHandlerMs: Double = 0
+    private var totalVideoHandlerMs: Double = 0
+    private var videoHandlerSamples: Int = 0
 
     // MP4 写入器（仅 mediaQueue）
     private var assetWriter: AVAssetWriter?
@@ -380,6 +410,8 @@ private final class ActiveSession: @unchecked Sendable {
     // 音频归一化器（零锁，仅 mediaQueue 串行访问）：把任意源格式统一成 48kHz / 2ch / Float32 / 非交错
     private let systemAudioNormalizer = AudioFormatNormalizer()
     private let micAudioNormalizer = AudioFormatNormalizer()
+    /// 纯净麦克风旁路录音器（仅 MP4 开启麦克风时实例化，仅 mediaQueue 串行访问）
+    private var isolatedMicRecorder: IsolatedMicAudioRecorder?
     /// 成功写入的音频包数量（仅用于收尾日志核对音轨是否真的有数据）
     private var systemAudioPacketsWritten = 0
     private var micAudioPacketsWritten = 0
@@ -406,7 +438,7 @@ private final class ActiveSession: @unchecked Sendable {
     /// 单路模式下最近音频包的结束 PTS：finalizeMP4 用它对齐 safeEndPTS，避免音轨超出 endSession
     private var lastSingleAudioEndPTS: CMTime?
 
-    // 实时音频电平（媒体线程写、主线程 15Hz 读）：OSAllocatedUnfairLock 保证跨线程快照无数据竞态、
+    // 实时音频电平（媒体线程写、主线程 10Hz 读）：OSAllocatedUnfairLock 保证跨线程快照无数据竞态、
     // 且临界区只有几个浮点赋值，绝不阻塞 SCStream 采样回调
     private let audioLevelMeter = RecordingAudioLevelMeter()
 
@@ -439,6 +471,9 @@ private final class ActiveSession: @unchecked Sendable {
     init(request: ScreenRecordingRequest, onAsyncError: @escaping @Sendable (String) -> Void) {
         self.request = request
         self.onAsyncError = onAsyncError
+        self.includedOverlayWindowIDs = Set(request.includedOverlayWindowIDs)
+        self.controlBarWindowID = request.controlBarWindowID
+        self.controlBarIntersectsRegion = request.controlBarIntersectsRegion
     }
 
     /// 双路混音路由判定：只有 MP4 且系统声、麦克风同时开启时才把两路混成一条音轨
@@ -464,39 +499,7 @@ private final class ActiveSession: @unchecked Sendable {
             throw SCKScreenRecorder.RecorderError.displayNotFound
         }
 
-        // 进程级排除 Snapcut 自身所有窗口（选区框、控制条、Toast 等绝不入镜），
-        // 唯一例外 = request.includedOverlayWindowIDs 白名单（演示增强叠加窗：点击涟漪 / 按键浮标），
-        // 这些窗口用 exceptingWindows 重新放回画面，做到「录制者肉眼所见 = 视频所见」。
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
-        let includedIDSet = Set(request.includedOverlayWindowIDs)
-        let exceptedOverlayWindows = includedIDSet.isEmpty
-            ? []
-            : content.windows.filter { includedIDSet.contains($0.windowID) }
-        let filter: SCContentFilter
-        if !excludedApps.isEmpty {
-            filter = SCContentFilter(
-                display: display,
-                excludingApplications: excludedApps,
-                exceptingWindows: exceptedOverlayWindows
-            )
-        } else {
-            let ownWindows = content.windows.filter { window in
-                guard window.owningApplication?.processID == ownPID else { return false }
-                return !includedIDSet.contains(window.windowID)
-            }
-            filter = SCContentFilter(display: display, excludingWindows: ownWindows)
-        }
-        if !includedIDSet.isEmpty {
-            // 只记 ID 与命中数：窗口标题可能含用户文档名，不上日志。
-            // matched < requested 即 SCShareableContent 尚未列举到该窗（必须在 recorder.start 前 orderFrontRegardless）。
-            Log.event(.recording, "recording.overlay.excepted", [
-                "requested": "\(includedIDSet.count)",
-                "matched": "\(exceptedOverlayWindows.count)",
-            ])
-        }
-
-        // 物理像素格对齐 sourceRect
+        // 物理像素格对齐 sourceRect（需在构建 SCContentFilter 前计算，用于判定本 App 窗口是否与录制区相交）
         let safeScale = max(1, request.backingScale)
         let invScale = 1.0 / safeScale
         let screenFrame = request.screenFrame
@@ -514,6 +517,16 @@ private final class ActiveSession: @unchecked Sendable {
             y: alignedMinY,
             width: alignedMaxX - alignedMinX,
             height: alignedMaxY - alignedMinY
+        )
+        lastSourceRect = sourceRect
+
+        let ownWindowVisibility = await MainActor.run { Self.snapshotOwnWindowVisibility() }
+        let filter = buildContentFilter(
+            display: display,
+            content: content,
+            includedIDs: includedOverlayWindowIDs,
+            sourceRect: sourceRect,
+            ownWindowVisibility: ownWindowVisibility
         )
 
         let targetSize = RecordingGeometry.targetPixelSize(
@@ -540,10 +553,20 @@ private final class ActiveSession: @unchecked Sendable {
         case .gif:
             config.scalesToFit = gifDownscaled || (request.options.gifScale1x && safeScale > 1)
         }
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+        // 留出 2% VSync 抖动余量（98 / (100 × fps)）：
+        // 30fps 为 32.67ms（< 33.33ms 4 拍边界且 > 25.00ms 3 拍）；60fps 为 16.33ms（< 16.67ms 2 拍边界且 > 8.33ms 1 拍），
+        // 在 60Hz/120Hz ProMotion 屏上均稳锁目标帧率且绝不倍采。
+        config.minimumFrameInterval = CMTime(value: 98, timescale: CMTimeScale(max(1, fps) * 100))
         config.queueDepth = 8
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.colorSpaceName = CGColorSpace.sRGB
+        switch request.options.format {
+        case .mp4:
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            config.colorSpaceName = CGColorSpace.sRGB
+        case .gif:
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.colorSpaceName = CGColorSpace.sRGB
+        }
         config.showsCursor = request.options.showCursor
 
         if request.options.format == .mp4 {
@@ -723,6 +746,139 @@ private final class ActiveSession: @unchecked Sendable {
         await cleanupOnFailure()
     }
 
+    /// 采集本进程 `NSApp.windows` 的权威可见性快照（区分已 `orderOut` 但 `SCShareableContent` 仍短暂缓存的幽灵窗）
+    @MainActor
+    private static func snapshotOwnWindowVisibility() -> [CGWindowID: Bool] {
+        var visibility: [CGWindowID: Bool] = [:]
+        for win in NSApp.windows {
+            // AppKit 内部/未实例化窗口的 windowNumber 可能为 NSNotFound (Int.max > 0)，
+            // 必须用 CGWindowID(exactly:) 安全转换，绝不可直接强转触发整数溢出陷阱
+            guard win.windowNumber > 0, let wid = CGWindowID(exactly: win.windowNumber) else {
+                continue
+            }
+            visibility[wid] = win.isVisible && win.alphaValue > 0.001
+        }
+        return visibility
+    }
+
+    /// 构造录制内容过滤器：仅对与实际录制区域相交的本 App「非白名单可见窗口」使用 `excludingWindows` 黑名单。
+    ///
+    /// - 当无任何需要排除的本 App 窗口时，`excludingWindows: []` 命中 WindowServer 零排除 fast-path；
+    /// - 刚调用 `orderOut(nil)` 的本 App 窗口（如 `OverlayWindow` / `BarTooltipWindow`）若仍滞留在
+    ///   `SCShareableContent` 缓存中，由 `ownWindowVisibility` 剔除，防止幽灵窗把整场录制钉死在慢路径；
+    /// - 控制条因含 28pt 透明阴影 padding，由 UI 按真实视觉边界判定后经 `controlBarIntersectsRegion` 传入；
+    /// - 相比 `excludingApplications + exceptingWindows`，同时消除新建叠加窗尚未枚举时的 `matched: 0` 竞态。
+    private func buildContentFilter(
+        display: SCDisplay,
+        content: SCShareableContent,
+        includedIDs: Set<CGWindowID>,
+        sourceRect: CGRect,
+        ownWindowVisibility: [CGWindowID: Bool]
+    ) -> SCContentFilter {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let captureRectCG = CGRect(
+            x: display.frame.minX + sourceRect.minX,
+            y: display.frame.minY + sourceRect.minY,
+            width: sourceRect.width,
+            height: sourceRect.height
+        )
+        var ownExcludedWindows: [SCWindow] = []
+        var excludedDescs: [String] = []
+        var includedMatched = 0
+        var skippedGhost = 0
+        for window in content.windows {
+            guard window.owningApplication?.processID == ownPID else { continue }
+            if includedIDs.contains(window.windowID) {
+                includedMatched += 1
+            } else if ownWindowVisibility[window.windowID] == false {
+                skippedGhost += 1
+            } else if let barID = controlBarWindowID, window.windowID == barID {
+                if controlBarIntersectsRegion {
+                    ownExcludedWindows.append(window)
+                    excludedDescs.append(
+                        "\(window.windowID)@\(window.windowLayer)(bar,\(Int(window.frame.origin.x)),\(Int(window.frame.origin.y)),\(Int(window.frame.width))x\(Int(window.frame.height)))"
+                    )
+                }
+            } else if window.frame.intersects(captureRectCG) {
+                ownExcludedWindows.append(window)
+                excludedDescs.append(
+                    "\(window.windowID)@\(window.windowLayer)(\(Int(window.frame.origin.x)),\(Int(window.frame.origin.y)),\(Int(window.frame.width))x\(Int(window.frame.height)))"
+                )
+            }
+        }
+        let isFastPath = ownExcludedWindows.isEmpty
+        filterFastPathLock.withLock { $0 = isFastPath }
+        Log.event(.recording, "recording.overlay.filter", [
+            "mode": isFastPath ? "fastPathEmpty" : "excludingWindows",
+            "fastPath": isFastPath ? "1" : "0",
+            "excluded": "\(ownExcludedWindows.count)",
+            "excludedDesc": excludedDescs.joined(separator: ";"),
+            "skippedGhost": "\(skippedGhost)",
+            "includedRequested": "\(includedIDs.count)",
+            "includedMatched": "\(includedMatched)",
+        ])
+        return SCContentFilter(display: display, excludingWindows: ownExcludedWindows)
+    }
+
+    /// 运行期原地刷新 `SCContentFilter`，将新创建的画板/演示叠加窗纳入或移出录制白名单。
+    @MainActor
+    func updateIncludedOverlayWindowIDs(_ windowIDs: [CGWindowID]) async {
+        includedOverlayWindowIDs = Set(windowIDs)
+        await refreshContentFilter()
+    }
+
+    /// 运行期同步控制条真实视觉边界与录屏区域的相交状态，原地刷新 `SCContentFilter`。
+    @MainActor
+    func updateControlBarIntersectsRegion(_ intersects: Bool, windowID: CGWindowID?) async {
+        controlBarIntersectsRegion = intersects
+        if let windowID {
+            controlBarWindowID = windowID
+        }
+        await refreshContentFilter()
+    }
+
+    @MainActor
+    private func refreshContentFilter() async {
+        filterUpdateGeneration &+= 1
+        let generation = filterUpdateGeneration
+        guard let stream = self.stream else { return }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: true
+            )
+            guard generation == filterUpdateGeneration,
+                  let currentStream = self.stream,
+                  currentStream === stream else { return }
+            guard let display = content.displays.first(where: { $0.displayID == request.displayID }) else {
+                Log.error(.recording, "recording.filter.updateFail", [
+                    "err": SCKScreenRecorder.RecorderError.displayNotFound.localizedDescription,
+                ])
+                return
+            }
+            let ownWindowVisibility = Self.snapshotOwnWindowVisibility()
+            let filter = buildContentFilter(
+                display: display,
+                content: content,
+                includedIDs: includedOverlayWindowIDs,
+                sourceRect: lastSourceRect,
+                ownWindowVisibility: ownWindowVisibility
+            )
+            try await currentStream.updateContentFilter(filter)
+            guard generation == filterUpdateGeneration,
+                  self.stream === currentStream else { return }
+            Log.event(.recording, "recording.filter.updated", [
+                "included": "\(includedOverlayWindowIDs.count)",
+                "barIntersects": "\(controlBarIntersectsRegion)",
+                "fastPath": filterFastPathLock.withLock { $0 } ? "1" : "0",
+            ])
+        } catch {
+            Log.error(.recording, "recording.filter.updateFail", [
+                "err": error.localizedDescription,
+            ])
+        }
+    }
+
     private func cleanupOnFailure() async {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             mediaQueue.async { [self] in
@@ -741,6 +897,8 @@ private final class ActiveSession: @unchecked Sendable {
                 lastMP4VideoSample = nil
                 systemAudioNormalizer.reset()
                 micAudioNormalizer.reset()
+                isolatedMicRecorder?.cancelAndDelete()
+                isolatedMicRecorder = nil
                 gifEncodeQueue.async { [self] in
                     gifCancelled = true
                     gifSession = nil
@@ -832,6 +990,9 @@ private final class ActiveSession: @unchecked Sendable {
             throw SCKScreenRecorder.RecorderError.invalidWriter(msg)
         }
         assetWriter = writer
+        if request.options.captureMicrophone {
+            isolatedMicRecorder = IsolatedMicAudioRecorder()
+        }
         Log.event(.recording, "recording.mp4.setup", [
             "px": "\(width)x\(height)",
             "fps": "\(fps)",
@@ -888,6 +1049,15 @@ private final class ActiveSession: @unchecked Sendable {
         case .screen:
             guard RecordingSampleHelpers.isCompleteVideoFrame(sampleBuffer),
                   let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let handlerStartNs = DispatchTime.now().uptimeNanoseconds
+            defer {
+                let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds &- handlerStartNs) / 1_000_000.0
+                totalVideoHandlerMs += elapsedMs
+                videoHandlerSamples += 1
+                if elapsedMs > maxVideoHandlerMs {
+                    maxVideoHandlerMs = elapsedMs
+                }
+            }
             let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             // 跨暂停滞留帧（仅 MP4）：恢复前滞留在 SCStream 缓冲里的旧帧会让时间轴回退
             if request.options.format == .mp4,
@@ -898,6 +1068,9 @@ private final class ActiveSession: @unchecked Sendable {
             }
             let adjustedPTS = CMTimeSubtract(rawPTS, accumulatedPauseOffset)
             if let last = lastAdjustedVideoPTS, CMTimeCompare(adjustedPTS, last) <= 0 {
+                if request.options.format == .mp4 {
+                    videoNonMonotonicDrops += 1
+                }
                 return
             }
 
@@ -944,6 +1117,8 @@ private final class ActiveSession: @unchecked Sendable {
             lastMP4VideoSample = nil
             systemAudioNormalizer.reset()
             micAudioNormalizer.reset()
+            isolatedMicRecorder?.cancelAndDelete()
+            isolatedMicRecorder = nil
             gifEncodeQueue.async { [self] in
                 gifCancelled = true
                 gifSession = nil
@@ -965,7 +1140,12 @@ private final class ActiveSession: @unchecked Sendable {
                 mixer.anchor(at: adjustedPTS)
             }
         }
-        guard writer.status == .writing, vInput.isReadyForMoreMediaData else { return }
+        guard writer.status == .writing, vInput.isReadyForMoreMediaData else {
+            if writer.status == .writing {
+                videoNotReadyDrops += 1
+            }
+            return
+        }
 
         let adjustedSample: CMSampleBuffer
         if accumulatedPauseOffset == .zero {
@@ -986,6 +1166,7 @@ private final class ActiveSession: @unchecked Sendable {
                 writeMixedAudioChunks(mixer.advanceClock(to: adjustedPTS))
             }
         } else {
+            videoAppendFails += 1
             Log.error(.recording, "recording.mp4.appendFail", [
                 "err": writer.error?.localizedDescription ?? "unknown",
             ])
@@ -1036,6 +1217,15 @@ private final class ActiveSession: @unchecked Sendable {
             level: RecordingAudioLevelMeter.computeNormalizedAudioLevel(from: normalized),
             isSystem: track == .system
         )
+
+        // 纯净人声旁路分叉：必须在混音之前写入，保证 100% 独立麦克风信号且与视频时间轴同轴
+        if track == .microphone {
+            isolatedMicRecorder?.append(
+                normalizedMicBuffer: normalized,
+                adjustedPTS: adjustedPTS,
+                startPTS: startPTS
+            )
+        }
 
         // 混音模式：两路都推给 mixer，由其按 PTS 对齐后吐出新的 chunk（过期包也在 mixer 内部丢弃）
         if let mixer = audioMixer, mixedAudioInput != nil {
@@ -1139,7 +1329,7 @@ private final class ActiveSession: @unchecked Sendable {
 
     // MARK: - 实时音频电平
 
-    /// 读取当前电平快照（线程安全，主线程 15Hz 轮询专用）
+    /// 读取当前电平快照（线程安全，主线程 10Hz 轮询专用）
     func currentAudioLevels() -> (system: Float, microphone: Float) {
         audioLevelMeter.snapshot()
     }
@@ -1274,6 +1464,31 @@ private final class ActiveSession: @unchecked Sendable {
 
     /// 立刻拷贝像素数据并解锁 IOSurface（与 ScrollCaptureController 同款），防止占满 SCStream queueDepth 缓冲池导致掉帧
     private func copyCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
+        if CVPixelBufferGetPixelFormatType(pixelBuffer) != kCVPixelFormatType_32BGRA {
+            var vtImage: CGImage?
+            guard VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &vtImage) == noErr,
+                  let sourceImage = vtImage else {
+                return nil
+            }
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            guard width > 0, height > 0 else { return nil }
+            let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard let context = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: srgbColorSpace,
+                bitmapInfo: bitmapInfo
+            ) else {
+                return nil
+            }
+            context.draw(sourceImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return context.makeImage()
+        }
+
         guard CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly) == kCVReturnSuccess else {
             return nil
         }
@@ -1395,6 +1610,8 @@ private final class ActiveSession: @unchecked Sendable {
             resumeMinRawPTS = nil
             systemAudioNormalizer.reset()
             micAudioNormalizer.reset()
+            isolatedMicRecorder?.cancelAndDelete()
+            isolatedMicRecorder = nil
             try? FileManager.default.removeItem(at: request.outputURL)
             continuation.resume(throwing: SCKScreenRecorder.RecorderError.emptyRecording)
             return
@@ -1436,6 +1653,7 @@ private final class ActiveSession: @unchecked Sendable {
             if vInput.append(tailSample) {
                 writtenFrames += 1
             } else {
+                videoAppendFails += 1
                 Log.error(.recording, "recording.mp4.appendFail", [
                     "err": writer.error?.localizedDescription ?? "unknown",
                 ])
@@ -1464,6 +1682,8 @@ private final class ActiveSession: @unchecked Sendable {
             lastMP4VideoSample = nil
             systemAudioNormalizer.reset()
             micAudioNormalizer.reset()
+            isolatedMicRecorder?.cancelAndDelete()
+            isolatedMicRecorder = nil
             try? FileManager.default.removeItem(at: request.outputURL)
             continuation.resume(throwing: err)
             return
@@ -1486,6 +1706,12 @@ private final class ActiveSession: @unchecked Sendable {
         let width = targetWidth
         let height = targetHeight
         let frames = writtenFrames
+        let notReadyDrops = videoNotReadyDrops
+        let appendFails = videoAppendFails
+        let nonMonotonicDrops = videoNonMonotonicDrops
+        let isFastPath = filterFastPathLock.withLock { $0 }
+        let avgHandlerMs = videoHandlerSamples > 0 ? totalVideoHandlerMs / Double(videoHandlerSamples) : 0
+        let maxHandlerMs = maxVideoHandlerMs
         let sysPkts = isDualAudioMixing ? (mixerStats?.sysPacketsPushed ?? systemAudioPacketsWritten) : systemAudioPacketsWritten
         let micPkts = isDualAudioMixing ? (mixerStats?.micPacketsPushed ?? micAudioPacketsWritten) : micAudioPacketsWritten
         let silenceChunks = mixerStats?.silenceFallbackChunks ?? 0
@@ -1497,15 +1723,26 @@ private final class ActiveSession: @unchecked Sendable {
         // 音频转换器随本次会话一起销毁，避免持有已失效的源格式
         systemAudioNormalizer.reset()
         micAudioNormalizer.reset()
+        let isolatedMicURL = isolatedMicRecorder?.finish()
+        isolatedMicRecorder = nil
 
         nonisolated(unsafe) let finishedWriter = writer
         writer.finishWriting {
             if finishedWriter.status == .completed {
                 let bytes = RecordingSampleHelpers.fileSize(at: url)
+                let physMB = LocalTraceLogSink.readPhysicalMemoryMB()
                 Log.event(.recording, "recording.mp4.finalize", [
                     "frames": "\(frames)",
                     "duration": String(format: "%.2f", duration),
                     "bytes": "\(bytes)",
+                    "pixelFormat": "420v",
+                    "videoNotReadyDrops": "\(notReadyDrops)",
+                    "videoAppendFails": "\(appendFails)",
+                    "videoNonMonotonicDrops": "\(nonMonotonicDrops)",
+                    "fastPath": isFastPath ? "1" : "0",
+                    "avgHandlerMs": String(format: "%.3f", avgHandlerMs),
+                    "maxHandlerMs": String(format: "%.3f", maxHandlerMs),
+                    "physMB": "\(physMB)",
                     "sysAudioPkts": "\(sysPkts)",
                     "micAudioPkts": "\(micPkts)",
                     "audioMode": audioMode,
@@ -1524,9 +1761,13 @@ private final class ActiveSession: @unchecked Sendable {
                     fileSizeBytes: bytes,
                     frameCount: frames,
                     thumbnail: thumb,
-                    isTemporaryFile: isTemp
+                    isTemporaryFile: isTemp,
+                    isolatedMicAudioURL: isolatedMicURL
                 ))
             } else {
+                if let isolatedMicURL {
+                    try? FileManager.default.removeItem(at: isolatedMicURL)
+                }
                 let err = finishedWriter.error ?? SCKScreenRecorder.RecorderError.invalidWriter("finishWriting 失败")
                 continuation.resume(throwing: err)
             }
@@ -1723,7 +1964,7 @@ enum RecordingSampleHelpers {
     }
 }
 
-/// 线程安全的实时音频电平计量器（媒体队列写入、主线程 15Hz 读取）
+/// 线程安全的实时音频电平计量器（媒体队列写入、主线程 10Hz 读取）
 final class RecordingAudioLevelMeter: @unchecked Sendable {
     private struct State: Sendable {
         var system: Float = 0

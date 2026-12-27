@@ -6,6 +6,8 @@ public struct RecordingTelemetryEvent: Equatable, Codable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case leftClick
         case rightClick
+        case doubleClick
+        case drag
         case shortcut
     }
 
@@ -17,19 +19,133 @@ public struct RecordingTelemetryEvent: Equatable, Codable, Sendable {
     public let normalizedY: Double?
     /// 仅 shortcut 使用（如 "⌘S"、"↩"），绝不含普通打字明文
     public let keyLabel: String?
+    /// 拖拽终点归一化坐标（0...1，仅 drag 使用）
+    public let endNormalizedX: Double?
+    public let endNormalizedY: Double?
+    /// 交互持续时长（秒，仅 drag 使用）
+    public let durationSeconds: TimeInterval?
 
     public init(
         timestamp: TimeInterval,
         kind: Kind,
         normalizedX: Double? = nil,
         normalizedY: Double? = nil,
-        keyLabel: String? = nil
+        keyLabel: String? = nil,
+        endNormalizedX: Double? = nil,
+        endNormalizedY: Double? = nil,
+        durationSeconds: TimeInterval? = nil
     ) {
         self.timestamp = timestamp
         self.kind = kind
         self.normalizedX = normalizedX
         self.normalizedY = normalizedY
         self.keyLabel = keyLabel
+        self.endNormalizedX = endNormalizedX
+        self.endNormalizedY = endNormalizedY
+        self.durationSeconds = durationSeconds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case timestamp
+        case kind
+        case normalizedX
+        case normalizedY
+        case keyLabel
+        case endNormalizedX
+        case endNormalizedY
+        case durationSeconds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.timestamp = try container.decode(TimeInterval.self, forKey: .timestamp)
+        self.kind = try container.decode(Kind.self, forKey: .kind)
+        self.normalizedX = try container.decodeIfPresent(Double.self, forKey: .normalizedX)
+        self.normalizedY = try container.decodeIfPresent(Double.self, forKey: .normalizedY)
+        self.keyLabel = try container.decodeIfPresent(String.self, forKey: .keyLabel)
+        self.endNormalizedX = try container.decodeIfPresent(Double.self, forKey: .endNormalizedX)
+        self.endNormalizedY = try container.decodeIfPresent(Double.self, forKey: .endNormalizedY)
+        self.durationSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .durationSeconds)
+    }
+
+    /// 是否为指针交互事件（左键 / 右键 / 双击 / 拖拽）
+    public var isPointerInteraction: Bool {
+        switch kind {
+        case .leftClick, .rightClick, .doubleClick, .drag:
+            return true
+        case .shortcut:
+            return false
+        }
+    }
+
+    /// 校验有限值后钳位到 `[0, 1]` 的起始归一化坐标
+    public var startNormalizedPoint: CGPoint? {
+        guard let nx = normalizedX, let ny = normalizedY, nx.isFinite, ny.isFinite else {
+            return nil
+        }
+        return CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
+    }
+
+    /// 校验有限值后钳位到 `[0, 1]` 的结束归一化坐标（仅拖拽）
+    public var endNormalizedPoint: CGPoint? {
+        guard let nx = endNormalizedX, let ny = endNormalizedY, nx.isFinite, ny.isFinite else {
+            return nil
+        }
+        return CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
+    }
+}
+
+/// 录制遥测事件语义归一化纯算法（兼容老 Sidecar 将相邻两次左键自动识别为双击）
+public enum RecordingTelemetryNormalizer {
+    private static let doubleClickMaxInterval: TimeInterval = 0.38
+    private static let doubleClickMaxDistance: Double = 0.025
+
+    public static func normalize(_ events: [RecordingTelemetryEvent]) -> [RecordingTelemetryEvent] {
+        guard events.count > 1 else { return events }
+
+        let indexed = events.enumerated().sorted { lhs, rhs in
+            if lhs.element.timestamp != rhs.element.timestamp {
+                return lhs.element.timestamp < rhs.element.timestamp
+            }
+            return lhs.offset < rhs.offset
+        }
+        let sorted = indexed.map(\.element)
+
+        var result: [RecordingTelemetryEvent] = []
+        result.reserveCapacity(sorted.count)
+
+        var idx = 0
+        while idx < sorted.count {
+            let current = sorted[idx]
+            if current.kind == .leftClick,
+               idx + 1 < sorted.count,
+               sorted[idx + 1].kind == .leftClick {
+                let next = sorted[idx + 1]
+                let dt = next.timestamp - current.timestamp
+                if dt.isFinite, dt > 0, dt <= doubleClickMaxInterval,
+                   let p1 = current.startNormalizedPoint,
+                   let p2 = next.startNormalizedPoint,
+                   hypot(Double(p2.x - p1.x), Double(p2.y - p1.y)) <= doubleClickMaxDistance {
+                    result.append(RecordingTelemetryEvent(
+                        timestamp: next.timestamp,
+                        kind: .doubleClick,
+                        normalizedX: next.normalizedX ?? current.normalizedX,
+                        normalizedY: next.normalizedY ?? current.normalizedY,
+                        keyLabel: nil,
+                        endNormalizedX: nil,
+                        endNormalizedY: nil,
+                        durationSeconds: nil
+                    ))
+                    idx += 2
+                    continue
+                }
+            }
+
+            result.append(current)
+            idx += 1
+        }
+
+        return result
     }
 }
 
@@ -80,7 +196,7 @@ public enum StoryboardSamplingMode: String, Codable, Sendable, CaseIterable {
 /// 分镜抽帧规划结果项
 public struct StoryboardFramePlan: Equatable, Sendable {
     public enum Reason: String, Codable, Sendable {
-        case start, end, beforeClick, afterClick, shortcut, visualPeak, uniformFallback, hitchStart, hitchEnd
+        case start, end, beforeClick, afterClick, doubleClick, dragStart, dragEnd, shortcut, speech, visualPeak, uniformFallback, hitchStart, hitchEnd
     }
 
     public let index: Int              // 1-based
@@ -89,6 +205,9 @@ public struct StoryboardFramePlan: Equatable, Sendable {
     public let label: String           // 如 "#2 · 0.82s · 点击响应" / "#3 · 0.91s · 变化 Δ38%"
     public let clickNormalizedPoint: CGPoint?
     public let deltaPercent: Int?
+    public let dragStartNormalizedPoint: CGPoint?
+    public let dragEndNormalizedPoint: CGPoint?
+    public let isDoubleClickMarker: Bool
 
     public init(
         index: Int,
@@ -96,7 +215,10 @@ public struct StoryboardFramePlan: Equatable, Sendable {
         reason: Reason,
         label: String,
         clickNormalizedPoint: CGPoint? = nil,
-        deltaPercent: Int? = nil
+        deltaPercent: Int? = nil,
+        dragStartNormalizedPoint: CGPoint? = nil,
+        dragEndNormalizedPoint: CGPoint? = nil,
+        isDoubleClickMarker: Bool = false
     ) {
         self.index = index
         self.timestamp = timestamp
@@ -104,6 +226,9 @@ public struct StoryboardFramePlan: Equatable, Sendable {
         self.label = label
         self.clickNormalizedPoint = clickNormalizedPoint
         self.deltaPercent = deltaPercent
+        self.dragStartNormalizedPoint = dragStartNormalizedPoint
+        self.dragEndNormalizedPoint = dragEndNormalizedPoint
+        self.isDoubleClickMarker = isDoubleClickMarker
     }
 }
 
@@ -183,30 +308,49 @@ public enum StoryboardPlanner {
         let keyLabel: String?
         let deltaPercent: Int?
         let hitchPairID: Int?
+        let dragPairID: Int?
+        let dragStartPoint: CGPoint?
+        let dragEndPoint: CGPoint?
+        let isDoubleClickMarker: Bool
     }
 
-    /// 混合抽帧算法：支持 `.event`（首尾 + 卡顿起止 + 点击/快捷键 + 视觉峰值 + NMS）与 `.dense`（最高 16 帧均匀密采）
+    /// 混合抽帧算法：支持 `.event`（首尾 + 卡顿起止 + 点击/双击/拖拽/快捷键 + 视觉峰值 + NMS）与 `.dense`（最高 16 帧均匀密采）
     public static func planFrames(
         range: VideoTrimRange,
         maxFrames: Int,
         events: [RecordingTelemetryEvent],
         deltaSamples: [VideoFrameDeltaSample],
         samplingMode: StoryboardSamplingMode = .event,
-        hitches: [MotionHitchEvent] = []
+        hitches: [MotionHitchEvent] = [],
+        transcriptSegments: [RecordingTranscriptSegment] = []
     ) -> (frames: [StoryboardFramePlan], hadVisualMotion: Bool) {
         let clampedMax = min(16, max(2, maxFrames))
         let start = max(0, range.start)
         let end = max(start, range.end)
         let duration = end - start
 
-        let filteredEvents = events.filter {
-            $0.timestamp.isFinite && $0.timestamp >= start && $0.timestamp <= end
+        let rawFilteredEvents = events.filter { event in
+            guard event.timestamp.isFinite else { return false }
+            let dur = (event.durationSeconds?.isFinite == true) ? max(0, event.durationSeconds!) : 0
+            let eventEnd = event.kind == .drag ? event.timestamp + dur : event.timestamp
+            return eventEnd >= start && event.timestamp <= end
         }
+        let filteredEvents = RecordingTelemetryNormalizer.normalize(rawFilteredEvents)
         let filteredSamples = deltaSamples
             .filter { $0.timestamp.isFinite && $0.deltaScore.isFinite && $0.timestamp >= start && $0.timestamp <= end }
             .sorted { $0.timestamp < $1.timestamp }
         let filteredHitches = hitches.filter {
             $0.start.isFinite && $0.end.isFinite && $0.end >= start && $0.start <= end
+        }
+        let filteredTranscript: [RecordingTranscriptSegment]
+        if samplingMode == .event, !transcriptSegments.isEmpty {
+            let maxDur = max(range.totalDuration, end)
+            filteredTranscript = RecordingTranscriptFormatter.slice(
+                RecordingTranscriptFormatter.sanitize(transcriptSegments, maxDuration: maxDur > 0 ? maxDur : nil),
+                in: VideoTrimRange(start: start, end: end, totalDuration: maxDur)
+            )
+        } else {
+            filteredTranscript = []
         }
 
         if duration < 0.05 {
@@ -269,17 +413,49 @@ public enum StoryboardPlanner {
                     deltaPercent = nil
                 }
 
-                let clickPoint = filteredEvents
-                    .filter { $0.kind == .leftClick || $0.kind == .rightClick }
-                    .min { abs($0.timestamp - timestamp) < abs($1.timestamp - timestamp) }
-                    .flatMap { event -> CGPoint? in
-                        guard abs(event.timestamp - timestamp) <= matchWindow,
-                              let nx = event.normalizedX, let ny = event.normalizedY,
-                              nx.isFinite, ny.isFinite else {
+                let matchingDrag = filteredEvents
+                    .filter { $0.kind == .drag }
+                    .compactMap { event -> (event: RecordingTelemetryEvent, distance: TimeInterval)? in
+                        let dur = (event.durationSeconds?.isFinite == true) ? max(0, event.durationSeconds!) : 0
+                        let dragStart = event.timestamp
+                        let dragEnd = event.timestamp + dur
+                        guard timestamp >= dragStart - matchWindow && timestamp <= dragEnd + matchWindow else {
                             return nil
                         }
-                        return CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
+                        let dist: TimeInterval
+                        if timestamp < dragStart {
+                            dist = dragStart - timestamp
+                        } else if timestamp > dragEnd {
+                            dist = timestamp - dragEnd
+                        } else {
+                            dist = 0
+                        }
+                        return (event, dist)
                     }
+                    .min { $0.distance < $1.distance }?.event
+
+                let clickPoint: CGPoint?
+                let dragStartPoint: CGPoint?
+                let dragEndPoint: CGPoint?
+                let isDoubleClickMarker: Bool
+
+                if let drag = matchingDrag {
+                    clickPoint = nil
+                    dragStartPoint = drag.startNormalizedPoint
+                    dragEndPoint = drag.endNormalizedPoint
+                    isDoubleClickMarker = false
+                } else {
+                    let nearestPointer = filteredEvents
+                        .filter { $0.kind == .leftClick || $0.kind == .rightClick || $0.kind == .doubleClick }
+                        .min { abs($0.timestamp - timestamp) < abs($1.timestamp - timestamp) }
+                        .flatMap { event -> RecordingTelemetryEvent? in
+                            abs(event.timestamp - timestamp) <= matchWindow ? event : nil
+                        }
+                    clickPoint = nearestPointer?.startNormalizedPoint
+                    dragStartPoint = nil
+                    dragEndPoint = nil
+                    isDoubleClickMarker = nearestPointer?.kind == .doubleClick
+                }
 
                 let oneBasedIndex = idx + 1
                 let label = formatLabel(
@@ -296,14 +472,17 @@ public enum StoryboardPlanner {
                     reason: reason,
                     label: label,
                     clickNormalizedPoint: clickPoint,
-                    deltaPercent: deltaPercent
+                    deltaPercent: deltaPercent,
+                    dragStartNormalizedPoint: dragStartPoint,
+                    dragEndNormalizedPoint: dragEndPoint,
+                    isDoubleClickMarker: isDoubleClickMarker
                 )
             }
             return (frames: plans, hadVisualMotion: hadVisualMotion)
         }
 
         var candidates: [Candidate] = []
-        candidates.reserveCapacity(filteredHitches.count * 2 + filteredEvents.count * 3 + filteredSamples.count)
+        candidates.reserveCapacity(filteredHitches.count * 2 + filteredEvents.count * 3 + filteredTranscript.count + filteredSamples.count)
 
         for (pairID, hitch) in filteredHitches.enumerated() {
             candidates.append(Candidate(
@@ -313,7 +492,11 @@ public enum StoryboardPlanner {
                 clickPoint: nil,
                 keyLabel: nil,
                 deltaPercent: nil,
-                hitchPairID: pairID
+                hitchPairID: pairID,
+                dragPairID: nil,
+                dragStartPoint: nil,
+                dragEndPoint: nil,
+                isDoubleClickMarker: false
             ))
             candidates.append(Candidate(
                 timestamp: clampToRange(hitch.end),
@@ -322,19 +505,19 @@ public enum StoryboardPlanner {
                 clickPoint: nil,
                 keyLabel: nil,
                 deltaPercent: nil,
-                hitchPairID: pairID
+                hitchPairID: pairID,
+                dragPairID: nil,
+                dragStartPoint: nil,
+                dragEndPoint: nil,
+                isDoubleClickMarker: false
             ))
         }
 
+        var nextDragPairID = 0
         for event in filteredEvents {
             switch event.kind {
             case .leftClick, .rightClick:
-                let clickPoint: CGPoint?
-                if let nx = event.normalizedX, let ny = event.normalizedY, nx.isFinite, ny.isFinite {
-                    clickPoint = CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
-                } else {
-                    clickPoint = nil
-                }
+                let clickPoint = event.startNormalizedPoint
                 candidates.append(Candidate(
                     timestamp: clampToRange(event.timestamp - 0.08),
                     reason: .beforeClick,
@@ -342,7 +525,11 @@ public enum StoryboardPlanner {
                     clickPoint: clickPoint,
                     keyLabel: nil,
                     deltaPercent: nil,
-                    hitchPairID: nil
+                    hitchPairID: nil,
+                    dragPairID: nil,
+                    dragStartPoint: nil,
+                    dragEndPoint: nil,
+                    isDoubleClickMarker: false
                 ))
                 candidates.append(Candidate(
                     timestamp: clampToRange(event.timestamp + 0.12),
@@ -351,7 +538,11 @@ public enum StoryboardPlanner {
                     clickPoint: clickPoint,
                     keyLabel: nil,
                     deltaPercent: nil,
-                    hitchPairID: nil
+                    hitchPairID: nil,
+                    dragPairID: nil,
+                    dragStartPoint: nil,
+                    dragEndPoint: nil,
+                    isDoubleClickMarker: false
                 ))
                 candidates.append(Candidate(
                     timestamp: clampToRange(event.timestamp + 0.35),
@@ -360,7 +551,86 @@ public enum StoryboardPlanner {
                     clickPoint: nil,
                     keyLabel: nil,
                     deltaPercent: nil,
-                    hitchPairID: nil
+                    hitchPairID: nil,
+                    dragPairID: nil,
+                    dragStartPoint: nil,
+                    dragEndPoint: nil,
+                    isDoubleClickMarker: false
+                ))
+            case .doubleClick:
+                let clickPoint = event.startNormalizedPoint
+                candidates.append(Candidate(
+                    timestamp: clampToRange(event.timestamp - 0.08),
+                    reason: .beforeClick,
+                    weight: 0.86,
+                    clickPoint: clickPoint,
+                    keyLabel: nil,
+                    deltaPercent: nil,
+                    hitchPairID: nil,
+                    dragPairID: nil,
+                    dragStartPoint: nil,
+                    dragEndPoint: nil,
+                    isDoubleClickMarker: true
+                ))
+                candidates.append(Candidate(
+                    timestamp: clampToRange(event.timestamp + 0.12),
+                    reason: .doubleClick,
+                    weight: 0.97,
+                    clickPoint: clickPoint,
+                    keyLabel: nil,
+                    deltaPercent: nil,
+                    hitchPairID: nil,
+                    dragPairID: nil,
+                    dragStartPoint: nil,
+                    dragEndPoint: nil,
+                    isDoubleClickMarker: true
+                ))
+            case .drag:
+                let dur = (event.durationSeconds?.isFinite == true) ? max(0, event.durationSeconds!) : 0
+                let startPt = event.startNormalizedPoint
+                let endPt = event.endNormalizedPoint
+                let pairID = nextDragPairID
+                nextDragPairID += 1
+                candidates.append(Candidate(
+                    timestamp: clampToRange(event.timestamp),
+                    reason: .dragStart,
+                    weight: 0.93,
+                    clickPoint: nil,
+                    keyLabel: nil,
+                    deltaPercent: nil,
+                    hitchPairID: nil,
+                    dragPairID: pairID,
+                    dragStartPoint: startPt,
+                    dragEndPoint: endPt,
+                    isDoubleClickMarker: false
+                ))
+                if dur >= 0.25 {
+                    candidates.append(Candidate(
+                        timestamp: clampToRange(event.timestamp + dur * 0.5),
+                        reason: .dragStart,
+                        weight: 0.82,
+                        clickPoint: nil,
+                        keyLabel: nil,
+                        deltaPercent: nil,
+                        hitchPairID: nil,
+                        dragPairID: nil,
+                        dragStartPoint: startPt,
+                        dragEndPoint: endPt,
+                        isDoubleClickMarker: false
+                    ))
+                }
+                candidates.append(Candidate(
+                    timestamp: clampToRange(event.timestamp + dur),
+                    reason: .dragEnd,
+                    weight: 0.97,
+                    clickPoint: nil,
+                    keyLabel: nil,
+                    deltaPercent: nil,
+                    hitchPairID: nil,
+                    dragPairID: pairID,
+                    dragStartPoint: startPt,
+                    dragEndPoint: endPt,
+                    isDoubleClickMarker: false
                 ))
             case .shortcut:
                 candidates.append(Candidate(
@@ -370,9 +640,29 @@ public enum StoryboardPlanner {
                     clickPoint: nil,
                     keyLabel: event.keyLabel,
                     deltaPercent: nil,
-                    hitchPairID: nil
+                    hitchPairID: nil,
+                    dragPairID: nil,
+                    dragStartPoint: nil,
+                    dragEndPoint: nil,
+                    isDoubleClickMarker: false
                 ))
             }
+        }
+
+        for segment in filteredTranscript {
+            candidates.append(Candidate(
+                timestamp: clampToRange(segment.start),
+                reason: .speech,
+                weight: 0.80,
+                clickPoint: nil,
+                keyLabel: nil,
+                deltaPercent: nil,
+                hitchPairID: nil,
+                dragPairID: nil,
+                dragStartPoint: nil,
+                dragEndPoint: nil,
+                isDoubleClickMarker: false
+            ))
         }
 
         for index in filteredSamples.indices {
@@ -392,14 +682,18 @@ public enum StoryboardPlanner {
                 clickPoint: nil,
                 keyLabel: nil,
                 deltaPercent: deltaPct,
-                hitchPairID: nil
+                hitchPairID: nil,
+                dragPairID: nil,
+                dragStartPoint: nil,
+                dragEndPoint: nil,
+                isDoubleClickMarker: false
             ))
         }
 
         let minGap = max(0.06, duration / Double(clampedMax * 3))
         var selected: [Candidate] = [
-            Candidate(timestamp: start, reason: .start, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil, hitchPairID: nil),
-            Candidate(timestamp: endTimestamp, reason: .end, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil, hitchPairID: nil),
+            Candidate(timestamp: start, reason: .start, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil, hitchPairID: nil, dragPairID: nil, dragStartPoint: nil, dragEndPoint: nil, isDoubleClickMarker: false),
+            Candidate(timestamp: endTimestamp, reason: .end, weight: 10.0, clickPoint: nil, keyLabel: nil, deltaPercent: nil, hitchPairID: nil, dragPairID: nil, dragStartPoint: nil, dragEndPoint: nil, isDoubleClickMarker: false),
         ]
 
         let prioritized = candidates.sorted { lhs, rhs in
@@ -415,6 +709,9 @@ public enum StoryboardPlanner {
                 let gap = abs(existing.timestamp - candidate.timestamp)
                 if let pairA = existing.hitchPairID, let pairB = candidate.hitchPairID, pairA == pairB {
                     return gap >= 0.03
+                }
+                if let dragA = existing.dragPairID, let dragB = candidate.dragPairID, dragA == dragB {
+                    return gap >= 0.06
                 }
                 return gap >= minGap
             }
@@ -444,7 +741,11 @@ public enum StoryboardPlanner {
                 clickPoint: nil,
                 keyLabel: nil,
                 deltaPercent: nil,
-                hitchPairID: nil
+                hitchPairID: nil,
+                dragPairID: nil,
+                dragStartPoint: nil,
+                dragEndPoint: nil,
+                isDoubleClickMarker: false
             )
             selected.insert(fallback, at: insertAfter + 1)
         }
@@ -465,7 +766,10 @@ public enum StoryboardPlanner {
                 reason: item.reason,
                 label: label,
                 clickNormalizedPoint: item.clickPoint,
-                deltaPercent: item.deltaPercent
+                deltaPercent: item.deltaPercent,
+                dragStartNormalizedPoint: item.dragStartPoint,
+                dragEndNormalizedPoint: item.dragEndPoint,
+                isDoubleClickMarker: item.isDoubleClickMarker
             )
         }
 
@@ -627,8 +931,18 @@ public enum StoryboardPlanner {
             }
 
             var line = "#\(frame.index) \(relTime) \(desc)"
-            if let point = frame.clickNormalizedPoint {
-                line += String(format: " (nx=%.2f, ny=%.2f)", point.x, point.y)
+            if let dragStart = frame.dragStartNormalizedPoint,
+               let dragEnd = frame.dragEndNormalizedPoint {
+                line += String(
+                    format: " (from=(%.2f,%.2f)->(%.2f,%.2f))",
+                    dragStart.x, dragStart.y, dragEnd.x, dragEnd.y
+                )
+            } else if let point = frame.clickNormalizedPoint {
+                if frame.isDoubleClickMarker {
+                    line += String(format: " (double_click nx=%.2f, ny=%.2f)", point.x, point.y)
+                } else {
+                    line += String(format: " (nx=%.2f, ny=%.2f)", point.x, point.y)
+                }
             }
             lines.append(line)
         }
@@ -663,9 +977,17 @@ public enum StoryboardPlanner {
             return "点击前"
         case .afterClick:
             return "点击响应"
+        case .doubleClick:
+            return "双击"
+        case .dragStart:
+            return "拖拽开始"
+        case .dragEnd:
+            return "拖拽结束"
         case .shortcut:
             let trimmed = keyLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return trimmed.isEmpty ? "快捷键" : trimmed
+        case .speech:
+            return "口述"
         case .visualPeak:
             return "变化 Δ\(deltaPercent ?? 0)%"
         case .uniformFallback:

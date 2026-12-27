@@ -37,8 +37,8 @@ final class RecordingDrawOverlayController {
     @discardableResult
     func start() -> CGWindowID? {
         if isStopped { return nil }
-        if let existing = window, existing.windowNumber > 0 {
-            return CGWindowID(existing.windowNumber)
+        if let existing = window, existing.windowNumber > 0, let wid = CGWindowID(exactly: existing.windowNumber) {
+            return wid
         }
 
         let win = RecordingDrawOverlayWindow(
@@ -83,13 +83,13 @@ final class RecordingDrawOverlayController {
         window = win
         canvasView = canvas
 
-        let windowID = CGWindowID(win.windowNumber)
+        let windowID = win.windowNumber > 0 ? CGWindowID(exactly: win.windowNumber) : nil
         Log.event(.recording, "recording.drawOverlay.start", [
-            "windowID": "\(windowID)",
+            "windowID": "\(windowID ?? 0)",
             "regionW": String(format: "%.0f", regionGlobal.width),
             "regionH": String(format: "%.0f", regionGlobal.height),
         ])
-        return windowID > 0 ? windowID : nil
+        return windowID
     }
 
     /// 切换画板标注交互态
@@ -420,7 +420,13 @@ private final class RecordingDrawCanvasView: NSView {
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
-    var isDrawingMode = false
+    var isDrawingMode = false {
+        didSet {
+            if oldValue != isDrawingMode {
+                updateTrackingAreas()
+            }
+        }
+    }
     var strokes: [LiveAnnotationStroke] = []
     var laserPointer: CGPoint?
     var laserTrail: [LiveLaserPoint] = []
@@ -451,7 +457,9 @@ private final class RecordingDrawCanvasView: NSView {
         super.updateTrackingAreas()
         if let trackingArea {
             removeTrackingArea(trackingArea)
+            self.trackingArea = nil
         }
+        guard isDrawingMode else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],

@@ -17,6 +17,8 @@ struct TestRecordingMotionDiagnosticsMain {
             try test8RenderSummaryTextCompactAndFrameTable()
             try test9MCPProtocolCropROIAndSamplingModeParsers()
             try test10BaselineVisionTokensAndDiagnosticsCodable()
+            try test11EighteenMixedEventsNoTruncation()
+            try test12SuggestedCropROIFallbackAndUniformGuard()
             print("[TestRecordingMotionDiagnostics] ALL PASS ✅")
         } catch {
             print("[TestRecordingMotionDiagnostics] FAILED ❌: \(error)")
@@ -604,6 +606,161 @@ struct TestRecordingMotionDiagnosticsMain {
         try expectEqual(legacyDiag.schemaVersion, 1, "缺键 JSON schemaVersion 默认 1")
         try expectEqual(legacyDiag.staticBackgroundPercent, 100, "缺键 JSON staticBackgroundPercent 默认 100")
         try expectEqual(legacyDiag.activeSegments, [], "缺键 JSON activeSegments 默认空")
+        try expectOptionalEqual(legacyDiag.motionDensityGrid, nil, "缺键 JSON motionDensityGrid 默认 nil")
+        try expectOptionalEqual(legacyDiag.suggestedCropROI, nil, "缺键 JSON suggestedCropROI 默认 nil")
+        try expectOptionalEqual(legacyDiag.suggestedCropReason, nil, "缺键 JSON suggestedCropReason 默认 nil")
+    }
+
+    // MARK: - 场景 11：18 条混合事件在 renderSummaryText 中 100% 展示无折叠
+
+    static func test11EighteenMixedEventsNoTruncation() throws {
+        print("[TestRecordingMotionDiagnostics] 场景11: 18 条混合事件完整展示无早折")
+
+        let box = NormalizedCropROI(x: 0.2, y: 0.2, width: 0.3, height: 0.3)!
+        let diag = RecordingMotionAnalyzer.analyze(
+            samples: [
+                VideoMotionFrameSample(timestamp: 0.0, dtSeconds: 0.0, madScore: 0.04, changedRatio: 0.05, changedBBox: box),
+                VideoMotionFrameSample(timestamp: 10.0, dtSeconds: 0.1, madScore: 0.04, changedRatio: 0.05, changedBBox: box),
+            ],
+            durationSeconds: 15.0,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            nominalFPS: 30,
+            actualFrameCount: 450
+        )
+
+        var events: [RecordingTelemetryEvent] = []
+        for i in 0..<14 {
+            let t = 0.5 + Double(i) * 0.7
+            if i == 3 {
+                events.append(RecordingTelemetryEvent(timestamp: t, kind: .rightClick, normalizedX: 0.60, normalizedY: 0.40))
+            } else {
+                events.append(RecordingTelemetryEvent(timestamp: t, kind: .leftClick, normalizedX: 0.30, normalizedY: 0.25))
+            }
+        }
+        events.append(RecordingTelemetryEvent(timestamp: 11.20, kind: .doubleClick, normalizedX: 0.48, normalizedY: 0.12))
+        events.append(RecordingTelemetryEvent(
+            timestamp: 12.10,
+            kind: .drag,
+            normalizedX: 0.50,
+            normalizedY: 0.08,
+            endNormalizedX: 0.52,
+            endNormalizedY: 0.55,
+            durationSeconds: 0.62
+        ))
+        events.append(RecordingTelemetryEvent(timestamp: 13.50, kind: .shortcut, keyLabel: "⌘S"))
+        events.append(RecordingTelemetryEvent(timestamp: 14.20, kind: .shortcut, keyLabel: "↩"))
+        try expectEqual(events.count, 18, "构造 18 条混合事件")
+
+        let summary = RecordingMotionAnalyzer.renderSummaryText(
+            diagnostics: diag,
+            range: VideoTrimRange.full(duration: 15.0),
+            events: events,
+            sourceApp: "Safari",
+            captureID: "cap-18ev"
+        )
+        try expectTrue(summary.contains("交互事件(18):"), "标明 18 条事件")
+        try expectTrue(!summary.contains("(+"), "18 条事件不得被折叠")
+        try expectTrue(summary.contains("click(0.30,0.25)"), "包含 click 格式")
+        try expectTrue(summary.contains("right_click(0.60,0.40)"), "包含 right_click 格式")
+        try expectTrue(summary.contains("double_click(0.48,0.12)"), "包含 double_click 格式")
+        try expectTrue(summary.contains("drag(0.50,0.08->0.52,0.55, 620ms)"), "包含 drag 起终点与毫秒时长")
+        try expectTrue(summary.contains("⌘S") && summary.contains("↩"), "包含全部快捷键")
+    }
+
+    // MARK: - 场景 12：suggestedCropROI 密度聚类、交互聚类回落与全屏均匀滚动防误裁
+
+    static func test12SuggestedCropROIFallbackAndUniformGuard() throws {
+        print("[TestRecordingMotionDiagnostics] 场景12: suggestedCropROI 密度/点击聚类回落与全屏滚动保护")
+
+        // 1. 大范围鼠标扫屏撑到 ~72% activeBBox（recommendedAutoCropROI == nil），但核心变化集中在 ~25% 区域
+        let sweepBox = NormalizedCropROI(x: 0.05, y: 0.05, width: 0.80, height: 0.80)!
+        let coreBox = NormalizedCropROI(x: 0.30, y: 0.25, width: 0.25, height: 0.25)!
+        var mixedSamples: [VideoMotionFrameSample] = []
+        for i in 0..<5 {
+            mixedSamples.append(VideoMotionFrameSample(
+                timestamp: Double(i) * 0.1,
+                dtSeconds: i == 0 ? 0 : 0.1,
+                madScore: 0.008,
+                changedRatio: 0.012,
+                changedBBox: sweepBox
+            ))
+        }
+        for i in 5..<15 {
+            mixedSamples.append(VideoMotionFrameSample(
+                timestamp: Double(i) * 0.1,
+                dtSeconds: 0.1,
+                madScore: 0.08,
+                changedRatio: 0.14,
+                changedBBox: coreBox
+            ))
+        }
+        let mixedDiag = RecordingMotionAnalyzer.analyze(
+            samples: mixedSamples,
+            durationSeconds: 1.5,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            nominalFPS: 30,
+            actualFrameCount: 45
+        )
+        try expectOptionalEqual(mixedDiag.recommendedAutoCropROI, nil, "大范围扫屏 strict recommendedAutoCropROI 仍应为 nil")
+        let densityROI = try unwrap(mixedDiag.suggestedCropROI, "密度核心聚类应产出 suggestedCropROI")
+        try expectOptionalEqual(mixedDiag.suggestedCropReason, "motion_density_cluster", "来源应为 motion_density_cluster")
+        try expectTrue(densityROI.area <= 0.65, "suggestedCropROI 面积 <= 0.65")
+        try expectTrue(densityROI.x <= 0.32 && densityROI.x + densityROI.width >= 0.53, "覆盖核心区域水平范围")
+
+        let mixedSummary = RecordingMotionAnalyzer.renderSummaryText(
+            diagnostics: mixedDiag,
+            range: VideoTrimRange.full(duration: 1.5),
+            events: [],
+            sourceApp: "Arc",
+            captureID: "cap-sweep"
+        )
+        try expectTrue(mixedSummary.contains("suggested_crop_roi"), "摘要应输出 suggested_crop_roi")
+        try expectTrue(mixedSummary.contains("motion_density_cluster"), "摘要应标明聚类来源")
+        try expectTrue(mixedSummary.contains("auto_crop=true"), "下一步建议应附带 auto_crop=true")
+
+        // 2. 仅有全屏均匀滚动 + 密集点击群 -> 回落 interaction_cluster
+        let fullBox = NormalizedCropROI(x: 0.05, y: 0.05, width: 0.85, height: 0.85)!
+        let uniformSamples = [
+            VideoMotionFrameSample(timestamp: 0.0, dtSeconds: 0.0, madScore: 0.20, changedRatio: 0.70, changedBBox: fullBox),
+            VideoMotionFrameSample(timestamp: 0.2, dtSeconds: 0.2, madScore: 0.20, changedRatio: 0.70, changedBBox: fullBox),
+        ]
+        let clusterEvents = [
+            RecordingTelemetryEvent(timestamp: 0.1, kind: .leftClick, normalizedX: 0.60, normalizedY: 0.20),
+            RecordingTelemetryEvent(timestamp: 0.3, kind: .leftClick, normalizedX: 0.65, normalizedY: 0.25),
+            RecordingTelemetryEvent(timestamp: 0.5, kind: .leftClick, normalizedX: 0.62, normalizedY: 0.22),
+            RecordingTelemetryEvent(timestamp: 0.7, kind: .leftClick, normalizedX: 0.10, normalizedY: 0.90), // 离群点
+        ]
+        let uniformWithClicks = RecordingMotionAnalyzer.analyze(
+            samples: uniformSamples,
+            durationSeconds: 1.0,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            nominalFPS: 30,
+            actualFrameCount: 30,
+            events: clusterEvents
+        )
+        try expectOptionalEqual(uniformWithClicks.recommendedAutoCropROI, nil, "全屏变化 strict 仍为 nil")
+        let interactionROI = try unwrap(uniformWithClicks.suggestedCropROI, "有点击群时回落 interaction_cluster")
+        try expectOptionalEqual(uniformWithClicks.suggestedCropReason, "interaction_cluster", "来源应为 interaction_cluster")
+        try expectTrue(interactionROI.area <= 0.65, "interaction_cluster 面积 <= 0.65")
+        try expectTrue(interactionROI.x > 0.35 && interactionROI.y < 0.30, "剔除离群点后应聚焦右上点击群")
+
+        // 3. 真正全屏均匀滚动且无点击 -> 安全返回 nil
+        let pureUniform = RecordingMotionAnalyzer.analyze(
+            samples: uniformSamples,
+            durationSeconds: 1.0,
+            pixelWidth: 1920,
+            pixelHeight: 1080,
+            nominalFPS: 30,
+            actualFrameCount: 30,
+            motionDensityGrid: Array(repeating: 1.0, count: 256),
+            events: []
+        )
+        try expectOptionalEqual(pureUniform.recommendedAutoCropROI, nil, "纯全屏均匀滚动 strict 为 nil")
+        try expectOptionalEqual(pureUniform.suggestedCropROI, nil, "纯全屏均匀滚动无点击 suggested 也必须为 nil")
+        try expectOptionalEqual(pureUniform.suggestedCropReason, nil, "纯全屏均匀滚动 reason 为 nil")
     }
 
     // MARK: - 断言工具

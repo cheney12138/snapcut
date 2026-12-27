@@ -155,7 +155,7 @@ final class HistorySpotlightPanel: NSObject {
         static let gridGapH: CGFloat = 12
         static let gridGapV: CGFloat = 12
         static let cardHeight: CGFloat = 188
-        static let thumbMaxSide: CGFloat = 440
+        static let thumbMaxSide: CGFloat = 260
         /// 胶囊栏最多展示的高频来源 App 个数
         static let maxAppChips: Int = 6
         /// 星标快捷键在设置里尚未注册时的产品约定回落（Wave 2 会写进 AppSettings 默认表）
@@ -229,11 +229,27 @@ final class HistorySpotlightPanel: NSObject {
     var isBatchSelectMode = false
     /// 上一次勾选的锚点记录 ID（供 ⇧+Click 连续范围勾选）
     var lastCheckedAnchorID: String?
-    var cardPool: [HistoryCardView] = []
+    /// 当前布局周期算出的单卡宽度（供纯数学 O(1) 计算任意卡片 frame）
+    var currentGridCardWidth: CGFloat = floor(
+        (Spec.panelWidth - Spec.gridPaddingH * 2 - Spec.gridGapH * CGFloat(Spec.columns - 1)) / CGFloat(Spec.columns)
+    )
+    /// 当前挂载并展示中的可见 + 缓冲卡片
+    var activeCardsByIndex: [Int: HistoryCardView] = [:]
+    /// 已回收可复用的离屏卡片
+    var reusableCardPool: [HistoryCardView] = []
+    /// 录屏文件存在性缓存（按路径缓存，避免滑动复用时反复 syscall）
+    var mediaFileExistsCache: [String: Bool] = [:]
     var thumbnailCache: [String: NSImage] = [:]
+    /// 按需缩略图增量加载状态（仅请求可视 + 上下 2 行预取窗口）
+    var inFlightThumbnailIDs: Set<String> = []
+    var thumbnailLoadTasks: [String: Task<Void, Never>] = [:]
+    var pendingThumbnailRecords: [HistoryRecord] = []
+    var isGridLiveScrolling = false
+    var isUpdatingGridLayout = false
 
-    /// 本轮异步补图任务（每次重新 applySearch / dismiss 都要取消上一轮）
-    var thumbnailLoadTask: Task<Void, Never>?
+    nonisolated(unsafe) var gridBoundsObserver: NSObjectProtocol?
+    nonisolated(unsafe) var gridWillLiveScrollObserver: NSObjectProtocol?
+    nonisolated(unsafe) var gridDidEndLiveScrollObserver: NSObjectProtocol?
 
     var isPresented = false
     var isContextMenuOpen = false
@@ -258,6 +274,18 @@ final class HistorySpotlightPanel: NSObject {
 
     override init() {
         super.init()
+    }
+
+    deinit {
+        if let gridBoundsObserver {
+            NotificationCenter.default.removeObserver(gridBoundsObserver)
+        }
+        if let gridWillLiveScrollObserver {
+            NotificationCenter.default.removeObserver(gridWillLiveScrollObserver)
+        }
+        if let gridDidEndLiveScrollObserver {
+            NotificationCenter.default.removeObserver(gridDidEndLiveScrollObserver)
+        }
     }
 
     // MARK: - 公开 API
@@ -339,6 +367,7 @@ final class HistorySpotlightPanel: NSObject {
         dragResignGraceUntil = .distantPast
         allRecords = callbacks.loadRecords()
         allTextRecords = callbacks.textCallbacks?.loadRecords() ?? []
+        mediaFileExistsCache.removeAll(keepingCapacity: true)
         // 只剔除已不存在记录的失效缩略图，其余保留（上一轮的图直接复用，免二次解码）
         let validIDs = Set(allRecords.map(\.id))
         thumbnailCache = thumbnailCache.filter { validIDs.contains($0.key) }
@@ -351,21 +380,60 @@ final class HistorySpotlightPanel: NSObject {
 
         installEventMonitors()
 
-        panel.orderFrontRegardless()
-        panel.makeKeyAndOrderFront(nil)
-        focusSearchField()
         let activeEpoch = presentationEpoch
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible, self.presentationEpoch == activeEpoch else { return }
+        let presentPanelNow: @MainActor () -> Void = { [weak self] in
+            guard let self, self.isPresented, self.presentationEpoch == activeEpoch, let panel = self.panel else {
+                return
+            }
+            panel.orderFrontRegardless()
+            panel.makeKeyAndOrderFront(nil)
             self.focusSearchField()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isVisible, self.presentationEpoch == activeEpoch else { return }
+                self.focusSearchField()
+            }
+
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = DesignTokens.Motion.enterDuration
+                ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                panel.animator().alphaValue = 1
+                if !reduce {
+                    panel.animator().setFrame(targetFrame, display: true)
+                }
+            }
         }
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = DesignTokens.Motion.enterDuration
-            ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-            panel.animator().alphaValue = 1
-            if !reduce {
-                panel.animator().setFrame(targetFrame, display: true)
+        // 首屏防闪白栅栏：日常 99% 命中热缓存直接 0ms 弹出；
+        // 仅当极少数冷启动/特殊筛选导致首屏前 6 张有缺失时，最多等 45ms 并发填图后再优雅淡入
+        let missingFirstScreen: [HistoryRecord] = (activeTab == .visual)
+            ? matches.prefix(Spec.columns * 2).map(\.record).filter { thumbnailCache[$0.id] == nil }
+            : []
+
+        if missingFirstScreen.isEmpty {
+            presentPanelNow()
+        } else {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                var didPresent = false
+                let timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 45_000_000)
+                    guard !Task.isCancelled, self != nil, !didPresent else { return }
+                    didPresent = true
+                    presentPanelNow()
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    for record in missingFirstScreen {
+                        group.addTask { [weak self] in
+                            await self?.loadAndApplyThumbnail(record, epoch: activeEpoch)
+                        }
+                    }
+                    await group.waitForAll()
+                }
+                timeoutTask.cancel()
+                if !didPresent {
+                    didPresent = true
+                    presentPanelNow()
+                }
             }
         }
 
@@ -450,6 +518,7 @@ final class HistorySpotlightPanel: NSObject {
         let previousTextID = selectedTextMatch?.record.id
         allRecords = callbacks.loadRecords()
         allTextRecords = callbacks.textCallbacks?.loadRecords() ?? []
+        mediaFileExistsCache.removeAll(keepingCapacity: true)
 
         // 仅清理已不存在记录的缩略图缓存，保留现有图片避免重绘闪烁
         let validIDs = Set(allRecords.map(\.id))
@@ -683,14 +752,19 @@ final class HistorySpotlightPanel: NSObject {
         container.addSubview(chips)
         filterBar = chips
 
-        // 2) 中央 3 列滚动网格区
+        // 2) 中央 3 列滚动网格区（纯硬件 layer-backed 路径 + 滚动生命周期监听）
         let scroll = NSScrollView()
+        scroll.wantsLayer = true
+        scroll.layerContentsRedrawPolicy = .onSetNeedsDisplay
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.borderType = .noBorder
+        scroll.contentView.wantsLayer = true
+        scroll.contentView.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        scroll.contentView.postsBoundsChangedNotifications = true
         scroll.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(scroll)
         scrollView = scroll
@@ -698,6 +772,7 @@ final class HistorySpotlightPanel: NSObject {
         let doc = SpotlightFlippedView(frame: NSRect(x: 0, y: 0, width: Spec.panelWidth, height: 300))
         scroll.documentView = doc
         gridDocumentView = doc
+        installGridScrollObservers()
 
         let textSplit = TextClipboardSplitView()
         textSplit.isHidden = true
@@ -1119,6 +1194,7 @@ final class HistorySpotlightPanel: NSObject {
         isPresented = false
         isContextMenuOpen = false
         isDragSuspended = false
+        isGridLiveScrolling = false
         dragResignGraceUntil = .distantPast
         checkedRecordOrder = []
         isBatchSelectMode = false
@@ -1126,8 +1202,7 @@ final class HistorySpotlightPanel: NSObject {
         presentationEpoch += 1
         let epoch = presentationEpoch
 
-        thumbnailLoadTask?.cancel()
-        thumbnailLoadTask = nil
+        cancelAllThumbnailLoads()
 
         removeEventMonitors()
         textSplitView?.resetTransientJSONViewState()
@@ -1149,14 +1224,21 @@ final class HistorySpotlightPanel: NSObject {
         let releaseTransientResources: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
             self.thumbnailCache.removeAll(keepingCapacity: false)
-            for card in self.cardPool {
+            self.mediaFileExistsCache.removeAll(keepingCapacity: false)
+            self.cancelAllThumbnailLoads()
+            for card in self.activeCardsByIndex.values {
+                card.prepareForReuse()
+                self.reusableCardPool.append(card)
+            }
+            self.activeCardsByIndex.removeAll(keepingCapacity: false)
+            for card in self.reusableCardPool {
                 card.clearThumbnail()
             }
-            if self.cardPool.count > 12 {
-                for card in self.cardPool[12...] {
+            if self.reusableCardPool.count > 15 {
+                for card in self.reusableCardPool[15...] {
                     card.removeFromSuperview()
                 }
-                self.cardPool.removeSubrange(12...)
+                self.reusableCardPool.removeSubrange(15...)
             }
         }
 

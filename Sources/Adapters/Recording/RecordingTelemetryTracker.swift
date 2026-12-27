@@ -19,6 +19,20 @@ import Foundation
 final class RecordingTelemetryTracker {
     private static let maxEvents = 500
     private static let dedupWindow: TimeInterval = 0.03
+    private static let dedupLocationTolerance: CGFloat = 2.0
+    private static let dragMinDistancePoints: CGFloat = 8.0
+    private static let dragMinDurationSeconds: TimeInterval = 0.04
+    private static let doubleClickMaxInterval: TimeInterval = 0.38
+    private static let doubleClickReplaceWindow: TimeInterval = 0.45
+    private static let doubleClickMaxNormalizedDistance: Double = 0.025
+
+    private struct PendingLeftPress {
+        let timestamp: TimeInterval
+        let globalLocation: CGPoint
+        let nx: Double
+        let ny: Double
+        let clickCount: Int
+    }
 
     private var isActive = false
     private var isPaused = false
@@ -27,6 +41,12 @@ final class RecordingTelemetryTracker {
     private var startMonotonic: TimeInterval = 0
     private var accumulatedPausedDuration: TimeInterval = 0
     private var pauseBeganAt: TimeInterval?
+
+    private var pendingLeftPress: PendingLeftPress?
+    private var lastLeftDownTime: TimeInterval?
+    private var lastLeftDownLocation: CGPoint?
+    private var lastLeftUpTime: TimeInterval?
+    private var lastLeftUpLocation: CGPoint?
 
     private var events: [RecordingTelemetryEvent] = []
     nonisolated(unsafe) private var monitors: [Any] = []
@@ -84,6 +104,16 @@ final class RecordingTelemetryTracker {
     func setPaused(_ paused: Bool) {
         guard isActive, isPaused != paused else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        if paused, let down = pendingLeftPress {
+            pendingLeftPress = nil
+            appendEvent(RecordingTelemetryEvent(
+                timestamp: down.timestamp,
+                kind: .leftClick,
+                normalizedX: down.nx,
+                normalizedY: down.ny,
+                keyLabel: nil
+            ))
+        }
         isPaused = paused
         if paused {
             pauseBeganAt = now
@@ -109,6 +139,11 @@ final class RecordingTelemetryTracker {
         }
 
         let duration = max(0, now - startMonotonic - accumulatedPausedDuration)
+        if let down = pendingLeftPress {
+            pendingLeftPress = nil
+            resolvePendingLeftPress(down, upLocation: NSEvent.mouseLocation, upTime: max(down.timestamp, duration))
+        }
+
         let snapshot = RecordingTelemetryFile(
             schemaVersion: 1,
             duration: duration,
@@ -137,19 +172,21 @@ final class RecordingTelemetryTracker {
     // MARK: - 监听器管理
 
     private func installMonitors() {
-        let mouseMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let mouseMask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown]
         let globalMouse = NSEvent.addGlobalMonitorForEvents(matching: mouseMask) { [weak self] event in
             let type = event.type
+            let clickCount = event.clickCount
             let location = NSEvent.mouseLocation
             MainActor.assumeIsolated {
-                self?.handleMouseDown(type: type, globalLocation: location)
+                self?.handleMouseEvent(type: type, globalLocation: location, clickCount: clickCount)
             }
         }
         let localMouse = NSEvent.addLocalMonitorForEvents(matching: mouseMask) { [weak self] event in
             let type = event.type
+            let clickCount = event.clickCount
             let location = NSEvent.mouseLocation
             MainActor.assumeIsolated {
-                self?.handleMouseDown(type: type, globalLocation: location)
+                self?.handleMouseEvent(type: type, globalLocation: location, clickCount: clickCount)
             }
             return event
         }
@@ -207,38 +244,205 @@ final class RecordingTelemetryTracker {
         startMonotonic = 0
         accumulatedPausedDuration = 0
         pauseBeganAt = nil
+        pendingLeftPress = nil
+        lastLeftDownTime = nil
+        lastLeftDownLocation = nil
+        lastLeftUpTime = nil
+        lastLeftUpLocation = nil
         events.removeAll()
         didLogSecureInputSuppression = false
     }
 
     // MARK: - 事件处理
 
-    private func handleMouseDown(type: NSEvent.EventType, globalLocation: CGPoint) {
+    private func handleMouseEvent(type: NSEvent.EventType, globalLocation: CGPoint, clickCount: Int) {
         guard isActive, !isPaused else { return }
 
-        let nx: Double
-        let ny: Double
-        if let layout = multiDisplayLayout {
-            guard let mapped = layout.mapGlobalPointToNormalizedCanvas(globalLocation) else { return }
-            nx = Double(mapped.x)
-            ny = Double(mapped.y)
-        } else {
-            guard regionGlobal.contains(globalLocation) else { return }
-            let rawNX = (globalLocation.x - regionGlobal.minX) / max(1, regionGlobal.width)
-            let rawNY = (regionGlobal.maxY - globalLocation.y) / max(1, regionGlobal.height)
-            nx = min(max(0.0, Double(rawNX)), 1.0)
-            ny = min(max(0.0, Double(rawNY)), 1.0)
+        let timestamp = effectiveTimestamp()
+        switch type {
+        case .rightMouseDown:
+            guard let (nx, ny) = mapPointIfInside(globalLocation) else { return }
+            appendEvent(RecordingTelemetryEvent(
+                timestamp: timestamp,
+                kind: .rightClick,
+                normalizedX: nx,
+                normalizedY: ny,
+                keyLabel: nil
+            ))
+        case .leftMouseDown:
+            if isDuplicateMouseEvent(
+                lastTime: lastLeftDownTime,
+                lastLocation: lastLeftDownLocation,
+                currentTime: timestamp,
+                currentLocation: globalLocation
+            ) {
+                return
+            }
+            lastLeftDownTime = timestamp
+            lastLeftDownLocation = globalLocation
+
+            guard let (nx, ny) = mapPointIfInside(globalLocation) else { return }
+            if let unclosed = pendingLeftPress {
+                appendEvent(RecordingTelemetryEvent(
+                    timestamp: unclosed.timestamp,
+                    kind: .leftClick,
+                    normalizedX: unclosed.nx,
+                    normalizedY: unclosed.ny,
+                    keyLabel: nil
+                ))
+            }
+            pendingLeftPress = PendingLeftPress(
+                timestamp: timestamp,
+                globalLocation: globalLocation,
+                nx: nx,
+                ny: ny,
+                clickCount: clickCount
+            )
+        case .leftMouseUp:
+            if isDuplicateMouseEvent(
+                lastTime: lastLeftUpTime,
+                lastLocation: lastLeftUpLocation,
+                currentTime: timestamp,
+                currentLocation: globalLocation
+            ) {
+                return
+            }
+            lastLeftUpTime = timestamp
+            lastLeftUpLocation = globalLocation
+
+            guard let down = pendingLeftPress else { return }
+            pendingLeftPress = nil
+            resolvePendingLeftPress(down, upLocation: globalLocation, upTime: timestamp)
+        default:
+            break
+        }
+    }
+
+    private func resolvePendingLeftPress(_ down: PendingLeftPress, upLocation: CGPoint, upTime: TimeInterval) {
+        let pointDist = hypot(upLocation.x - down.globalLocation.x, upLocation.y - down.globalLocation.y)
+        let elapsed = max(0, upTime - down.timestamp)
+
+        if pointDist >= Self.dragMinDistancePoints && elapsed >= Self.dragMinDurationSeconds {
+            let (endNX, endNY) = mapPointClamped(upLocation, fallbackX: down.nx, fallbackY: down.ny)
+            appendEvent(RecordingTelemetryEvent(
+                timestamp: down.timestamp,
+                kind: .drag,
+                normalizedX: down.nx,
+                normalizedY: down.ny,
+                keyLabel: nil,
+                endNormalizedX: endNX,
+                endNormalizedY: endNY,
+                durationSeconds: elapsed
+            ))
+            return
         }
 
-        let timestamp = effectiveTimestamp()
-        let kind: RecordingTelemetryEvent.Kind = type == .rightMouseDown ? .rightClick : .leftClick
+        let lastLeftClickDistance: (dt: TimeInterval, dist: Double)?
+        if let last = events.last,
+           last.kind == .leftClick,
+           let lx = last.normalizedX,
+           let ly = last.normalizedY {
+            lastLeftClickDistance = (
+                dt: down.timestamp - last.timestamp,
+                dist: hypot(down.nx - lx, down.ny - ly)
+            )
+        } else {
+            lastLeftClickDistance = nil
+        }
+
+        let isDoubleByTiming = lastLeftClickDistance.map {
+            $0.dt >= 0 && $0.dt <= Self.doubleClickMaxInterval && $0.dist <= Self.doubleClickMaxNormalizedDistance
+        } ?? false
+
+        if down.clickCount >= 2 || isDoubleByTiming {
+            let doubleEvent = RecordingTelemetryEvent(
+                timestamp: down.timestamp,
+                kind: .doubleClick,
+                normalizedX: down.nx,
+                normalizedY: down.ny,
+                keyLabel: nil
+            )
+            if let match = lastLeftClickDistance,
+               match.dt >= 0,
+               match.dt <= Self.doubleClickReplaceWindow,
+               match.dist <= Self.doubleClickMaxNormalizedDistance {
+                events[events.count - 1] = doubleEvent
+            } else {
+                appendEvent(doubleEvent)
+            }
+            return
+        }
+
         appendEvent(RecordingTelemetryEvent(
-            timestamp: timestamp,
-            kind: kind,
-            normalizedX: nx,
-            normalizedY: ny,
+            timestamp: down.timestamp,
+            kind: .leftClick,
+            normalizedX: down.nx,
+            normalizedY: down.ny,
             keyLabel: nil
         ))
+    }
+
+    private func mapPointIfInside(_ globalLocation: CGPoint) -> (Double, Double)? {
+        if let layout = multiDisplayLayout {
+            guard let mapped = layout.mapGlobalPointToNormalizedCanvas(globalLocation) else { return nil }
+            return (Double(mapped.x), Double(mapped.y))
+        }
+        guard regionGlobal.contains(globalLocation) else { return nil }
+        let rawNX = (globalLocation.x - regionGlobal.minX) / max(1, regionGlobal.width)
+        let rawNY = (regionGlobal.maxY - globalLocation.y) / max(1, regionGlobal.height)
+        return (
+            min(max(0.0, Double(rawNX)), 1.0),
+            min(max(0.0, Double(rawNY)), 1.0)
+        )
+    }
+
+    private func mapPointClamped(_ globalLocation: CGPoint, fallbackX: Double, fallbackY: Double) -> (Double, Double) {
+        if let layout = multiDisplayLayout {
+            if let mapped = layout.mapGlobalPointToNormalizedCanvas(globalLocation) {
+                return (Double(mapped.x), Double(mapped.y))
+            }
+            guard let nearestSlot = layout.slots.min(by: { lhs, rhs in
+                Self.squaredDistance(from: globalLocation, to: lhs.sourceFrameGlobal)
+                    < Self.squaredDistance(from: globalLocation, to: rhs.sourceFrameGlobal)
+            }) else {
+                return (fallbackX, fallbackY)
+            }
+            let f = nearestSlot.sourceFrameGlobal
+            let clamped = CGPoint(
+                x: min(max(f.minX, globalLocation.x), f.maxX),
+                y: min(max(f.minY, globalLocation.y), f.maxY)
+            )
+            if let mapped = layout.mapGlobalPointToNormalizedCanvas(clamped) {
+                return (Double(mapped.x), Double(mapped.y))
+            }
+            return (fallbackX, fallbackY)
+        }
+
+        let rawNX = (globalLocation.x - regionGlobal.minX) / max(1, regionGlobal.width)
+        let rawNY = (regionGlobal.maxY - globalLocation.y) / max(1, regionGlobal.height)
+        return (
+            min(max(0.0, Double(rawNX)), 1.0),
+            min(max(0.0, Double(rawNY)), 1.0)
+        )
+    }
+
+    private func isDuplicateMouseEvent(
+        lastTime: TimeInterval?,
+        lastLocation: CGPoint?,
+        currentTime: TimeInterval,
+        currentLocation: CGPoint
+    ) -> Bool {
+        guard let lastTime, let lastLocation else { return false }
+        return abs(currentTime - lastTime) < Self.dedupWindow
+            && hypot(currentLocation.x - lastLocation.x, currentLocation.y - lastLocation.y) < Self.dedupLocationTolerance
+    }
+
+    private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let clampedX = min(max(rect.minX, point.x), rect.maxX)
+        let clampedY = min(max(rect.minY, point.y), rect.maxY)
+        let dx = point.x - clampedX
+        let dy = point.y - clampedY
+        return dx * dx + dy * dy
     }
 
     private func handleKeyDown(
@@ -292,10 +496,19 @@ final class RecordingTelemetryTracker {
             }
             guard existing.kind == candidate.kind else { continue }
             switch candidate.kind {
-            case .leftClick, .rightClick:
+            case .leftClick, .rightClick, .doubleClick:
                 if let cx = candidate.normalizedX, let cy = candidate.normalizedY,
                    let ex = existing.normalizedX, let ey = existing.normalizedY,
                    abs(cx - ex) < 0.001, abs(cy - ey) < 0.001 {
+                    return true
+                }
+            case .drag:
+                if let cx = candidate.normalizedX, let cy = candidate.normalizedY,
+                   let ex = existing.normalizedX, let ey = existing.normalizedY,
+                   let cex = candidate.endNormalizedX, let cey = candidate.endNormalizedY,
+                   let eex = existing.endNormalizedX, let eey = existing.endNormalizedY,
+                   abs(cx - ex) < 0.001, abs(cy - ey) < 0.001,
+                   abs(cex - eex) < 0.001, abs(cey - eey) < 0.001 {
                     return true
                 }
             case .shortcut:

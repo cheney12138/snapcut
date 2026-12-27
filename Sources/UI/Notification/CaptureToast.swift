@@ -178,6 +178,7 @@ enum CaptureToast {
         panel.backgroundColor = .clear
         panel.hasShadow = false
         panel.ignoresMouseEvents = ignoresMouseEvents
+        panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
         return panel

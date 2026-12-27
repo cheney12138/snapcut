@@ -14,6 +14,9 @@ struct TestStoryboardPlannerMain {
             try test5StaticVideoUniformFallback()
             try test6AdaptiveGridLayoutsAndConstraints()
             try test7TelemetryCodableAndTimelineSummary()
+            try test8DoubleClickAndDragCodableAndLegacyCompat()
+            try test9TelemetryNormalizerDoubleClickFolding()
+            try test10DoubleClickAndDragStoryboardPlanning()
             print("[TestStoryboardPlanner] ALL PASS ✅")
         } catch {
             print("[TestStoryboardPlanner] FAILED ❌: \(error)")
@@ -342,6 +345,172 @@ struct TestStoryboardPlannerMain {
             frames: frames
         )
         try expectTrue(summaryNoApp.hasPrefix("[Snapcut AI 分镜 · 4.0s · 5 帧]\n"), "无 sourceApp 时不附加多余分隔符")
+    }
+
+    // MARK: - 场景 8：doubleClick & drag 编解码与旧版 JSON 向后兼容
+
+    static func test8DoubleClickAndDragCodableAndLegacyCompat() throws {
+        print("[TestStoryboardPlanner] 场景8: doubleClick / drag 编解码与旧版 Sidecar JSON 兼容")
+
+        let file = RecordingTelemetryFile(
+            schemaVersion: 2,
+            duration: 15.0,
+            events: [
+                RecordingTelemetryEvent(timestamp: 1.24, kind: .leftClick, normalizedX: 0.45, normalizedY: 0.32),
+                RecordingTelemetryEvent(timestamp: 3.10, kind: .doubleClick, normalizedX: 0.48, normalizedY: 0.12),
+                RecordingTelemetryEvent(
+                    timestamp: 4.10,
+                    kind: .drag,
+                    normalizedX: 0.50,
+                    normalizedY: 0.08,
+                    keyLabel: nil,
+                    endNormalizedX: 0.52,
+                    endNormalizedY: 0.55,
+                    durationSeconds: 0.62
+                ),
+                RecordingTelemetryEvent(timestamp: 6.10, kind: .shortcut, keyLabel: "⌘S"),
+            ]
+        )
+
+        let data = try JSONEncoder().encode(file)
+        let decoded = try JSONDecoder().decode(RecordingTelemetryFile.self, from: data)
+        try expectEqual(decoded, file, "含 doubleClick/drag 的 Sidecar Codable 往返一致")
+        try expectTrue(decoded.events[0].isPointerInteraction, "leftClick isPointerInteraction")
+        try expectTrue(decoded.events[1].isPointerInteraction, "doubleClick isPointerInteraction")
+        try expectTrue(decoded.events[2].isPointerInteraction, "drag isPointerInteraction")
+        try expectTrue(!decoded.events[3].isPointerInteraction, "shortcut 非指针交互")
+
+        // 越界 / NaN 坐标钳位校验
+        let clampedEvent = RecordingTelemetryEvent(
+            timestamp: 1.0,
+            kind: .drag,
+            normalizedX: -0.2,
+            normalizedY: 1.3,
+            endNormalizedX: 1.5,
+            endNormalizedY: .nan,
+            durationSeconds: 0.4
+        )
+        try expectEqual(clampedEvent.startNormalizedPoint, CGPoint(x: 0.0, y: 1.0), "startNormalizedPoint 钳位")
+        try expectTrue(clampedEvent.endNormalizedPoint == nil, "含 NaN 的 endNormalizedPoint 返回 nil")
+
+        // 旧版 JSON（不含 endNormalizedX/Y/durationSeconds）解码 100% 兼容
+        let legacyJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "duration": 5.0,
+          "events": [
+            {"timestamp": 0.5, "kind": "leftClick", "normalizedX": 0.25, "normalizedY": 0.75},
+            {"timestamp": 1.2, "kind": "shortcut", "keyLabel": "⌘K"}
+          ]
+        }
+        """.utf8)
+        let legacy = try JSONDecoder().decode(RecordingTelemetryFile.self, from: legacyJSON)
+        try expectEqual(legacy.events.count, 2, "旧版 JSON 解码事件数")
+        try expectTrue(legacy.events[0].endNormalizedX == nil && legacy.events[0].endNormalizedY == nil && legacy.events[0].durationSeconds == nil, "旧版 JSON 新增字段默认 nil")
+    }
+
+    // MARK: - 场景 9：RecordingTelemetryNormalizer 自动折叠旧双击且不误合并
+
+    static func test9TelemetryNormalizerDoubleClickFolding() throws {
+        print("[TestStoryboardPlanner] 场景9: RecordingTelemetryNormalizer 自动识别双击且防误合")
+
+        let events: [RecordingTelemetryEvent] = [
+            // 间隔 0.20s，距离 0.01 -> 应合并为 1 条 doubleClick（时间戳取第二次点击 1.20）
+            RecordingTelemetryEvent(timestamp: 1.20, kind: .leftClick, normalizedX: 0.51, normalizedY: 0.50),
+            RecordingTelemetryEvent(timestamp: 1.00, kind: .leftClick, normalizedX: 0.50, normalizedY: 0.50),
+            // 间隔 0.50s > 0.38 -> 不应合并
+            RecordingTelemetryEvent(timestamp: 3.00, kind: .leftClick, normalizedX: 0.20, normalizedY: 0.20),
+            RecordingTelemetryEvent(timestamp: 3.50, kind: .leftClick, normalizedX: 0.20, normalizedY: 0.20),
+            // 间隔 0.15s，但距离 0.10 > 0.025 -> 不应合并
+            RecordingTelemetryEvent(timestamp: 5.00, kind: .leftClick, normalizedX: 0.10, normalizedY: 0.10),
+            RecordingTelemetryEvent(timestamp: 5.15, kind: .leftClick, normalizedX: 0.20, normalizedY: 0.10),
+            // 显式事件保持原样
+            RecordingTelemetryEvent(timestamp: 6.00, kind: .doubleClick, normalizedX: 0.30, normalizedY: 0.30),
+            RecordingTelemetryEvent(timestamp: 7.00, kind: .drag, normalizedX: 0.40, normalizedY: 0.10, endNormalizedX: 0.40, endNormalizedY: 0.60, durationSeconds: 0.5),
+            RecordingTelemetryEvent(timestamp: 8.00, kind: .rightClick, normalizedX: 0.80, normalizedY: 0.80),
+            RecordingTelemetryEvent(timestamp: 9.00, kind: .shortcut, keyLabel: "⌘C"),
+        ]
+
+        let normalized = RecordingTelemetryNormalizer.normalize(events)
+        try expectEqual(normalized.count, 9, "仅第一组相邻同位左键合并为 doubleClick")
+        try expectEqual(normalized[0].kind, .doubleClick, "合并类型为 .doubleClick")
+        try expectApprox(normalized[0].timestamp, 1.20, "时间戳取第二次点击")
+        try expectApprox(normalized[0].normalizedX ?? -1, 0.51, "x 取第二次点击坐标")
+        try expectEqual(normalized[1].kind, .leftClick, "超时左键不合并")
+        try expectEqual(normalized[2].kind, .leftClick, "超时左键不合并")
+        try expectEqual(normalized[3].kind, .leftClick, "远距左键不合并")
+        try expectEqual(normalized[4].kind, .leftClick, "远距左键不合并")
+        try expectEqual(normalized[5].kind, .doubleClick, "显式 doubleClick 保留")
+        try expectEqual(normalized[6].kind, .drag, "显式 drag 保留")
+        try expectEqual(normalized[7].kind, .rightClick, "显式 rightClick 保留")
+        try expectEqual(normalized[8].kind, .shortcut, "显式 shortcut 保留")
+    }
+
+    // MARK: - 场景 10：doubleClick & drag 分镜规划（.event 与 .dense）及摘要格式
+
+    static func test10DoubleClickAndDragStoryboardPlanning() throws {
+        print("[TestStoryboardPlanner] 场景10: doubleClick / drag .event 与 .dense 规划及摘要格式")
+
+        let range = VideoTrimRange.full(duration: 8.0)
+        // 前两条为旧 Sidecar 连续左键（应在 planFrames 内被自动归一化为 doubleClick）
+        let events: [RecordingTelemetryEvent] = [
+            RecordingTelemetryEvent(timestamp: 1.50, kind: .leftClick, normalizedX: 0.48, normalizedY: 0.12),
+            RecordingTelemetryEvent(timestamp: 1.68, kind: .leftClick, normalizedX: 0.48, normalizedY: 0.12),
+            RecordingTelemetryEvent(
+                timestamp: 4.10,
+                kind: .drag,
+                normalizedX: 0.50,
+                normalizedY: 0.08,
+                endNormalizedX: 0.52,
+                endNormalizedY: 0.55,
+                durationSeconds: 0.62
+            ),
+        ]
+
+        let eventPlan = StoryboardPlanner.planFrames(
+            range: range,
+            maxFrames: 14,
+            events: events,
+            deltaSamples: [],
+            samplingMode: .event
+        )
+        try expectTrue(eventPlan.hadVisualMotion, "存在 doubleClick/drag 时 hadVisualMotion 为 true")
+        let dcFrame = eventPlan.frames.first { $0.reason == .doubleClick }
+        try expectTrue(dcFrame != nil, ".event 应包含 .doubleClick 帧")
+        try expectEqual(dcFrame?.isDoubleClickMarker, true, "doubleClick 帧标记 isDoubleClickMarker=true")
+        let dcBefore = eventPlan.frames.first { $0.reason == .beforeClick && $0.isDoubleClickMarker }
+        try expectTrue(dcBefore != nil, "doubleClick 前导帧也应标记 isDoubleClickMarker=true")
+
+        let dragStart = eventPlan.frames.first { $0.reason == .dragStart }
+        let dragEnd = eventPlan.frames.first { $0.reason == .dragEnd }
+        try expectTrue(dragStart != nil && dragEnd != nil, ".event 应包含 dragStart 与 dragEnd")
+        try expectEqual(dragStart?.dragStartNormalizedPoint, CGPoint(x: 0.50, y: 0.08), "dragStart 携带起点")
+        try expectEqual(dragStart?.dragEndNormalizedPoint, CGPoint(x: 0.52, y: 0.55), "dragStart 携带终点")
+        try expectEqual(dragEnd?.dragStartNormalizedPoint, CGPoint(x: 0.50, y: 0.08), "dragEnd 携带起点")
+        try expectEqual(dragEnd?.dragEndNormalizedPoint, CGPoint(x: 0.52, y: 0.55), "dragEnd 携带终点")
+
+        let eventSummary = StoryboardPlanner.renderTimelineSummary(duration: 8.0, sourceApp: "Finder", frames: eventPlan.frames)
+        try expectTrue(eventSummary.contains("双击"), "摘要包含双击中文描述")
+        try expectTrue(eventSummary.contains("double_click nx=0.48, ny=0.12"), "摘要包含 double_click 标记")
+        try expectTrue(eventSummary.contains("拖拽开始") && eventSummary.contains("拖拽结束"), "摘要包含拖拽开始/结束描述")
+        try expectTrue(eventSummary.contains("(from=(0.50,0.08)->(0.52,0.55))"), "摘要包含拖拽起终点坐标")
+
+        // .dense 模式区间命中 drag 与双击标记
+        let densePlan = StoryboardPlanner.planFrames(
+            range: range,
+            maxFrames: 16,
+            events: events,
+            deltaSamples: [],
+            samplingMode: .dense
+        )
+        try expectTrue(
+            densePlan.frames.contains { $0.dragStartNormalizedPoint != nil && $0.dragEndNormalizedPoint != nil },
+            ".dense 命中拖拽区间应附带起终点"
+        )
+        try expectTrue(
+            densePlan.frames.contains { $0.isDoubleClickMarker && $0.clickNormalizedPoint != nil },
+            ".dense 命中双击应标记 isDoubleClickMarker=true"
+        )
     }
 
     // MARK: - 断言工具

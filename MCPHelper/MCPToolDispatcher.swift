@@ -350,13 +350,19 @@ final class MCPToolDispatcher: Sendable {
             }
 
             let telemetryEvents = reader.loadTelemetry(for: record.id)?.events ?? []
+            let transcript = await resolveVideoTranscript(
+                record: record,
+                mediaURL: mediaURL,
+                useExternalCache: false
+            )
             let summaryBody = RecordingMotionAnalyzer.renderSummaryText(
                 diagnostics: diagnostics,
                 range: effectiveRange,
                 events: telemetryEvents,
                 sourceApp: record.sourceApp,
                 captureID: record.id,
-                includeFrameTable: includeFrameTable
+                includeFrameTable: includeFrameTable,
+                transcript: transcript
             )
             var headerLine = "capture_id: \(record.id) | created_at: \(isoFormatter.string(from: record.createdAt)) | created_at_local: \(createdAtLocal)"
             if let explicitFilePath {
@@ -370,6 +376,13 @@ final class MCPToolDispatcher: Sendable {
                 pixelWidth: diagnostics.pixelWidth,
                 pixelHeight: diagnostics.pixelHeight
             )
+            let hasSpeech = transcript?.hasSpeech == true
+            let detailNote: String
+            if hasSpeech {
+                detailNote = includeFrameTable ? "逐帧运动+口述 · 0 视觉 tok" : "运动+口述 · 0 视觉 tok"
+            } else {
+                detailNote = includeFrameTable ? "逐帧运动表 · 0 视觉 tok" : "运动体检 · 0 视觉 tok"
+            }
             reader.appendMCPAuditRecord(
                 AISavingsRecord(
                     channel: .mcp,
@@ -385,7 +398,7 @@ final class MCPToolDispatcher: Sendable {
                     optimizedTokens: 0,
                     itemCount: max(1, diagnostics.activeSegments.count),
                     mediaKind: .recording,
-                    detailNote: includeFrameTable ? "逐帧运动表 · 0 视觉 tok" : "运动体检 · 0 视觉 tok"
+                    detailNote: detailNote
                 )
             )
             return MCPProtocol.makeTextToolResult(responseText)
@@ -457,6 +470,15 @@ final class MCPToolDispatcher: Sendable {
                 lines.append("---")
                 lines.append(manifest)
             }
+        }
+
+        if let semanticContext = reader.loadSemanticContext(for: record.id),
+           let formattedContext = CaptureSemanticContextFormatter.formatForMCP(
+               semanticContext,
+               maxCharacters: 700
+           ) {
+            lines.append("---")
+            lines.append(formattedContext)
         }
 
         let responseText = lines.joined(separator: "\n")
@@ -592,6 +614,14 @@ final class MCPToolDispatcher: Sendable {
             }
         }
 
+        if let semanticContext = reader.loadSemanticContext(for: record.id),
+           let formattedContext = CaptureSemanticContextFormatter.formatForMCP(
+               semanticContext,
+               maxCharacters: 700
+           ) {
+            summaryLines.append(formattedContext)
+        }
+
         return MCPProtocol.makeImageAndTextToolResult(
             base64Data: encoded.base64,
             mimeType: encoded.mimeType,
@@ -650,22 +680,31 @@ final class MCPToolDispatcher: Sendable {
             )
         )
 
-        let summary = String(
-            format: "capture_id: %@\ncrop_normalized: (x=%.3f, y=%.3f, w=%.3f, h=%.3f)\nexported: %dx%d (%@, ~%d tokens)",
-            record.id,
-            normalizedRect.origin.x,
-            normalizedRect.origin.y,
-            normalizedRect.size.width,
-            normalizedRect.size.height,
-            encoded.width,
-            encoded.height,
-            encoded.mimeType,
-            encoded.estimatedTokens
-        )
+        var summaryLines: [String] = [
+            String(
+                format: "capture_id: %@\ncrop_normalized: (x=%.3f, y=%.3f, w=%.3f, h=%.3f)\nexported: %dx%d (%@, ~%d tokens)",
+                record.id,
+                normalizedRect.origin.x,
+                normalizedRect.origin.y,
+                normalizedRect.size.width,
+                normalizedRect.size.height,
+                encoded.width,
+                encoded.height,
+                encoded.mimeType,
+                encoded.estimatedTokens
+            )
+        ]
+        if let semanticContext = reader.loadSemanticContext(for: record.id),
+           let formattedContext = CaptureSemanticContextFormatter.formatForMCP(
+               semanticContext,
+               maxCharacters: 500
+           ) {
+            summaryLines.append(formattedContext)
+        }
         return MCPProtocol.makeImageAndTextToolResult(
             base64Data: encoded.base64,
             mimeType: encoded.mimeType,
-            summaryText: summary
+            summaryText: summaryLines.joined(separator: "\n")
         )
     }
 
@@ -769,6 +808,9 @@ final class MCPToolDispatcher: Sendable {
 
         let mediaURL = URL(fileURLWithPath: mediaPath)
         let output: StoryboardOutput
+        var videoRange: VideoTrimRange?
+        var telemetryEvents: [RecordingTelemetryEvent] = []
+        var transcript: RecordingTranscriptFile?
         if record.mediaKind == .gif {
             output = try await VideoStoryboardGenerator.generateGIFStoryboard(
                 sourceURL: mediaURL,
@@ -796,11 +838,18 @@ final class MCPToolDispatcher: Sendable {
             }
 
             let telemetry = reader.loadTelemetry(for: id)
+            telemetryEvents = telemetry?.events ?? []
+            transcript = await resolveVideoTranscript(
+                record: record,
+                mediaURL: mediaURL,
+                useExternalCache: false
+            )
+            videoRange = range
             output = try await VideoStoryboardGenerator.generate(
                 sourceURL: mediaURL,
                 range: range,
                 maxFrames: maxFrames,
-                events: telemetry?.events ?? [],
+                events: telemetryEvents,
                 precomputedDeltas: nil,
                 showClickMarkers: showClicks,
                 sourceApp: record.sourceApp,
@@ -808,7 +857,8 @@ final class MCPToolDispatcher: Sendable {
                 precomputedDiagnostics: diagnostics,
                 samplingMode: samplingMode,
                 autoCrop: autoCrop,
-                cropROI: cropROI
+                cropROI: cropROI,
+                transcriptSegments: transcript?.segments ?? []
             )
         }
 
@@ -856,7 +906,23 @@ final class MCPToolDispatcher: Sendable {
         }
 
         if record.mediaKind == .video {
-            summaryText += "\n" + formatMotionDiagnosticsLine(output: output, samplingMode: samplingMode)
+            let resolvedRange = videoRange ?? VideoTrimRange(
+                start: 0,
+                end: output.diagnostics?.durationSeconds ?? record.mediaDuration ?? 0,
+                totalDuration: output.diagnostics?.durationSeconds ?? record.mediaDuration ?? 0
+            )
+            summaryText += "\n" + formatMotionDiagnosticsLine(
+                output: output,
+                samplingMode: samplingMode,
+                range: resolvedRange,
+                events: telemetryEvents
+            )
+            if let speechSection = RecordingTranscriptFormatter.renderMCPSection(
+                transcript: transcript,
+                range: resolvedRange
+            ) {
+                summaryText += "\n" + speechSection
+            }
         }
 
         return MCPProtocol.makeImageAndTextToolResult(
@@ -879,6 +945,8 @@ final class MCPToolDispatcher: Sendable {
         let output: StoryboardOutput
         let originalPixelWidth: Int
         let originalPixelHeight: Int
+        var videoRange: VideoTrimRange?
+        var transcript: RecordingTranscriptFile?
 
         if info.mediaKind == .gif {
             let gifMeta = inspectGIFMetadata(at: info.url)
@@ -909,6 +977,12 @@ final class MCPToolDispatcher: Sendable {
                 diagnostics = resolvedDiagnostics
             }
 
+            transcript = await resolveVideoTranscript(
+                record: nil,
+                mediaURL: info.url,
+                useExternalCache: true
+            )
+            videoRange = range
             output = try await VideoStoryboardGenerator.generate(
                 sourceURL: info.url,
                 range: range,
@@ -921,7 +995,8 @@ final class MCPToolDispatcher: Sendable {
                 precomputedDiagnostics: diagnostics,
                 samplingMode: samplingMode,
                 autoCrop: autoCrop,
-                cropROI: cropROI
+                cropROI: cropROI,
+                transcriptSegments: transcript?.segments ?? []
             )
             originalPixelWidth = max(1, diagnostics.pixelWidth)
             originalPixelHeight = max(1, diagnostics.pixelHeight)
@@ -950,7 +1025,23 @@ final class MCPToolDispatcher: Sendable {
         var summaryText = headerLines.joined(separator: "\n")
 
         if info.mediaKind == .video {
-            summaryText += "\n" + formatMotionDiagnosticsLine(output: output, samplingMode: samplingMode)
+            let resolvedRange = videoRange ?? VideoTrimRange(
+                start: 0,
+                end: output.diagnostics?.durationSeconds ?? 0,
+                totalDuration: output.diagnostics?.durationSeconds ?? 0
+            )
+            summaryText += "\n" + formatMotionDiagnosticsLine(
+                output: output,
+                samplingMode: samplingMode,
+                range: resolvedRange,
+                events: []
+            )
+            if let speechSection = RecordingTranscriptFormatter.renderMCPSection(
+                transcript: transcript,
+                range: resolvedRange
+            ) {
+                summaryText += "\n" + speechSection
+            }
         }
 
         return MCPProtocol.makeImageAndTextToolResult(
@@ -1012,13 +1103,19 @@ final class MCPToolDispatcher: Sendable {
         }
 
         let escapedPath = info.path.replacingOccurrences(of: "\"", with: "\\\"")
+        let transcript = await resolveVideoTranscript(
+            record: nil,
+            mediaURL: info.url,
+            useExternalCache: true
+        )
         let rawSummary = RecordingMotionAnalyzer.renderSummaryText(
             diagnostics: diagnostics,
             range: effectiveRange,
             events: [],
             sourceApp: nil,
             captureID: nil,
-            includeFrameTable: includeFrameTable
+            includeFrameTable: includeFrameTable,
+            transcript: transcript
         )
         let summaryBody = rawSummary.replacingOccurrences(
             of: "get_recording_storyboard(id=\"latest\", ",
@@ -1041,6 +1138,13 @@ final class MCPToolDispatcher: Sendable {
             pixelWidth: diagnostics.pixelWidth,
             pixelHeight: diagnostics.pixelHeight
         )
+        let hasSpeech = transcript?.hasSpeech == true
+        let detailNote: String
+        if hasSpeech {
+            detailNote = includeFrameTable ? "逐帧运动+口述 · 0 视觉 tok" : "运动+口述 · 0 视觉 tok"
+        } else {
+            detailNote = includeFrameTable ? "逐帧运动表 · 0 视觉 tok" : "运动体检 · 0 视觉 tok"
+        }
         reader.appendMCPAuditRecord(
             AISavingsRecord(
                 channel: .mcp,
@@ -1056,7 +1160,7 @@ final class MCPToolDispatcher: Sendable {
                 optimizedTokens: 0,
                 itemCount: max(1, diagnostics.activeSegments.count),
                 mediaKind: .recording,
-                detailNote: includeFrameTable ? "逐帧运动表 · 0 视觉 tok" : "运动体检 · 0 视觉 tok"
+                detailNote: detailNote
             )
         )
         return MCPProtocol.makeTextToolResult(responseText)
@@ -1095,7 +1199,9 @@ final class MCPToolDispatcher: Sendable {
 
     private func formatMotionDiagnosticsLine(
         output: StoryboardOutput,
-        samplingMode: StoryboardSamplingMode
+        samplingMode: StoryboardSamplingMode,
+        range: VideoTrimRange,
+        events: [RecordingTelemetryEvent]
     ) -> String {
         var diagParts: [String] = ["sampling_mode=\(samplingMode.rawValue)"]
         if let diag = output.diagnostics {
@@ -1105,6 +1211,29 @@ final class MCPToolDispatcher: Sendable {
                 diagParts.append(String(format: "active_bbox=(%.2f,%.2f,%.2f,%.2f)", bbox.x, bbox.y, bbox.width, bbox.height))
             } else {
                 diagParts.append("active_bbox=none")
+            }
+            let safeStart = max(0, range.start)
+            let safeEnd = max(safeStart, range.end)
+            let isFullWindow = safeStart <= 0.05 && safeEnd >= max(0, diag.durationSeconds - 0.05)
+            let suggested: (roi: NormalizedCropROI, reason: String)?
+            if let computed = RecordingMotionAnalyzer.suggestFocusedCropROI(
+                in: diag,
+                range: range,
+                events: events
+            ) {
+                suggested = computed
+            } else if isFullWindow, let saved = diag.suggestedCropROI, let savedReason = diag.suggestedCropReason {
+                suggested = (saved, savedReason)
+            } else {
+                suggested = nil
+            }
+            if let suggested {
+                diagParts.append(String(
+                    format: "suggested_crop_roi=(%.2f,%.2f,%.2f,%.2f)[%@]",
+                    suggested.roi.x, suggested.roi.y, suggested.roi.width, suggested.roi.height, suggested.reason
+                ))
+            } else {
+                diagParts.append("suggested_crop_roi=none")
             }
         }
         if let roi = output.appliedCropROI {
@@ -1307,6 +1436,45 @@ final class MCPToolDispatcher: Sendable {
             sourceURL: mediaURL,
             range: range
         )
+    }
+
+    private func resolveVideoTranscript(
+        record: HistoryRecord?,
+        mediaURL: URL,
+        useExternalCache: Bool
+    ) async -> RecordingTranscriptFile? {
+        if !useExternalCache, let record {
+            // 优先信任主 App 录屏收尾生成的纯麦离线转写 Sidecar（零系统声干扰）
+            if let sidecar = reader.loadTranscript(for: record.id) {
+                return sidecar
+            }
+            if let cached = reader.loadCachedTranscript(for: mediaURL, isExternal: false) {
+                return cached
+            }
+            guard let computed = await OfflineSpeechTranscriber.transcribe(
+                mediaURL: mediaURL,
+                preferredLocaleIdentifier: nil,
+                audioSourceLabel: "video_audio_track"
+            ) else {
+                return nil
+            }
+            reader.saveCachedTranscript(computed, for: mediaURL, isExternal: false)
+            reader.saveTranscript(computed, for: record.id)
+            return computed
+        }
+
+        if let cached = reader.loadCachedTranscript(for: mediaURL, isExternal: true) {
+            return cached
+        }
+        guard let computed = await OfflineSpeechTranscriber.transcribe(
+            mediaURL: mediaURL,
+            preferredLocaleIdentifier: nil,
+            audioSourceLabel: "video_audio_track"
+        ) else {
+            return nil
+        }
+        reader.saveCachedTranscript(computed, for: mediaURL, isExternal: true)
+        return computed
     }
 
     // MARK: - 7. request_user_capture
@@ -1690,6 +1858,17 @@ final class MCPToolDispatcher: Sendable {
             "event_count": .int(eventCount),
             "is_starred": .bool(record.isStarred),
         ]
+
+        if !record.isMediaRecording,
+           let semanticContext = reader.loadSemanticContext(for: record.id),
+           semanticContext.hasUsefulSignals {
+            if let cleanURL = CaptureSemanticContextFormatter.sanitizeURL(semanticContext.pageURL) {
+                fields["page_url"] = .string(cleanURL)
+            }
+            if !semanticContext.controls.isEmpty {
+                fields["ui_control_count"] = .int(semanticContext.controls.count)
+            }
+        }
 
         switch textMode {
         case .none:

@@ -5,6 +5,27 @@
 
 ---
 
+## [0.8.5] — 2026-12-27（边录边说离线转写、Desktop Grab 语义上下文、录屏追平原生性能与视觉记忆 120Hz 虚拟化）
+
+本版本围绕「面向 Coding Agent 的零污染多模态上下文」与「极致原生流畅度」双线升级：新增录屏离线「边录边说」转写与截图「Desktop Grab」语义定位线索，全部走本地 `snapcut-mcp` 零输入污染交付；录屏底层打通 WindowServer 零排除硬件快路径追平系统原生 `⌘⇧5` 帧率；视觉记忆升级 120Hz 可视区虚拟化与反闪烁首屏。
+
+### 「边录边说」离线语音转写 & `snapcut-mcp 0.8.5`
+- **零打字、零输入污染的 Bug 复现流**：录屏开启麦克风时同步通过独立隔离音轨采集人声，结束后借助 macOS 原生端侧 `SpeechTranscriber` 全离线转写为带精确秒级时间戳的文字并落盘为 `<id>.transcript.json`（不向聊天输入框塞任何多余文本）。
+- **一站式零视觉 Token 读录屏**：把 `.mp4` 路径发给 AI 后，Agent 调用 `read_capture_text(file_path=...)` 即可一次性拿到「画面运动与卡顿诊断 + 点击/热键语义时间轴 + 时间对齐口述转写」；调用 `get_recording_storyboard` 时自动附带所选时间窗内的口述片段，历史视觉记忆亦支持直接检索录屏口述内容。
+- **录屏运动诊断升级**：优化活跃变化区域（Active BBox）在全屏/大面积动态下的运动密度聚类降级（`suggested_crop_roi`），强化点击/双击/拖拽与快捷键语义时间轴展示。
+
+### 「Desktop Grab」零污染截图语义上下文
+- **截图自动附带 UI 定位线索**：框选截图确认瞬间在 `AXElementProber` 专用后台队列异步抓取来源页面 URL 与选区内高信号控件角色/标识（支持 Web `AXDOMIdentifier` 与原生 `AXIdentifier`，总预算 ≤120ms、零主线程阻塞、零 120Hz 悬停热路径污染），随历史落盘为 `<id>.context.json`（随记录删除/淘汰自动清理）。
+- **严格隐私红线**：绝不读取任何密码框（`AXSecureTextField`）或普通输入框的 `AXValue`；自动剥离 URL 凭据并将 query/fragment 中 `token` / `key` / `secret` / `auth` / `session` 等敏感参数脱敏为 `[REDACTED]`；无有效线索时静默跳过零落盘噪声。
+- **全通道 MCP 透出**：`list_captures` 与 `search_visual_memory` 透出脱敏 `page_url` 与 `ui_control_count`；`read_capture_text`、`get_capture_image`、`crop_capture` 自动附带紧凑 `desktop_grab_context` 线索块，帮 Coding Agent 快速定位页面路由与对应组件。
+
+### 录屏性能追平系统原生 `⌘⇧5` & 视觉记忆 120Hz 重构
+- **WindowServer 硬件零排除快路径（`fastPathEmpty`）**：引入录制前自身窗口实时可见性快照与幽灵窗过滤（并全仓统一 `CGWindowID(exactly:)` 防止 `NSNotFound` 溢出），控制条未落入录屏选区时自动走 `SCContentFilter(excludingWindows: [])` 硬件直拷快路径，彻底消除录制液态玻璃等复杂窗口时的指针跟手延迟与掉帧；录制期 4 边外置边框条严格零内侵、演示浮层闲时零可见窗口与 0Hz 功耗、采集队列升级 `.userInteractive` 与 2% ProMotion VSync 节拍余量。
+- **视觉记忆 120Hz 虚拟化与反闪烁首屏**：网格列表升级 O(1) 可视区虚拟化（常驻 ≤15 张活跃卡片）与 GPU `CALayer.contents` 直渲染，隐藏顶部分类标签栏冗余滚动条；前 9 张缩略图常驻内存缓存并配合 45ms 反闪烁屏障消除唤起瞬时空白；拖拽图片进入输入框后自动收起面板并修复 `Esc` 收尾。
+- **细节手感优化**：设置页「历史保留数量」步进器支持点击直输数字，全仓扩充至 **35 套**并行自动化测试套件。
+
+---
+
 ## [0.8.4.1] — 2026-12-24（智能框选 120Hz 硬件级丝滑重构、内存泄漏清零、脱敏交互升级与离线黑匣子日志）
 
 本版本是一次深度性能与可靠性打磨：根治智能框选在 Electron/浏览器复杂页面上的主线程掉帧卡顿并将框选变形升级为 WindowServer 硬件 120Hz 动画，清零工具栏与滚截预览内存泄漏，升级隐私脱敏胶囊输入体验，并引入空闲零后台开销的离线本地诊断黑匣子。

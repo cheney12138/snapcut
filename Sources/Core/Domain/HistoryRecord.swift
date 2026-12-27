@@ -62,6 +62,8 @@ public struct HistoryCaptureMetadata: Sendable {
     public var canvasSize: CGSize?
     public var annotations: [AnnotationModel]
     public var strokeWidth: CGFloat
+    public var semanticContext: CaptureSemanticContextFile?
+    public var semanticContextProvider: (@Sendable () async -> CaptureSemanticContextFile?)?
 
     public init(
         sourceApp: String? = nil,
@@ -70,7 +72,9 @@ public struct HistoryCaptureMetadata: Sendable {
         baseImage: CGImage? = nil,
         canvasSize: CGSize? = nil,
         annotations: [AnnotationModel] = [],
-        strokeWidth: CGFloat = 2
+        strokeWidth: CGFloat = 2,
+        semanticContext: CaptureSemanticContextFile? = nil,
+        semanticContextProvider: (@Sendable () async -> CaptureSemanticContextFile?)? = nil
     ) {
         self.sourceApp = sourceApp
         self.sourceBundleID = sourceBundleID
@@ -79,6 +83,8 @@ public struct HistoryCaptureMetadata: Sendable {
         self.canvasSize = canvasSize
         self.annotations = annotations
         self.strokeWidth = strokeWidth
+        self.semanticContext = semanticContext
+        self.semanticContextProvider = semanticContextProvider
     }
 }
 

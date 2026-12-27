@@ -22,6 +22,7 @@ mkdir -p "$OUT_DIR" "$MOD_CACHE"
 SRC_FILES=(
     Sources/Core/Domain/RGBAColor.swift
     Sources/Core/Domain/AnnotationModel.swift
+    Sources/Core/Domain/CaptureSemanticContextModel.swift
     Sources/Core/Domain/HistoryRecord.swift
     Sources/Core/Shared/Log.swift
     scripts/TestHistoryMediaMain.swift

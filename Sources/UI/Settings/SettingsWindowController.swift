@@ -258,7 +258,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
 
     var windowID: CGWindowID? {
         guard let window, window.isVisible, window.windowNumber > 0 else { return nil }
-        return CGWindowID(window.windowNumber)
+        return CGWindowID(exactly: window.windowNumber)
     }
 
     /// 采集截图/滚动/录屏会话开始瞬间设置窗的真实层级状态
@@ -306,12 +306,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSPo
             window.orderBack(nil)
         }
         window.displayIfNeeded()
-        let winID = CGWindowID(window.windowNumber)
+        let winID = window.windowNumber > 0 ? CGWindowID(exactly: window.windowNumber) : nil
         Log.event(.app, "settings.window.restoreForScroll", [
-            "winID": "\(winID)",
+            "winID": "\(winID ?? 0)",
             "order": orderFront ? "front" : "back",
         ])
-        return winID > 0 ? winID : nil
+        return winID
     }
 
     func restoreAfterCapture() {

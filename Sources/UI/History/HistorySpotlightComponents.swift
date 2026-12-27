@@ -46,6 +46,15 @@ final class SpotlightSearchBarView: NSView {
 @MainActor
 final class SpotlightFlippedView: NSView {
     override var isFlipped: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("SpotlightFlippedView 只走代码创建") }
 }
 
 @MainActor
@@ -92,6 +101,50 @@ struct SpotlightFilterChipModel: Equatable {
 
 /// 搜索栏与网格之间的 32pt 横向可滚动胶囊栏
 ///
+/// 零绘制滚动条：保留 AppKit `NSScrollView` 完整的原生水平触控板惯性与弹性，同时彻底隐藏视觉灰条
+@MainActor
+private final class SpotlightHiddenScroller: NSScroller {
+    override class var isCompatibleWithOverlayScrollers: Bool { true }
+    override class func scrollerWidth(
+        for controlSize: NSControl.ControlSize,
+        scrollerStyle: NSScroller.Style
+    ) -> CGFloat { 0 }
+
+    override func draw(_ dirtyRect: NSRect) {}
+    override func drawKnob() {}
+    override func drawKnobSlot(in slotRect: NSRect, highlight flag: Bool) {}
+}
+
+/// 胶囊栏专用横向滚动容器：永不闪现系统滚动条，且支持触控板两指横滑与普通鼠标滚轮横向滚动
+@MainActor
+private final class SpotlightHorizontalScrollView: NSScrollView {
+    override func flashScrollers() {
+        // 禁止面板弹出或内容刷新时闪现系统滚动条盖住过滤胶囊
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let dx = event.scrollingDeltaX
+        let dy = event.scrollingDeltaY
+        // 触控板横向滑动走原生管线（保惯性与弹性）；纯垂直鼠标滚轮映射到横向滚动
+        if abs(dx) < 0.01 && abs(dy) > 0.01 {
+            guard let docView = documentView else {
+                super.scrollWheel(with: event)
+                return
+            }
+            let maxX = max(0, docView.bounds.width - contentView.bounds.width)
+            guard maxX > 0.5 else { return }
+            let scale: CGFloat = event.hasPreciseScrollingDeltas ? 1.0 : 12.0
+            let nextX = min(maxX, max(0, contentView.bounds.origin.x - dy * scale))
+            if abs(nextX - contentView.bounds.origin.x) > 0.1 {
+                contentView.scroll(to: NSPoint(x: nextX, y: contentView.bounds.origin.y))
+                reflectScrolledClipView(contentView)
+            }
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+}
+
 /// 固定前两枚（全部 / ★ 星标 (N)），随后是当前历史库出现频次最高的前 6 个来源 App。
 /// 点击不抢搜索框焦点：胶囊过滤与搜索框 `@App` / 普通关键词无缝叠加。
 @MainActor
@@ -102,7 +155,7 @@ final class SpotlightFilterBarView: NSView {
     private static let chipGap: CGFloat = 6
     private static let edgeInset: CGFloat = 16
 
-    private let scrollView = NSScrollView()
+    private let scrollView = SpotlightHorizontalScrollView()
     private let chipHost = SpotlightFlippedView()
     private var chips: [SpotlightFilterChip] = []
     private var models: [SpotlightFilterChipModel] = []
@@ -114,6 +167,10 @@ final class SpotlightFilterBarView: NSView {
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = false
         scrollView.hasHorizontalScroller = true
+        let hiddenScroller = SpotlightHiddenScroller()
+        hiddenScroller.alphaValue = 0
+        hiddenScroller.isHidden = true
+        scrollView.horizontalScroller = hiddenScroller
         scrollView.autohidesScrollers = true
         scrollView.scrollerStyle = .overlay
         scrollView.borderType = .noBorder
@@ -803,16 +860,26 @@ final class SpotlightStarButton: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("SpotlightStarButton 只走代码创建") }
 
-    func setStarred(_ starred: Bool) {
+    func setStarred(_ starred: Bool, animated: Bool = true) {
+        guard isStarred != starred else { return }
         isStarred = starred
-        refreshAppearance()
+        refreshAppearance(animated: animated)
     }
 
     /// 卡片悬停态：未星标时只在悬停时露面
-    func setCardHovered(_ hovered: Bool) {
+    func setCardHovered(_ hovered: Bool, animated: Bool = true) {
         guard isCardHovered != hovered else { return }
         isCardHovered = hovered
-        refreshAppearance()
+        refreshAppearance(animated: animated)
+    }
+
+    /// 无动画复位悬停态（用于滚动开始或卡片复用）
+    func clearHoverState() {
+        let shouldReset = isCardHovered || isHovered || (!isStarred && alphaValue > 0.001)
+        guard shouldReset else { return }
+        isCardHovered = false
+        isHovered = false
+        refreshAppearance(animated: false)
     }
 
     override func updateTrackingAreas() {
@@ -864,18 +931,28 @@ final class SpotlightStarButton: NSView {
     override func mouseDragged(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {}
 
-    private func refreshAppearance() {
+    private func refreshAppearance(animated: Bool = true) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let visible = isStarred || isCardHovered || isHovered
             let targetAlpha: CGFloat = visible ? 1 : 0
             if abs(alphaValue - targetAlpha) > 0.001 {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.16
-                    ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-                    animator().alphaValue = targetAlpha
+                if animated {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.16
+                        ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                        animator().alphaValue = targetAlpha
+                    }
+                } else {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    layer?.removeAnimation(forKey: "opacity")
+                    alphaValue = targetAlpha
+                    CATransaction.commit()
                 }
             }
 
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             iconView.image = TBIcon.symbolImage(
                 named: isStarred ? "star.fill" : "star",
                 pointSize: 12,
@@ -892,6 +969,7 @@ final class SpotlightStarButton: NSView {
                 layer?.backgroundColor = NSColor(white: 1.0, alpha: isHovered ? 0.94 : 0.78).cgColor
                 layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
             }
+            CATransaction.commit()
         }
     }
 }
@@ -949,22 +1027,31 @@ final class SpotlightCheckButton: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("SpotlightCheckButton 只走代码创建") }
 
-    func setCheckOrder(_ order: Int?) {
+    func setCheckOrder(_ order: Int?, animated: Bool = true) {
         guard checkOrder != order else { return }
         checkOrder = order
-        refreshAppearance()
+        refreshAppearance(animated: animated)
     }
 
-    func setBatchModeActive(_ active: Bool) {
+    func setBatchModeActive(_ active: Bool, animated: Bool = true) {
         guard isBatchModeActive != active else { return }
         isBatchModeActive = active
-        refreshAppearance()
+        refreshAppearance(animated: animated)
     }
 
-    func setCardHovered(_ hovered: Bool) {
+    func setCardHovered(_ hovered: Bool, animated: Bool = true) {
         guard isCardHovered != hovered else { return }
         isCardHovered = hovered
-        refreshAppearance()
+        refreshAppearance(animated: animated)
+    }
+
+    /// 无动画复位悬停态（用于滚动开始或卡片复用）
+    func clearHoverState() {
+        let shouldReset = isCardHovered || isHovered || (checkOrder == nil && !isBatchModeActive && alphaValue > 0.001)
+        guard shouldReset else { return }
+        isCardHovered = false
+        isHovered = false
+        refreshAppearance(animated: false)
     }
 
     override func updateTrackingAreas() {
@@ -1016,18 +1103,28 @@ final class SpotlightCheckButton: NSView {
     override func mouseDragged(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {}
 
-    private func refreshAppearance() {
+    private func refreshAppearance(animated: Bool = true) {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let visible = checkOrder != nil || isBatchModeActive || isCardHovered || isHovered
             let targetAlpha: CGFloat = visible ? 1 : 0
             if abs(alphaValue - targetAlpha) > 0.001 {
-                NSAnimationContext.runAnimationGroup { ctx in
-                    ctx.duration = 0.16
-                    ctx.timingFunction = DesignTokens.Motion.easeOutStrong
-                    animator().alphaValue = targetAlpha
+                if animated {
+                    NSAnimationContext.runAnimationGroup { ctx in
+                        ctx.duration = 0.16
+                        ctx.timingFunction = DesignTokens.Motion.easeOutStrong
+                        animator().alphaValue = targetAlpha
+                    }
+                } else {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    layer?.removeAnimation(forKey: "opacity")
+                    alphaValue = targetAlpha
+                    CATransaction.commit()
                 }
             }
 
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             if let order = checkOrder {
                 numberLabel.stringValue = "\(order)"
                 numberLabel.isHidden = false
@@ -1045,6 +1142,7 @@ final class SpotlightCheckButton: NSView {
                     ? DesignTokens.accent.withAlphaComponent(0.55)
                     : NSColor.black.withAlphaComponent(0.20)).cgColor
             }
+            CATransaction.commit()
         }
     }
 }

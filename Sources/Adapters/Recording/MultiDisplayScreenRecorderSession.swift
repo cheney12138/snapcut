@@ -43,6 +43,8 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
     private let audioLevelMeter = RecordingAudioLevelMeter()
     private let systemAudioNormalizer = AudioFormatNormalizer()
     private let micAudioNormalizer = AudioFormatNormalizer()
+    /// 纯净麦克风旁路录音器（仅开启麦克风时实例化，仅 mediaQueue 串行访问）
+    private var isolatedMicRecorder: IsolatedMicAudioRecorder?
 
     // 流集合跨线程（start/stop/cancel/disconnect）受锁保护，防止并发 stopCapture 竞态
     private let streamsLock = OSAllocatedUnfairLock<[SCStream]>(initialState: [])
@@ -167,7 +169,6 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
         }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
         let options = request.options
 
         var preparedStreams: [(SCStream, MultiStreamDelegateProxy, Int)] = []
@@ -177,24 +178,27 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
             for (slotIndex, slot) in layout.slots.enumerated() {
                 let display = matchedDisplays[slotIndex]
                 let includedIDSet = Set(request.includedOverlayWindowIDsByDisplay[slot.displayID] ?? [])
-                let exceptedOverlayWindows = includedIDSet.isEmpty
-                    ? []
-                    : content.windows.filter { includedIDSet.contains($0.windowID) }
-
-                let filter: SCContentFilter
-                if !excludedApps.isEmpty {
-                    filter = SCContentFilter(
-                        display: display,
-                        excludingApplications: excludedApps,
-                        exceptingWindows: exceptedOverlayWindows
-                    )
-                } else {
-                    let ownWindows = content.windows.filter { window in
-                        guard window.owningApplication?.processID == ownPID else { return false }
-                        return !includedIDSet.contains(window.windowID)
+                var ownExcludedWindows: [SCWindow] = []
+                var includedMatched = 0
+                for window in content.windows {
+                    guard window.owningApplication?.processID == ownPID else { continue }
+                    if includedIDSet.contains(window.windowID) {
+                        includedMatched += 1
+                    } else if window.frame.intersects(display.frame) {
+                        ownExcludedWindows.append(window)
                     }
-                    filter = SCContentFilter(display: display, excludingWindows: ownWindows)
                 }
+                let isFastPath = ownExcludedWindows.isEmpty
+                Log.event(.recording, "recording.multi.overlay.filter", [
+                    "slot": "\(slotIndex)",
+                    "displayID": "\(slot.displayID)",
+                    "mode": isFastPath ? "fastPathEmpty" : "excludingWindows",
+                    "fastPath": isFastPath ? "1" : "0",
+                    "excluded": "\(ownExcludedWindows.count)",
+                    "includedRequested": "\(includedIDSet.count)",
+                    "includedMatched": "\(includedMatched)",
+                ])
+                let filter = SCContentFilter(display: display, excludingWindows: ownExcludedWindows)
 
                 let config = SCStreamConfiguration()
                 config.captureResolution = .best
@@ -205,7 +209,8 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
                 config.pixelFormat = kCVPixelFormatType_32BGRA
                 config.colorSpaceName = CGColorSpace.sRGB
                 config.queueDepth = 8
-                config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(effectiveFPS))
+                // 同单屏：留出 2% VSync 抖动余量，避免 120Hz ProMotion 屏按严格 1/fps 掉拍
+                config.minimumFrameInterval = CMTime(value: 98, timescale: CMTimeScale(max(1, effectiveFPS) * 100))
 
                 if slotIndex == 0 {
                     config.capturesAudio = options.captureSystemAudio
@@ -439,6 +444,8 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
         latestFrames = Array(repeating: nil, count: layout.slots.count)
         systemAudioNormalizer.reset()
         micAudioNormalizer.reset()
+        isolatedMicRecorder?.cancelAndDelete()
+        isolatedMicRecorder = nil
     }
 
     private func resolvePausedOffsetIfNeeded() {
@@ -553,6 +560,9 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
             throw SCKScreenRecorder.RecorderError.invalidWriter(msg)
         }
         assetWriter = writer
+        if request.options.captureMicrophone {
+            isolatedMicRecorder = IsolatedMicAudioRecorder()
+        }
 
         Log.event(.recording, "recording.multi.setup", [
             "px": "\(canvasW)x\(canvasH)",
@@ -785,6 +795,15 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
 
         let level = RecordingAudioLevelMeter.computeNormalizedAudioLevel(from: normalized)
         audioLevelMeter.record(level: level, isSystem: track == .system)
+
+        // 纯净人声旁路分叉：必须在混音之前写入，保证 100% 独立麦克风信号且与视频时间轴同轴
+        if track == .microphone {
+            isolatedMicRecorder?.append(
+                normalizedMicBuffer: normalized,
+                adjustedPTS: adjustedPTS,
+                startPTS: startPTS
+            )
+        }
 
         if let mixer = audioMixer, mixedAudioInput != nil {
             let chunks = mixer.push(
@@ -1043,6 +1062,8 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
 
         systemAudioNormalizer.reset()
         micAudioNormalizer.reset()
+        let isolatedMicURL = isolatedMicRecorder?.finish()
+        isolatedMicRecorder = nil
 
         nonisolated(unsafe) let finishedWriter = writer
         writer.finishWriting {
@@ -1070,9 +1091,13 @@ final class MultiDisplayScreenRecorderSession: @unchecked Sendable {
                     fileSizeBytes: bytes,
                     frameCount: frames,
                     thumbnail: thumb,
-                    isTemporaryFile: isTemp
+                    isTemporaryFile: isTemp,
+                    isolatedMicAudioURL: isolatedMicURL
                 ))
             } else {
+                if let isolatedMicURL {
+                    try? FileManager.default.removeItem(at: isolatedMicURL)
+                }
                 let err = finishedWriter.error
                     ?? SCKScreenRecorder.RecorderError.invalidWriter("finishWriting 失败")
                 continuation.resume(throwing: err)

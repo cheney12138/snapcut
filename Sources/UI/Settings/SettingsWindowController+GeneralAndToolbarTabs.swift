@@ -56,7 +56,8 @@ extension SettingsWindowController {
             value: settings.historyLimit,
             minValue: AppSettings.historyLimitRange.lowerBound,
             maxValue: AppSettings.historyLimitRange.upperBound,
-            unitSuffix: "条"
+            unitSuffix: "条",
+            step: 10
         )
         historyStepper.onValueChange = { [weak self] newValue in
             guard let self else { return }
@@ -74,7 +75,11 @@ extension SettingsWindowController {
             title: "视觉记忆历史",
             symbol: "clock.arrow.circlepath",
             rows: [
-                settingRow("历史保留数量", trailing: [historyStepper]),
+                settingRow(
+                    "历史保留数量",
+                    subtitle: "点击数字可直接输入，或点击 ±10 调节（上限 \(AppSettings.historyLimitRange.upperBound) 条）",
+                    trailing: [historyStepper]
+                ),
                 autoCleanHistoryRow(),
                 manualCleanHistoryRow(),
                 recordingsHistoryRow(),
@@ -91,7 +96,8 @@ extension SettingsWindowController {
             value: settings.textClipboardLimit,
             minValue: AppSettings.textClipboardLimitRange.lowerBound,
             maxValue: AppSettings.textClipboardLimitRange.upperBound,
-            unitSuffix: "条"
+            unitSuffix: "条",
+            step: 10
         )
         textClipboardStepper.onValueChange = { [weak self] newValue in
             guard let self else { return }
@@ -128,7 +134,11 @@ extension SettingsWindowController {
                     subtitleLines: 2,
                     trailing: [textClipboardEnabledSwitch]
                 ),
-                settingRow("历史保留数量", trailing: [textClipboardStepper]),
+                settingRow(
+                    "历史保留数量",
+                    subtitle: "点击数字可直接输入，或点击 ±10 调节（上限 \(AppSettings.textClipboardLimitRange.upperBound) 条）",
+                    trailing: [textClipboardStepper]
+                ),
                 textClipboardAutoCleanRow(),
                 settingRow(
                     "回车直接粘贴到原应用",

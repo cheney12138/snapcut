@@ -41,7 +41,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     }
 
     /// 点下命中窗口（CG 全局坐标判定，AppKit 坐标由调用方换算）
-    private struct TargetWindow: Sendable {
+    struct TargetWindow: Sendable {
         let ownerPID: pid_t
         let ownerName: String
         let title: String
@@ -140,6 +140,30 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
                     generation: generation
                 )
                 continuation.resume(returning: candidates)
+            }
+        }
+    }
+
+    func captureSemanticContext(
+        inGlobalRect rect: CGRect,
+        mainScreenHeight: CGFloat,
+        excludingPID pid: Int32
+    ) async -> CaptureSemanticContextFile? {
+        if Task.isCancelled { return nil }
+        guard AXIsProcessTrusted() else { return nil }
+        // 同步快照 cachedWindows：调用方紧接着可能调用 endSession()（会在 lock 下清空缓存），
+        // 且入队顺序与 endSession() 共享 self.queue 严格 FIFO。
+        let snapshotWindows = lock.withLock { cachedWindows }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let context = DesktopGrabProber.capture(
+                    inGlobalRect: rect,
+                    mainScreenHeight: mainScreenHeight,
+                    excludingPID: pid,
+                    cachedWindows: snapshotWindows,
+                    prober: self
+                )
+                continuation.resume(returning: context)
             }
         }
     }
@@ -394,7 +418,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
 
     /// - Returns: 本次是否**刚刚**把该 PID 从关切到开（调用方据此做一次建树重试）
     @discardableResult
-    private func prepareActivationIfNeeded(for pid: pid_t) -> Bool {
+    func prepareActivationIfNeeded(for pid: pid_t) -> Bool {
         // 先占位再干活：防同一 PID 在连续探测里重复尝试（IPC 很贵）
         let shouldAttempt = lock.withLock { () -> Bool in
             guard sessionActive, activatedPIDs[pid] == nil else { return false }
@@ -443,7 +467,30 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     /// （比如 Antigravity）就根本不会写开关，网页表格的 `AXCell`/`AXRow` 永远拿不到。
     /// 现在排除 `com.apple.*` 原生系统与应用（它们自带完整原生 AX 树，无需 `AXManualAccessibility`）
     /// 及系统壳，其余第三方壳（Electron/Chromium/Firefox/Tauri 等）全部懒激活。
-    private static func activationAttribute(forBundleID bundleID: String) -> String? {
+    /// 为 Desktop Grab 处理懒激活：会话内复用/登记租约；会话外则一次性临时激活并返回需在 `defer` 还原的属性名
+    func prepareActivationForDesktopGrab(
+        pid: pid_t,
+        bundleID: String?,
+        appElement: AXUIElement
+    ) -> String? {
+        if lock.withLock({ sessionActive }) {
+            _ = prepareActivationIfNeeded(for: pid)
+            return nil
+        }
+        guard let lowerBundleID = bundleID?.lowercased(),
+              let attributeName = Self.activationAttribute(forBundleID: lowerBundleID) else {
+            return nil
+        }
+        if Self.boolAttribute(appElement, attributeName) == true {
+            return nil
+        }
+        let status = AXUIElementSetAttributeValue(
+            appElement, attributeName as CFString, kCFBooleanTrue
+        )
+        return status == .success ? attributeName : nil
+    }
+
+    static func activationAttribute(forBundleID bundleID: String) -> String? {
         if bundleID.hasPrefix("com.apple.") || skipActivationBundleIDs.contains(bundleID) {
             return nil
         }
@@ -454,7 +501,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
         return "AXManualAccessibility"
     }
 
-    private static func bundleIdentifier(ofPID pid: pid_t) -> String? {
+    static func bundleIdentifier(ofPID pid: pid_t) -> String? {
         // NSRunningApplication 可能在进程刚退出时为 nil，安全可选调用
         NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
     }
@@ -624,7 +671,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
         return windows.first { $0.ownerPID != pid && $0.bounds.contains(cgPoint) }
     }
 
-    private static func fetchOnScreenWindows() -> [TargetWindow] {
+    static func fetchOnScreenWindows() -> [TargetWindow] {
         let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
         guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
             return []
@@ -652,21 +699,21 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
 
     // MARK: - AX 属性读取（全部在 AX 队列上同步调用）
 
-    private static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
+    static func stringAttribute(_ element: AXUIElement, _ attribute: String) -> String? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == CFStringGetTypeID() else { return nil }
         return raw as? String
     }
 
-    private static func boolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
+    static func boolAttribute(_ element: AXUIElement, _ attribute: String) -> Bool? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == CFBooleanGetTypeID() else { return nil }
         return raw as? Bool
     }
 
-    private static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
+    static func elementAttribute(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
               let raw, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
@@ -694,7 +741,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     }
 
     /// AX position(size 用) + size → CG 全局矩形（Y 下）
-    private static func cgRect(of element: AXUIElement) -> CGRect? {
+    static func cgRect(of element: AXUIElement) -> CGRect? {
         guard let position = pointAttribute(element, kAXPositionAttribute),
               let size = sizeAttribute(element, kAXSizeAttribute) else { return nil }
         guard position.x.isFinite, position.y.isFinite, size.width.isFinite, size.height.isFinite else {
@@ -704,7 +751,7 @@ final class AXElementProber: SmartElementProbing, @unchecked Sendable {
     }
 
     /// 元素标签：优先 title，其次 description（按钮常只有 description 可读）
-    private static func label(of element: AXUIElement) -> String {
+    static func label(of element: AXUIElement) -> String {
         let raw = stringAttribute(element, kAXTitleAttribute)
             ?? stringAttribute(element, kAXDescriptionAttribute)
             ?? ""

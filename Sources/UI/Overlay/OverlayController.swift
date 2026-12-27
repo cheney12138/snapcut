@@ -141,6 +141,8 @@ final class OverlayController {
     var switchingTargetDisplayID: CGDirectDisplayID?
     /// 智能框选：AX 探测会话租约是否已持有（begin/end 成对，编辑态/录屏态提前释放）
     var smartSessionActive = false
+    /// 选区确认瞬间发起的 Desktop Grab 语义上下文任务（end() 仅置 nil 不取消，保证后台落盘可完成）
+    var pendingSemanticContextTask: Task<CaptureSemanticContextFile?, Never>?
     /// 本次采集是否观测到过真实滚动（净贡献 > 0）：到底自动合成的前置条件——
     /// 从未滚动就静止 ≠ 到底（用户在读屏定位），不能自动合成
     var scrollEverScrolled = false
@@ -161,6 +163,9 @@ final class OverlayController {
     var recordingDemoOverlay: RecordingDemoOverlayController?
     var recordingTelemetryTracker: RecordingTelemetryTracker?
     var recordingDrawOverlay: RecordingDrawOverlayController?
+    var recordingBorderStrips: RecordingBorderStripController?
+    var recordingIncludedOverlayWindowIDs: [CGWindowID] = []
+    var recordingControlBarIntersectsRegion = false
     var recordingStopHotKeyID: UInt32?
     var recordingStopKeypadHotKeyID: UInt32?
     var recordingPauseHotKeyID: UInt32?
@@ -475,6 +480,7 @@ final class OverlayController {
         stopCursorScreenFollow()
         teardownScrollSession()
         editorSession = nil
+        pendingSemanticContextTask = nil
         toolbar?.hideTooltip()
         toolbar?.orderOut(nil)
         dismissAll()
@@ -594,6 +600,7 @@ final class OverlayController {
         lastSelectionGlobal = nil
         lastExportScreen = nil
         honorsAfterCapture = (recordingFormat == nil)
+        pendingSemanticContextTask = nil
         overlaySessionEpoch += 1
         // 补丁 E（reviewer）：防御性清滚动残留（不依赖 coordinator state 门禁——
         // 缺失边①：任何绕过路径留下的吞键/采样/HUD 状态一律清零）
@@ -1002,11 +1009,13 @@ final class OverlayController {
         }
         windows = [newWin]
 
-        if let frozen = frozenForVision {
+        if pendingRecordingFormat == nil, let frozen = frozenForVision {
             let epoch = overlaySessionEpoch
             DispatchQueue.main.async { [weak self, weak newWin] in
                 MainActor.assumeIsolated {
-                    guard let self, let newWin, self.overlaySessionEpoch == epoch else { return }
+                    guard let self, let newWin,
+                          self.overlaySessionEpoch == epoch,
+                          self.pendingRecordingFormat == nil else { return }
                     self.startSmartVisionDetectionIfNeeded(
                         frozen: frozen,
                         screen: newWin.owningScreen,
@@ -1032,6 +1041,14 @@ final class OverlayController {
         AppCoordinatorShared.deps?.smartElementProber.endSession()
     }
 
+    func cancelSmartVisionTasks() {
+        for (_, task) in smartVisionTasks {
+            task.cancel()
+        }
+        smartVisionTasks.removeAll()
+        startedSmartVisionDisplays.removeAll()
+    }
+
     /// 冻结帧并发视觉探测（不阻塞上屏，主屏优先按需触发，4 条通道真并行发布、消除队头阻塞）：
     /// ① 通道 1（二维码 / 二维条码）：独立探测并第一时间回填；
     /// ② 通道 2（规则视觉矩形）：独立探测并第一时间回填，不再被灰度图与表格链阻塞；
@@ -1039,6 +1056,7 @@ final class OverlayController {
     /// ④ 通道 4（正交灰度图 + 快速表格 + 文本行精修表格）：灰度图就绪先回填供 AX 验真并直出快速表格，再等待共享 `textLinesTask` 精修无竖线/三线表（结果变化才刷新）；
     /// ⑤ 每次回调都要过 `epoch == overlaySessionEpoch` 与取消校验，杜绝上一会话的迟到结果污染新会话。
     func startSmartVisionDetectionIfNeeded(frozen: CGImage, screen: NSScreen, window: OverlayWindow) {
+        guard pendingRecordingFormat == nil else { return }
         guard let displayID = DisplayRegistry.displayID(of: screen),
               !startedSmartVisionDisplays.contains(displayID),
               let detector = AppCoordinatorShared.deps?.smartVisionDetector else {
@@ -1212,6 +1230,7 @@ final class OverlayController {
         invalidateEditorRulerGrayImage()
         editorSession?.clearAutoRedactMeta()
         editorSession = nil
+        pendingSemanticContextTask = nil
         isAutoRedacting = false
         isCheckingAISendRedaction = false
         pendingRecordingFormat = nil
@@ -1618,11 +1637,7 @@ final class OverlayController {
             task.cancel()
         }
         displayCaptureTasks.removeAll()
-        for (_, task) in smartVisionTasks {
-            task.cancel()
-        }
-        smartVisionTasks.removeAll()
-        startedSmartVisionDisplays.removeAll()
+        cancelSmartVisionTasks()
         endSmartSessionIfNeeded()
         for window in windows {
             window.orderOut(nil)

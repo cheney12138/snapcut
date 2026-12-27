@@ -4,6 +4,8 @@ import Carbon.HIToolbox
 import ImageIO
 import UniformTypeIdentifiers
 
+extension OfflineSpeechTranscriber: SpeechTranscribing {}
+
 /// 应用状态机（docs/03 §4.1 的 v0.1 子集）
 ///
 /// idle --热键/托盘--> overlay(选区中) --松手--> confirm(待 Enter/⌘S/Esc) --> exporting --> idle
@@ -28,6 +30,8 @@ final class AppCoordinator {
     let deps: Dependencies = {
         MainActor.assumeIsolated { Dependencies.live() }
     }()
+    /// 本地离线语音转写端口（默认直连 `OfflineSpeechTranscriber.shared`）
+    private let speechTranscriber: any SpeechTranscribing = OfflineSpeechTranscriber.shared
     private let tray = StatusItemController()
     private let hotkeyCenter = CarbonHotKeyCenter.shared
     private let exporter = ExportCoordinator()
@@ -852,6 +856,9 @@ final class AppCoordinator {
         let resolvedBundleID = resolvedSource.bundleID
         exporter.finalizeAskEveryTimeRecording(result) { [weak self] finalResult in
             guard let self, let finalResult else {
+                if let micURL = result.isolatedMicAudioURL {
+                    try? FileManager.default.removeItem(at: micURL)
+                }
                 CaptureToast.dismissCurrent()
                 return
             }
@@ -859,6 +866,29 @@ final class AppCoordinator {
             HistoryStore.shared.recordMedia(finalResult, sourceApp: sourceApp, sourceBundleID: resolvedBundleID)
             if finalResult.format == .mp4, let telemetry {
                 self.deps.history.saveRecordingTelemetry(telemetry, forFileURL: finalResult.fileURL)
+            }
+            if finalResult.format == .mp4, let micURL = finalResult.isolatedMicAudioURL {
+                let transcriber = self.speechTranscriber
+                let targetFileURL = finalResult.fileURL
+                Task.detached(priority: .utility) { [weak self] in
+                    defer { try? FileManager.default.removeItem(at: micURL) }
+                    if let transcript = await transcriber.transcribe(
+                        mediaURL: micURL,
+                        preferredLocaleIdentifier: nil,
+                        audioSourceLabel: "isolated_mic"
+                    ) {
+                        await MainActor.run { [weak self] in
+                            self?.deps.history.saveRecordingTranscript(transcript, forFileURL: targetFileURL)
+                            Log.event(.recording, "recording.transcript.done", [
+                                "engine": transcript.engine,
+                                "segments": "\(transcript.segments.count)",
+                                "hasSpeech": "\(transcript.hasSpeech)",
+                            ])
+                        }
+                    }
+                }
+            } else if let micURL = finalResult.isolatedMicAudioURL ?? result.isolatedMicAudioURL {
+                try? FileManager.default.removeItem(at: micURL)
             }
 
             let copyFile: @MainActor (URL) -> Void = { [weak self] url in
@@ -960,7 +990,7 @@ final class AppCoordinator {
             )
         }
         let onDiscard: ((URL) -> Void)? = isExternal ? nil : discardRecordingFile
-        let onTrim: (RecordingResult, VideoTrimRange) async throws -> RecordingResult = { current, range in
+        let onTrim: (RecordingResult, VideoTrimRange) async throws -> RecordingResult = { [weak self] current, range in
             let destination = isExternal
                 ? Self.uniqueSiblingURL(
                     for: current.fileURL,
@@ -977,7 +1007,10 @@ final class AppCoordinator {
                 "duration": String(format: "%.2f", trimmed.duration),
                 "bytes": "\(trimmed.fileSizeBytes)",
             ])
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                if !isExternal {
+                    self?.deps.history.invalidateRecordingTranscript(forFileURL: trimmed.fileURL)
+                }
                 HistoryStore.shared.recordMedia(trimmed, sourceApp: nil)
             }
             return trimmed

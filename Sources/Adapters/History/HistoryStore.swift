@@ -54,10 +54,24 @@ private enum HistoryPaths {
         HistoryDiskCodec.motionURL(in: directory, id: id)
     }
 
+    static func transcriptURL(for id: String) -> URL {
+        HistoryDiskCodec.transcriptURL(in: directory, id: id)
+    }
+
+    static func semanticContextURL(for id: String) -> URL {
+        HistoryDiskCodec.semanticContextURL(in: directory, id: id)
+    }
+
     static func motionCacheURL(forStandardizedMediaPath standardizedPath: String) -> URL {
         let digest = SHA256.hash(data: Data(standardizedPath.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent("\(hex).motion.json")
+    }
+
+    static func transcriptCacheURL(forStandardizedMediaPath standardizedPath: String) -> URL {
+        let digest = SHA256.hash(data: Data(standardizedPath.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(hex).transcript.json")
     }
 
     static func assetAndSidecarURLs(
@@ -76,9 +90,12 @@ private enum HistoryPaths {
             annotationsURL(for: id),
             eventsURL(for: id),
             motionURL(for: id),
+            transcriptURL(for: id),
+            semanticContextURL(for: id),
         ])
         if let standardizedMediaPathToClean, !standardizedMediaPathToClean.isEmpty {
             urls.append(motionCacheURL(forStandardizedMediaPath: standardizedMediaPathToClean))
+            urls.append(transcriptCacheURL(forStandardizedMediaPath: standardizedMediaPathToClean))
         }
         return urls
     }
@@ -279,9 +296,16 @@ final class HistoryStore {
     /// 内存索引（新 → 旧），MainActor 独占
     private var itemsCache: [Item] = []
 
+    /// 视觉记忆面板卡片缩略图逻辑边长单一真源（与 `HistorySpotlightPanel.Spec.thumbMaxSide` 对齐）
+    static let spotlightThumbnailMaxSide: CGFloat = 260
+    /// 首屏强保留热缓存张数（覆盖 2 行首屏 + 1 行预缓冲，总计 ~3 MB，防 `NSCache` 后台静默驱逐导致唤起闪白）
+    private static let pinnedHeadThumbnailLimit = 9
+
     /// 缩略图缓存（key = id#maxSize）
     private let thumbnailCache = NSCache<NSString, NSImage>()
     private var cachedThumbnailKeysByID: [String: Set<NSString>] = [:]
+    /// 首屏最新前 N 条的 `260pt` 强保留缩略图，仅在增删/淘汰时维护，绝不无限增长
+    private var pinnedHeadThumbnails: [String: NSImage] = [:]
 
     /// index.json 后台写回的串行链（后一次写等前一次完成，快照永不乱序）
     private var indexWriteTask: Task<Void, Never>?
@@ -305,6 +329,16 @@ final class HistoryStore {
 
     /// 遥测 Sidecar 写盘串行链（避免同一 id 并发写盘乱序覆盖）
     private var telemetryWriteTask: Task<Void, Never>?
+
+    /// 离线口述转写暂存字典（解决 `recordMedia` 异步入库与 `saveRecordingTranscript` 之间的竞态）
+    private var pendingTranscriptByPath: [String: RecordingTranscriptFile] = [:]
+
+    /// 离线口述转写 Sidecar 写盘在途内存缓存（保证异步落盘完成前读取 0ms 命中）
+    private var inflightTranscriptByID: [String: (generation: UInt64, file: RecordingTranscriptFile)] = [:]
+    private var nextTranscriptWriteGeneration: UInt64 = 0
+
+    /// 离线口述转写 Sidecar 写盘串行链
+    private var transcriptWriteTask: Task<Void, Never>?
 
     private init() {
         thumbnailCache.countLimit = max(1, maxItems * 2)
@@ -342,6 +376,8 @@ final class HistoryStore {
             // 且 autoCleanDays 此时通常还是 0，由 AppCoordinator 注入后再触发真实清理）
             Task { @MainActor [weak self] in
                 self?.pruneExpiredIfNeeded()
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self?.prewarmThumbnails(limit: Self.pinnedHeadThumbnailLimit)
             }
         } else {
             // 索引缺失/损坏：后台扫描目录里的 png 按文件时间重建，不阻塞启动
@@ -374,9 +410,17 @@ final class HistoryStore {
         let canvasSize = metadata?.canvasSize
         let annotations = metadata?.annotations ?? []
         let strokeWidth = metadata?.strokeWidth ?? 2
+        let directSemanticContext = metadata?.semanticContext
+        let semanticContextProvider = metadata?.semanticContextProvider
         let dpi = Self.preferredRetinaDPI(forCanvasWidth: canvasSize?.width, pixelWidth: width)
 
         Task.detached(priority: .userInitiated) { [weak self] in
+            async let resolvedSemanticContext: CaptureSemanticContextFile? = {
+                if let directSemanticContext { return directSemanticContext }
+                guard let semanticContextProvider else { return nil }
+                return await semanticContextProvider()
+            }()
+
             guard let data = Self.encodePNG(image, dpi: dpi) else {
                 Log.error(.history, "history.record.encode_fail", ["id": id])
                 return
@@ -426,6 +470,11 @@ final class HistoryStore {
             } else {
                 initialAnnotationText = nil
                 needsRegionOCR = false
+            }
+
+            if let semanticContext = await resolvedSemanticContext,
+               semanticContext.hasUsefulSignals {
+                Self.writeSemanticContextSync(semanticContext, id: id)
             }
 
             await self?.commit(
@@ -511,6 +560,7 @@ final class HistoryStore {
     func removeMediaRecord(forFileURL url: URL) {
         let targetPath = url.standardizedFileURL.path
         pendingTelemetryByPath.removeValue(forKey: targetPath)
+        pendingTranscriptByPath.removeValue(forKey: targetPath)
         let matchingIDs = itemsCache
             .filter { item in
                 guard let path = item.mediaFilePath else { return false }
@@ -568,6 +618,74 @@ final class HistoryStore {
             return nil
         }
         return telemetry
+    }
+
+    /// 录屏离线语音转写 Sidecar 文件路径（`<id>.transcript.json`）
+    func transcriptFileURL(for id: String) -> URL {
+        HistoryPaths.transcriptURL(for: id)
+    }
+
+    /// 保存录屏离线语音转写 Sidecar 文件（`<id>.transcript.json`）；有效口述同步写入搜索索引 `ocrText`
+    func saveRecordingTranscript(_ transcript: RecordingTranscriptFile, forFileURL url: URL) {
+        let standardizedPath = url.standardizedFileURL.path
+        if let id = mediaRecordID(forStandardizedPath: standardizedPath) {
+            enqueueTranscriptWrite(transcript, forID: id)
+            if transcript.hasSpeech,
+               let idx = itemsCache.firstIndex(where: { $0.id == id }) {
+                let searchable = RecordingTranscriptFormatter.searchablePlainText(from: transcript)
+                if itemsCache[idx].ocrText != searchable || !itemsCache[idx].ocrCompleted {
+                    itemsCache[idx].ocrText = searchable
+                    itemsCache[idx].ocrCompleted = true
+                    persistIndex()
+                    onItemsChanged?()
+                }
+            }
+        } else {
+            pendingTranscriptByPath[standardizedPath] = transcript
+        }
+    }
+
+    /// 读取录屏离线语音转写 Sidecar 文件（按原媒体文件 URL 查找，不存在或损坏返回 nil）
+    func loadRecordingTranscript(forFileURL url: URL) -> RecordingTranscriptFile? {
+        let standardizedPath = url.standardizedFileURL.path
+        if let pending = pendingTranscriptByPath[standardizedPath] {
+            return pending
+        }
+        guard let id = mediaRecordID(forStandardizedPath: standardizedPath) else {
+            return nil
+        }
+        return loadRecordingTranscript(forRecordID: id)
+    }
+
+    /// 读取录屏离线语音转写 Sidecar 文件（按历史记录 ID 查找，不存在或损坏返回 nil）
+    func loadRecordingTranscript(forRecordID id: String) -> RecordingTranscriptFile? {
+        if let inflight = inflightTranscriptByID[id] {
+            return inflight.file
+        }
+        return HistoryDiskCodec.decodeTranscript(in: HistoryPaths.directory, id: id)
+    }
+
+    /// 移除某媒体文件关联的旧转写 Sidecar 及口述搜索索引（原地裁剪覆盖 MP4 后防止旧时间戳错位）
+    func invalidateRecordingTranscript(forFileURL url: URL) {
+        let standardizedPath = url.standardizedFileURL.path
+        pendingTranscriptByPath.removeValue(forKey: standardizedPath)
+        var urlsToDelete: [URL] = [
+            HistoryPaths.transcriptCacheURL(forStandardizedMediaPath: standardizedPath),
+        ]
+        if let id = mediaRecordID(forStandardizedPath: standardizedPath) {
+            inflightTranscriptByID.removeValue(forKey: id)
+            urlsToDelete.append(HistoryPaths.transcriptURL(for: id))
+            if let idx = itemsCache.firstIndex(where: { $0.id == id }),
+               !itemsCache[idx].ocrText.isEmpty {
+                itemsCache[idx].ocrText = ""
+                persistIndex()
+                onItemsChanged?()
+            }
+        }
+        deleteFiles(urlsToDelete)
+        Log.event(.history, "history.transcript.invalidated", [
+            "file": url.lastPathComponent,
+        ])
     }
 
     /// 当前历史（新 → 旧）
@@ -736,8 +854,11 @@ final class HistoryStore {
             itemsCache = []
             pendingTelemetryByPath.removeAll()
             inflightTelemetryByID.removeAll()
+            pendingTranscriptByPath.removeAll()
+            inflightTranscriptByID.removeAll()
             thumbnailCache.removeAllObjects()
             cachedThumbnailKeysByID.removeAll()
+            pinnedHeadThumbnails.removeAll(keepingCapacity: false)
             prewarmTask?.cancel()
             prewarmTask = nil
             backfillTask?.cancel()
@@ -748,9 +869,11 @@ final class HistoryStore {
             onItemsChanged?()
             let previous = indexWriteTask
             let previousTelemetry = telemetryWriteTask
+            let previousTranscript = transcriptWriteTask
             indexWriteTask = Task.detached(priority: .utility) {
                 await previous?.value
                 await previousTelemetry?.value
+                await previousTranscript?.value
                 let fm = FileManager.default
                 if let children = try? fm.contentsOfDirectory(
                     at: HistoryPaths.directory,
@@ -777,9 +900,11 @@ final class HistoryStore {
         for item in removedItems {
             invalidateCachedThumbnails(forID: item.id)
             inflightTelemetryByID.removeValue(forKey: item.id)
+            inflightTranscriptByID.removeValue(forKey: item.id)
             let mediaPath = item.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
             if let mediaPath {
                 pendingTelemetryByPath.removeValue(forKey: mediaPath)
+                pendingTranscriptByPath.removeValue(forKey: mediaPath)
             }
             let cleanMotionPath = mediaPath.flatMap { remainingMediaPaths.contains($0) ? nil : $0 }
             urls.append(contentsOf: HistoryPaths.assetAndSidecarURLs(
@@ -812,9 +937,11 @@ final class HistoryStore {
         let item = itemsCache.remove(at: index)
         invalidateCachedThumbnails(forID: id)
         inflightTelemetryByID.removeValue(forKey: id)
+        inflightTranscriptByID.removeValue(forKey: id)
         let mediaPath = item.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
         if let mediaPath {
             pendingTelemetryByPath.removeValue(forKey: mediaPath)
+            pendingTranscriptByPath.removeValue(forKey: mediaPath)
         }
         let cleanMotionPath = mediaPath.flatMap { standardizedMediaPathSet(in: itemsCache).contains($0) ? nil : $0 }
         Log.event(.history, "history.delete", [
@@ -857,9 +984,11 @@ final class HistoryStore {
         for item in removedItems {
             invalidateCachedThumbnails(forID: item.id)
             inflightTelemetryByID.removeValue(forKey: item.id)
+            inflightTranscriptByID.removeValue(forKey: item.id)
             let mediaPath = item.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
             if let mediaPath {
                 pendingTelemetryByPath.removeValue(forKey: mediaPath)
+                pendingTranscriptByPath.removeValue(forKey: mediaPath)
             }
             let cleanMotionPath = mediaPath.flatMap { remainingMediaPaths.contains($0) ? nil : $0 }
             urls.append(contentsOf: HistoryPaths.assetAndSidecarURLs(
@@ -884,11 +1013,15 @@ final class HistoryStore {
         thumbnail(forRecordID: item.id, pixelSize: item.pixelSize, maxSize: maxSize)
     }
 
-    /// 纯内存查询缩略图（0 磁盘 I/O）：只查 thumbnailCache，未命中直接返回 `nil`
+    /// 纯内存查询缩略图（0 磁盘 I/O）：先查首屏强保留热缓存，再查 thumbnailCache，未命中返回 `nil`
     ///
     /// Spotlight 面板同步布局阶段只能调它 —— 绝不在主线程解码磁盘 PNG（冷启动首开卡顿 1.46s 的根因）。
     func cachedThumbnail(forRecordID id: String, maxSize: CGFloat) -> NSImage? {
-        thumbnailCache.object(forKey: Self.thumbnailCacheKey(id: id, maxSize: maxSize))
+        if Int(maxSize) == Int(Self.spotlightThumbnailMaxSide),
+           let pinned = pinnedHeadThumbnails[id] {
+            return pinned
+        }
+        return thumbnailCache.object(forKey: Self.thumbnailCacheKey(id: id, maxSize: maxSize))
     }
 
     /// 按记录 ID 取缩略图（同步版本：命中缓存直接返回，否则当前线程解码）
@@ -953,12 +1086,13 @@ final class HistoryStore {
         return image
     }
 
-    /// 后台静默预热首屏缩略图（冷启动后由 AppCoordinator 延迟 1.2s 调用）
+    /// 后台静默预热首屏缩略图（冷启动与新条目落盘后低优先级触发）
     ///
-    /// 逐张低优先级解码，张与张之间 30ms 间隔，绝不与前台交互抢 CPU；新一轮预热会取消上一轮。
-    func prewarmThumbnails(limit: Int = 9, maxSize: CGFloat = 440) {
+    /// 逐张低优先级解码，张与张之间 20ms 间隔，绝不与前台交互抢 CPU；新一轮预热会取消上一轮。
+    func prewarmThumbnails(limit: Int = 9, maxSize: CGFloat = HistoryStore.spotlightThumbnailMaxSide) {
         prewarmTask?.cancel()
         prewarmTask = nil
+        prunePinnedHeadThumbnails()
 
         var candidates: [(id: String, pixelSize: CGSize)] = []
         for item in itemsCache.prefix(max(0, limit)) {
@@ -967,7 +1101,7 @@ final class HistoryStore {
         }
         guard !candidates.isEmpty else { return }
 
-        prewarmTask = Task(priority: .background) { [weak self] in
+        prewarmTask = Task(priority: .utility) { [weak self] in
             guard let self else { return }
             await self.runPrewarm(candidates, maxSize: maxSize)
         }
@@ -1223,6 +1357,14 @@ final class HistoryStore {
         if let pendingTelemetry = pendingTelemetryByPath.removeValue(forKey: mediaFilePath) {
             enqueueTelemetryWrite(pendingTelemetry, forID: resolvedID)
         }
+        if let pendingTranscript = pendingTranscriptByPath.removeValue(forKey: mediaFilePath) {
+            enqueueTranscriptWrite(pendingTranscript, forID: resolvedID)
+            if pendingTranscript.hasSpeech,
+               let idx = itemsCache.firstIndex(where: { $0.id == resolvedID }) {
+                itemsCache[idx].ocrText = RecordingTranscriptFormatter.searchablePlainText(from: pendingTranscript)
+                itemsCache[idx].ocrCompleted = true
+            }
+        }
 
         let evicted = pruneIfNeeded()
         let evictedSidecars = pruneEditableSidecarsIfNeeded()
@@ -1243,6 +1385,12 @@ final class HistoryStore {
         persistIndex()
         onItemsChanged?()
         pruneExpiredIfNeeded()
+        prewarmThumbnails(limit: Self.pinnedHeadThumbnailLimit)
+    }
+
+    private func prunePinnedHeadThumbnails() {
+        let headIDs = Set(itemsCache.prefix(Self.pinnedHeadThumbnailLimit).map(\.id))
+        pinnedHeadThumbnails = pinnedHeadThumbnails.filter { headIDs.contains($0.key) }
     }
 
     private func storeCachedThumbnail(_ image: NSImage, forID id: String, key: NSString, cost: Int = 0) {
@@ -1258,9 +1406,17 @@ final class HistoryStore {
         var keys = cachedThumbnailKeysByID[id] ?? []
         keys.insert(key)
         cachedThumbnailKeysByID[id] = keys
+
+        let spotlightKey = Self.thumbnailCacheKey(id: id, maxSize: Self.spotlightThumbnailMaxSide)
+        if key == spotlightKey,
+           itemsCache.prefix(Self.pinnedHeadThumbnailLimit).contains(where: { $0.id == id }) {
+            pinnedHeadThumbnails[id] = image
+            prunePinnedHeadThumbnails()
+        }
     }
 
     private func invalidateCachedThumbnails(forID id: String) {
+        pinnedHeadThumbnails.removeValue(forKey: id)
         guard let keys = cachedThumbnailKeysByID.removeValue(forKey: id) else { return }
         for key in keys {
             thumbnailCache.removeObject(forKey: key)
@@ -1331,6 +1487,7 @@ final class HistoryStore {
         )
         // 新截图落盘后顺带按时间清理一次（高频入口 ⇒ 老条目不会被无限期留着）
         pruneExpiredIfNeeded()
+        prewarmThumbnails(limit: Self.pinnedHeadThumbnailLimit)
     }
 
     /// 为新落盘的条目排队执行低优先级串行 OCR 索引（全图 + 框选区标注 OCR）
@@ -1488,9 +1645,11 @@ final class HistoryStore {
         for record in evictedRecords {
             invalidateCachedThumbnails(forID: record.id)
             inflightTelemetryByID.removeValue(forKey: record.id)
+            inflightTranscriptByID.removeValue(forKey: record.id)
             let mediaPath = record.mediaFilePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
             if let mediaPath {
                 pendingTelemetryByPath.removeValue(forKey: mediaPath)
+                pendingTranscriptByPath.removeValue(forKey: mediaPath)
             }
             let cleanMotionPath = mediaPath.flatMap { remainingMediaPaths.contains($0) ? nil : $0 }
             evicted.append(contentsOf: HistoryPaths.assetAndSidecarURLs(
@@ -1541,6 +1700,29 @@ final class HistoryStore {
         }
     }
 
+    private func enqueueTranscriptWrite(_ transcript: RecordingTranscriptFile, forID id: String) {
+        nextTranscriptWriteGeneration &+= 1
+        let generation = nextTranscriptWriteGeneration
+        inflightTranscriptByID[id] = (generation: generation, file: transcript)
+
+        let previous = transcriptWriteTask
+        transcriptWriteTask = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            let shouldWrite = await MainActor.run {
+                self.itemsCache.contains(where: { $0.id == id })
+                    && self.inflightTranscriptByID[id]?.generation == generation
+            }
+            guard shouldWrite else { return }
+            Self.writeTranscriptSync(transcript, id: id)
+            await MainActor.run {
+                if self.inflightTranscriptByID[id]?.generation == generation {
+                    self.inflightTranscriptByID.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+
     /// 可重编 sidecar 最多保留最近 `maxEditableItems` 条；超出条目清理 sidecar 并保留成品 PNG 与 OCR
     ///
     /// 淘汰优先级由 `HistoryRetention.sidecarEvictionIDs` 决定：星标条目优先保留，非星标先让位。
@@ -1565,8 +1747,10 @@ final class HistoryStore {
     private func deleteFiles(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
         let previousTelemetry = telemetryWriteTask
+        let previousTranscript = transcriptWriteTask
         Task.detached(priority: .utility) {
             await previousTelemetry?.value
+            await previousTranscript?.value
             for url in urls { try? FileManager.default.removeItem(at: url) }
         }
     }
@@ -1790,6 +1974,48 @@ final class HistoryStore {
             ])
         } catch {
             Log.error(.history, "history.telemetry.write_fail", [
+                "id": id, "err": error.localizedDescription,
+            ])
+        }
+    }
+
+    private nonisolated static func writeTranscriptSync(_ transcript: RecordingTranscriptFile, id: String) {
+        let url = HistoryPaths.transcriptURL(for: id)
+        do {
+            try FileManager.default.createDirectory(
+                at: HistoryPaths.directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(transcript)
+            try data.write(to: url, options: .atomic)
+            Log.event(.history, "history.transcript.saved", [
+                "id": id,
+                "segments": "\(transcript.segments.count)",
+                "hasSpeech": "\(transcript.hasSpeech)",
+            ])
+        } catch {
+            Log.error(.history, "history.transcript.write_fail", [
+                "id": id, "err": error.localizedDescription,
+            ])
+        }
+    }
+
+    private nonisolated static func writeSemanticContextSync(_ context: CaptureSemanticContextFile, id: String) {
+        let url = HistoryPaths.semanticContextURL(for: id)
+        do {
+            try FileManager.default.createDirectory(
+                at: HistoryPaths.directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(context)
+            try data.write(to: url, options: .atomic)
+            Log.event(.history, "history.context.saved", [
+                "id": id,
+                "url": context.pageURL != nil ? "1" : "0",
+                "controls": "\(context.controls.count)",
+            ])
+        } catch {
+            Log.error(.history, "history.context.write_fail", [
                 "id": id, "err": error.localizedDescription,
             ])
         }

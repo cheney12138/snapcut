@@ -10,6 +10,7 @@ START_TS=$(date +%s)
 echo "▸ [1/2] 运行架构与兼容性守卫"
 ./scripts/check-architecture.sh || exit 1
 
+# ▸ test-all.sh 自动发现 scripts/test-*.sh（含 test-capture-semantic-context.sh）
 SUITES=()
 for s in scripts/test-*.sh; do
     [ "$s" = "scripts/test-all.sh" ] && continue

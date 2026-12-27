@@ -185,8 +185,14 @@ extension OverlayController {
             return
         }
         stopCursorScreenFollow()
-        // 录屏准备态不再需要智能框选：释放 AX 会话租约
+        // 录屏准备态不再需要智能框选与冻结帧：释放 AX 会话租约、取消在途采集/Vision 并清空缓存纹理
         endSmartSessionIfNeeded()
+        for (_, task) in displayCaptureTasks {
+            task.cancel()
+        }
+        displayCaptureTasks.removeAll()
+        cancelSmartVisionTasks()
+        frozenImages.removeAll()
         teardownRecordingSession()
         var opts = AppCoordinatorShared.coordinator?.settings.recordingOptions ?? RecordingOptions()
         opts.format = format
@@ -237,6 +243,12 @@ extension OverlayController {
         }
         stopCursorScreenFollow()
         endSmartSessionIfNeeded()
+        for (_, task) in displayCaptureTasks {
+            task.cancel()
+        }
+        displayCaptureTasks.removeAll()
+        cancelSmartVisionTasks()
+        frozenImages.removeAll()
 
         let preservedSingle = preserveSavedSingleScreen ? savedSingleScreenBeforeDual : nil
         let existingBar = recordingControlBar
@@ -675,6 +687,12 @@ extension OverlayController {
                 }
             }
         }
+        for win in windows { win.orderOut(nil) }
+        let dualRegions = layout.slots.compactMap { slot -> (rect: CGRect, screenFrame: CGRect)? in
+            guard let screen = DisplayRegistry.screen(forDisplayID: slot.displayID) else { return nil }
+            return (rect: screen.frame, screenFrame: screen.frame)
+        }
+        showRecordingBorderStrips(regions: dualRegions, mode: .recording)
         restoreFocusRobust()
 
         let epoch = overlaySessionEpoch
@@ -704,6 +722,8 @@ extension OverlayController {
                 guard let self, self.overlaySessionEpoch == epoch else { return }
                 guard self.isRecordingCountdownActive else { return }
                 self.isRecordingCountdownActive = false
+                self.recordingBorderStrips?.stop()
+                self.recordingBorderStrips = nil
                 self.enterDualDisplayPreparing(
                     selectedDisplayIDs: self.recordingSelectedDisplayIDs,
                     preferredPrimaryDisplayID: anchorDisplayID,
@@ -731,6 +751,8 @@ extension OverlayController {
         for win in windows where win.owningScreen == screen {
             win.enterRecordingActiveMode(globalRect: rect, paused: false)
         }
+        for win in windows { win.orderOut(nil) }
+        showRecordingBorderStrips(regions: [(rect: rect, screenFrame: screen.frame)], mode: .recording)
         restoreFocusRobust()
 
         let epoch = overlaySessionEpoch
@@ -766,6 +788,8 @@ extension OverlayController {
 
     /// 倒计时取消后的回场：重建准备态选区框 + 控制栏，并重新注册会话级 Esc
     func restoreRecordingPreparingFromCountdown(rect: CGRect, screen: NSScreen) {
+        recordingBorderStrips?.stop()
+        recordingBorderStrips = nil
         recordingPhase = .preparing
         recordingRegionGlobal = rect
         recordingScreen = screen
@@ -828,25 +852,21 @@ extension OverlayController {
                 }
                 recordingDemoOverlay = demoOverlay
             }
-            let drawOverlay = RecordingDrawOverlayController(regionGlobal: rect)
-            if let drawWindowID = drawOverlay.start() {
-                includedOverlayWindowIDs.append(drawWindowID)
-            }
-            drawOverlay.onStateChanged = { [weak self] state in
-                guard let self else { return }
-                self.recordingControlBar?.updateLiveAnnotationState(state, animated: true)
-                if let screen = self.recordingScreen {
-                    for win in self.windows where win.owningScreen == screen {
-                        win.setRecordingDrawingMode(state.isDrawingMode)
-                    }
-                }
-            }
-            drawOverlay.onExitDrawingModeRequested = { [weak self] in
-                self?.setRecordingDrawMode(false)
-            }
-            recordingDrawOverlay = drawOverlay
-            recordingControlBar?.updateLiveAnnotationState(drawOverlay.state, animated: false)
+            recordingControlBar?.updateLiveAnnotationState(LiveAnnotationBoardState(), animated: false)
         }
+        recordingIncludedOverlayWindowIDs = includedOverlayWindowIDs
+
+        recordingPhase = .recording(elapsed: 0)
+        for win in windows where win.owningScreen == screen {
+            win.enterRecordingActiveMode(globalRect: rect, paused: false)
+        }
+        for win in windows { win.orderOut(nil) }
+        showRecordingBorderStrips(regions: [(rect: rect, screenFrame: screen.frame)], mode: .recording)
+        recordingControlBar?.updatePhase(.recording(elapsed: 0), anchorGlobalRect: rect, on: screen)
+
+        let controlBarWindowID = recordingControlBar?.panelWindowID
+        let controlBarIntersects = recordingControlBar?.targetVisualFrameGlobal.intersects(rect) ?? false
+        recordingControlBarIntersectsRegion = controlBarIntersects
 
         let request = ScreenRecordingRequest(
             regionGlobal: rect,
@@ -857,7 +877,9 @@ extension OverlayController {
             options: effectiveOptions,
             outputURL: dest.url,
             isTemporaryFile: dest.isTemporary,
-            includedOverlayWindowIDs: includedOverlayWindowIDs
+            includedOverlayWindowIDs: includedOverlayWindowIDs,
+            controlBarWindowID: controlBarWindowID,
+            controlBarIntersectsRegion: controlBarIntersects
         )
         Log.event(.recording, "recording.start.request", [
             "format": effectiveOptions.format.rawValue,
@@ -869,11 +891,29 @@ extension OverlayController {
             "fps": "\(effectiveOptions.effectiveFPS)",
         ])
 
-        recordingPhase = .recording(elapsed: 0)
-        for win in windows where win.owningScreen == screen {
-            win.enterRecordingActiveMode(globalRect: rect, paused: false)
+        recordingControlBar?.onVisualFrameChanged = { [weak self] visualRect in
+            guard let self,
+                  self.recordingMultiDisplayLayout == nil,
+                  let rect = self.recordingRegionGlobal,
+                  let phase = self.recordingPhase,
+                  let recorder = AppCoordinatorShared.deps?.recording,
+                  recorder.isRecording else {
+                return
+            }
+            switch phase {
+            case .recording, .paused:
+                break
+            case .preparing, .finalizing:
+                return
+            }
+            let intersects = visualRect.intersects(rect)
+            guard intersects != self.recordingControlBarIntersectsRegion else { return }
+            self.recordingControlBarIntersectsRegion = intersects
+            let barWindowID = self.recordingControlBar?.panelWindowID
+            Task { @MainActor in
+                await recorder.updateControlBarIntersectsRegion(intersects, windowID: barWindowID)
+            }
         }
-        recordingControlBar?.updatePhase(.recording(elapsed: 0), anchorGlobalRect: rect, on: screen)
         // 把焦点归还给用户原本要操作/录制的应用
         restoreFocusRobust()
 
@@ -991,6 +1031,12 @@ extension OverlayController {
                 }
             }
         }
+        for win in windows { win.orderOut(nil) }
+        let dualRegions = layout.slots.compactMap { slot -> (rect: CGRect, screenFrame: CGRect)? in
+            guard let screen = DisplayRegistry.screen(forDisplayID: slot.displayID) else { return nil }
+            return (rect: screen.frame, screenFrame: screen.frame)
+        }
+        showRecordingBorderStrips(regions: dualRegions, mode: .recording)
         recordingControlBar?.updatePhase(.recording(elapsed: 0), anchorGlobalRect: anchorScreen.frame, on: anchorScreen)
         restoreFocusRobust()
 
@@ -1033,6 +1079,9 @@ extension OverlayController {
             recordingDrawOverlay = nil
             recordingDemoOverlay?.stop()
             recordingDemoOverlay = nil
+            recordingBorderStrips?.stop()
+            recordingBorderStrips = nil
+            recordingIncludedOverlayWindowIDs.removeAll()
             AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
             self.completion = nil
             self.end()
@@ -1073,6 +1122,7 @@ extension OverlayController {
                     win.setRecordingPaused(true)
                 }
             }
+            updateRecordingBorderStripsMode()
             recordingControlBar?.updatePhase(.paused(elapsed: elapsed), anchorGlobalRect: rect, on: screen)
             if wasDrawing {
                 restoreFocusRobust()
@@ -1093,6 +1143,7 @@ extension OverlayController {
                 recordingPhase = .recording(elapsed: elapsed)
                 recordingControlBar?.updatePhase(.recording(elapsed: elapsed), anchorGlobalRect: rect, on: screen)
             }
+            updateRecordingBorderStripsMode()
         case .failed(let message):
             CaptureToast.show(message: "录制中断：\(message)", status: .warn)
             AppCoordinatorShared.coordinator?.setRecordingActiveState(false)
@@ -1160,15 +1211,65 @@ extension OverlayController {
         recordingDrawHotKeyID = nil
     }
 
+    func showRecordingBorderStrips(
+        regions: [(rect: CGRect, screenFrame: CGRect)],
+        mode: RecordingRegionBorderView.BorderMode
+    ) {
+        if recordingBorderStrips == nil {
+            recordingBorderStrips = RecordingBorderStripController()
+        }
+        recordingBorderStrips?.show(regions: regions, mode: mode)
+    }
+
+    func updateRecordingBorderStripsMode() {
+        guard let strips = recordingBorderStrips else { return }
+        if case .paused = recordingPhase {
+            strips.setMode(.paused)
+        } else if recordingDrawOverlay?.state.isDrawingMode == true {
+            strips.setMode(.annotating)
+        } else {
+            strips.setMode(.recording)
+        }
+    }
+
     func toggleRecordingDrawMode() {
-        guard let drawOverlay = recordingDrawOverlay else { return }
-        setRecordingDrawMode(!drawOverlay.state.isDrawingMode)
+        if let drawOverlay = recordingDrawOverlay {
+            setRecordingDrawMode(!drawOverlay.state.isDrawingMode)
+        } else {
+            setRecordingDrawMode(true)
+        }
     }
 
     func setRecordingDrawMode(_ active: Bool) {
-        guard let drawOverlay = recordingDrawOverlay else { return }
         if active {
-            guard case .recording = recordingPhase, !isStoppingRecording else { return }
+            guard case .recording = recordingPhase,
+                  !isStoppingRecording,
+                  recordingOptions.format == .mp4,
+                  recordingMultiDisplayLayout == nil,
+                  let rect = recordingRegionGlobal else {
+                return
+            }
+            if recordingDrawOverlay == nil {
+                let drawOverlay = RecordingDrawOverlayController(regionGlobal: rect)
+                drawOverlay.onStateChanged = { [weak self] state in
+                    guard let self else { return }
+                    self.recordingControlBar?.updateLiveAnnotationState(state, animated: true)
+                    self.updateRecordingBorderStripsMode()
+                }
+                drawOverlay.onExitDrawingModeRequested = { [weak self] in
+                    self?.setRecordingDrawMode(false)
+                }
+                recordingDrawOverlay = drawOverlay
+                if let drawWindowID = drawOverlay.start() {
+                    if !recordingIncludedOverlayWindowIDs.contains(drawWindowID) {
+                        recordingIncludedOverlayWindowIDs.append(drawWindowID)
+                    }
+                    let ids = recordingIncludedOverlayWindowIDs
+                    Task { @MainActor in
+                        await AppCoordinatorShared.deps?.recording.updateIncludedOverlayWindowIDs(ids)
+                    }
+                }
+            }
             // 若用户录屏途中切换过其他 App，进入画板前刷新焦点归还目标，退出画板时准确还回当前被录 App
             if !NSApp.isActive,
                let front = NSWorkspace.shared.frontmostApplication,
@@ -1176,8 +1277,9 @@ extension OverlayController {
                 previousApp = front
                 previousAppPID = Int(front.processIdentifier)
             }
-            drawOverlay.setDrawingActive(true)
+            recordingDrawOverlay?.setDrawingActive(true)
         } else {
+            guard let drawOverlay = recordingDrawOverlay else { return }
             let wasActive = drawOverlay.state.isDrawingMode
             drawOverlay.setDrawingActive(false)
             if wasActive {
@@ -1205,6 +1307,9 @@ extension OverlayController {
         recordingDrawOverlay = nil
         recordingDemoOverlay?.stop()
         recordingDemoOverlay = nil
+        recordingBorderStrips?.stop()
+        recordingBorderStrips = nil
+        recordingIncludedOverlayWindowIDs.removeAll()
         self.completion = nil
         self.end()
         completion?(.cancelled)
@@ -1266,6 +1371,11 @@ extension OverlayController {
         unregisterRecordingActiveHotKeys()
         recordingDrawOverlay?.stop()
         recordingDrawOverlay = nil
+        recordingBorderStrips?.stop()
+        recordingBorderStrips = nil
+        recordingIncludedOverlayWindowIDs.removeAll()
+        recordingControlBarIntersectsRegion = false
+        recordingControlBar?.onVisualFrameChanged = nil
         recordingControlBar?.dismiss()
         recordingControlBar = nil
         for win in windows {

@@ -133,11 +133,10 @@ extension HistorySpotlightPanel {
             layoutGrid(preserveScroll: preserveScroll)
             updateBatchSelectionUI()
             rebuildFilterChips()
-            startThumbnailLoad(for: matches.map(\.record), epoch: presentationEpoch)
+            scheduleVisibleThumbnailsLoad()
 
         case .text:
-            thumbnailLoadTask?.cancel()
-            thumbnailLoadTask = nil
+            cancelAllThumbnailLoads()
 
             textMatches = computeTextMatches(query: query)
             if !trimmed.isEmpty {
@@ -193,13 +192,223 @@ extension HistorySpotlightPanel {
         }
     }
 
+    func installGridScrollObservers() {
+        let center = NotificationCenter.default
+        if let gridBoundsObserver { center.removeObserver(gridBoundsObserver) }
+        if let gridWillLiveScrollObserver { center.removeObserver(gridWillLiveScrollObserver) }
+        if let gridDidEndLiveScrollObserver { center.removeObserver(gridDidEndLiveScrollObserver) }
+
+        gridBoundsObserver = center.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleGridScrollBoundsChanged()
+            }
+        }
+        gridWillLiveScrollObserver = center.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: scrollView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isGridLiveScrolling = true
+                for card in self.activeCardsByIndex.values {
+                    card.clearHoverState()
+                }
+            }
+        }
+        gridDidEndLiveScrollObserver = center.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: scrollView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.isGridLiveScrolling = false
+                if let window = self.panel {
+                    let windowPoint = window.mouseLocationOutsideOfEventStream
+                    for card in self.activeCardsByIndex.values where !card.isHidden {
+                        let local = card.convert(windowPoint, from: nil)
+                        if card.bounds.contains(local) {
+                            card.refreshHoverForWindowPoint(windowPoint)
+                            break
+                        }
+                    }
+                }
+                self.scheduleVisibleThumbnailsLoad()
+            }
+        }
+    }
+
+    func handleGridScrollBoundsChanged() {
+        guard !isUpdatingGridLayout, isVisible, activeTab == .visual, !matches.isEmpty else { return }
+        syncVisibleCards(forceReconfigureExisting: false)
+        scheduleVisibleThumbnailsLoad()
+    }
+
+    func gridCardWidth(for visibleWidth: CGFloat) -> CGFloat {
+        let cols = Spec.columns
+        let availableW = visibleWidth - Spec.gridPaddingH * 2 - Spec.gridGapH * CGFloat(cols - 1)
+        return floor(availableW / CGFloat(cols))
+    }
+
+    func cardFrame(at index: Int, cardWidth: CGFloat) -> NSRect {
+        let cols = Spec.columns
+        let row = index / cols
+        let col = index % cols
+        let x = Spec.gridPaddingH + CGFloat(col) * (cardWidth + Spec.gridGapH)
+        let y = Spec.gridPaddingV + CGFloat(row) * (Spec.cardHeight + Spec.gridGapV)
+        return NSRect(x: x, y: y, width: cardWidth, height: Spec.cardHeight)
+    }
+
+    func visibleIndexRange(overscanRows: Int) -> Range<Int> {
+        let count = matches.count
+        guard count > 0 else { return 0..<0 }
+        let cols = Spec.columns
+        let totalRows = (count + cols - 1) / cols
+        let rowStep = Spec.cardHeight + Spec.gridGapV
+        let clipBounds = scrollView.contentView.bounds
+        let minY = max(0, clipBounds.minY - Spec.gridPaddingV)
+        let maxY = max(minY, clipBounds.maxY - Spec.gridPaddingV)
+        let firstRow = max(0, Int(floor(minY / rowStep)) - overscanRows)
+        let lastRow = min(totalRows - 1, Int(floor(maxY / rowStep)) + overscanRows)
+        guard firstRow <= lastRow else { return 0..<0 }
+        return (firstRow * cols)..<min(count, (lastRow + 1) * cols)
+    }
+
+    func cachedMediaFileExists(for record: HistoryRecord) -> Bool {
+        guard record.isMediaRecording else { return true }
+        guard let path = record.mediaFilePath, !path.isEmpty else { return false }
+        if let cached = mediaFileExistsCache[path] {
+            return cached
+        }
+        let exists = FileManager.default.fileExists(atPath: path)
+        mediaFileExistsCache[path] = exists
+        return exists
+    }
+
+    private func makeCardView() -> HistoryCardView {
+        let card = HistoryCardView()
+        card.isScrollHoverSuppressed = { [weak self] in
+            self?.isGridLiveScrolling ?? false
+        }
+        card.onSelect = { [weak self] idx in
+            self?.selectCard(at: idx, ensureVisible: false)
+            self?.focusSearchFieldKeepingCursor()
+        }
+        card.onDoubleClick = { [weak self] idx in
+            self?.selectCard(at: idx, ensureVisible: false)
+            self?.executeCopyImage()
+        }
+        card.onRightClick = { [weak self] idx, event, sourceView in
+            self?.selectCard(at: idx, ensureVisible: false)
+            self?.presentContextMenu(for: idx, event: event, in: sourceView)
+        }
+        card.onBeginDrag = { [weak self] idx, event, sourceView in
+            self?.beginCardDragOut(at: idx, event: event, from: sourceView)
+        }
+        card.onToggleStar = { [weak self] idx in
+            self?.toggleStarFromCard(at: idx)
+        }
+        card.onToggleCheck = { [weak self] idx in
+            self?.toggleCheckFromCard(at: idx)
+        }
+        card.onCheckGesture = { [weak self] idx, flags in
+            self?.handleCardCheckGesture(at: idx, modifiers: flags)
+        }
+        gridDocumentView.addSubview(card)
+        return card
+    }
+
+    func syncVisibleCards(forceReconfigureExisting: Bool) {
+        let range = visibleIndexRange(overscanRows: 1)
+        let cardW = currentGridCardWidth
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        if !activeCardsByIndex.isEmpty {
+            let staleIndices = activeCardsByIndex.keys.filter { !range.contains($0) }
+            for idx in staleIndices {
+                if let card = activeCardsByIndex.removeValue(forKey: idx) {
+                    card.prepareForReuse()
+                    reusableCardPool.append(card)
+                }
+            }
+        }
+
+        guard !range.isEmpty else { return }
+
+        var orderMap: [String: Int]?
+        func ensureOrderMap() -> [String: Int] {
+            if let orderMap { return orderMap }
+            var map: [String: Int] = [:]
+            map.reserveCapacity(checkedRecordOrder.count)
+            for (orderIndex, id) in checkedRecordOrder.enumerated() {
+                map[id] = orderIndex + 1
+            }
+            orderMap = map
+            return map
+        }
+        let showAllCheckboxes = isBatchSelectMode || !checkedRecordOrder.isEmpty
+
+        for index in range {
+            let targetFrame = cardFrame(at: index, cardWidth: cardW)
+            if let existing = activeCardsByIndex[index] {
+                if existing.frame != targetFrame {
+                    existing.frame = targetFrame
+                }
+                if forceReconfigureExisting {
+                    let match = matches[index]
+                    existing.configure(
+                        index: index,
+                        match: match,
+                        metaText: Self.formatMetaLine(for: match.record),
+                        thumbnail: cachedThumbnailImage(for: match.record),
+                        isSelected: index == selectedIndex,
+                        checkOrder: ensureOrderMap()[match.record.id],
+                        isBatchModeActive: isBatchSelectMode,
+                        showCheckboxes: showAllCheckboxes,
+                        mediaFileExists: cachedMediaFileExists(for: match.record)
+                    )
+                }
+            } else {
+                let card = reusableCardPool.popLast() ?? makeCardView()
+                if card.frame != targetFrame {
+                    card.frame = targetFrame
+                }
+                card.isHidden = false
+                let match = matches[index]
+                card.configure(
+                    index: index,
+                    match: match,
+                    metaText: Self.formatMetaLine(for: match.record),
+                    thumbnail: cachedThumbnailImage(for: match.record),
+                    isSelected: index == selectedIndex,
+                    checkOrder: ensureOrderMap()[match.record.id],
+                    isBatchModeActive: isBatchSelectMode,
+                    showCheckboxes: showAllCheckboxes,
+                    mediaFileExists: cachedMediaFileExists(for: match.record)
+                )
+                activeCardsByIndex[index] = card
+            }
+        }
+    }
+
     func layoutGrid(preserveScroll: Bool) {
+        isUpdatingGridLayout = true
+        defer { isUpdatingGridLayout = false }
+
         let savedScrollOrigin = scrollView.contentView.bounds.origin
 
         let visibleWidth = max(500, (panel?.frame.width ?? (Spec.panelWidth + Spec.shadowMargin * 2)) - Spec.shadowMargin * 2)
         let cols = Spec.columns
-        let availableW = visibleWidth - Spec.gridPaddingH * 2 - Spec.gridGapH * CGFloat(cols - 1)
-        let cardW = floor(availableW / CGFloat(cols))
+        let cardW = gridCardWidth(for: visibleWidth)
+        currentGridCardWidth = cardW
         let cardH = Spec.cardHeight
 
         let count = matches.count
@@ -208,82 +417,9 @@ extension HistorySpotlightPanel {
             ? max(100, scrollView.contentView.bounds.height)
             : Spec.gridPaddingV * 2 + CGFloat(rows) * cardH + CGFloat(max(0, rows - 1)) * Spec.gridGapV
 
-        gridDocumentView.frame = NSRect(x: 0, y: 0, width: visibleWidth, height: max(contentHeight, scrollView.bounds.height))
-
-        while cardPool.count < count {
-            let card = HistoryCardView()
-            card.onSelect = { [weak self] idx in
-                self?.selectCard(at: idx, ensureVisible: false)
-                self?.focusSearchFieldKeepingCursor()
-            }
-            card.onDoubleClick = { [weak self] idx in
-                self?.selectCard(at: idx, ensureVisible: false)
-                self?.executeCopyImage()
-            }
-            card.onRightClick = { [weak self] idx, event, sourceView in
-                self?.selectCard(at: idx, ensureVisible: false)
-                self?.presentContextMenu(for: idx, event: event, in: sourceView)
-            }
-            card.onBeginDrag = { [weak self] idx, event, sourceView in
-                self?.beginCardDragOut(at: idx, event: event, from: sourceView)
-            }
-            card.onToggleStar = { [weak self] idx in
-                self?.toggleStarFromCard(at: idx)
-            }
-            card.onToggleCheck = { [weak self] idx in
-                self?.toggleCheckFromCard(at: idx)
-            }
-            card.onCheckGesture = { [weak self] idx, flags in
-                self?.handleCardCheckGesture(at: idx, modifiers: flags)
-            }
-            gridDocumentView.addSubview(card)
-            cardPool.append(card)
-        }
-
-        var orderMap: [String: Int] = [:]
-        orderMap.reserveCapacity(checkedRecordOrder.count)
-        for (orderIndex, id) in checkedRecordOrder.enumerated() {
-            orderMap[id] = orderIndex + 1
-        }
-
-        for index in 0..<cardPool.count {
-            let card = cardPool[index]
-            if index < count {
-                let row = index / cols
-                let col = index % cols
-                let x = Spec.gridPaddingH + CGFloat(col) * (cardW + Spec.gridGapH)
-                let y = Spec.gridPaddingV + CGFloat(row) * (cardH + Spec.gridGapV)
-                card.frame = NSRect(x: x, y: y, width: cardW, height: cardH)
-                card.isHidden = false
-
-                let match = matches[index]
-                let thumb = cachedThumbnailImage(for: match.record)
-                let metaText = Self.formatMetaLine(for: match.record)
-                let showAllCheckboxes = isBatchSelectMode || !checkedRecordOrder.isEmpty
-                card.configure(
-                    index: index,
-                    match: match,
-                    metaText: metaText,
-                    thumbnail: thumb,
-                    isSelected: index == selectedIndex,
-                    checkOrder: orderMap[match.record.id],
-                    isBatchModeActive: isBatchSelectMode,
-                    showCheckboxes: showAllCheckboxes
-                )
-            } else {
-                card.isHidden = true
-            }
-        }
-
-        if count == 0 {
-            emptyStateView.isHidden = false
-            emptyStateView.configure(
-                hasAnyRecords: !allRecords.isEmpty,
-                query: searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                hasActiveFilter: hasActiveStructuredFilter
-            )
-        } else {
-            emptyStateView.isHidden = true
+        let targetDocFrame = NSRect(x: 0, y: 0, width: visibleWidth, height: max(contentHeight, scrollView.bounds.height))
+        if gridDocumentView.frame != targetDocFrame {
+            gridDocumentView.frame = targetDocFrame
         }
 
         if preserveScroll {
@@ -294,6 +430,19 @@ extension HistorySpotlightPanel {
         } else {
             scrollView.contentView.scroll(to: .zero)
             scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+
+        syncVisibleCards(forceReconfigureExisting: true)
+
+        if count == 0 {
+            emptyStateView.isHidden = false
+            emptyStateView.configure(
+                hasAnyRecords: !allRecords.isEmpty,
+                query: searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                hasActiveFilter: hasActiveStructuredFilter
+            )
+        } else {
+            emptyStateView.isHidden = true
         }
     }
 
@@ -309,51 +458,70 @@ extension HistorySpotlightPanel {
         return loaded
     }
 
-    /// 异步补图：首屏前 9 条优先，其余后排；最多 4 个并发解码，拿一张刷一张
-    func startThumbnailLoad(for records: [HistoryRecord], epoch: Int) {
-        thumbnailLoadTask?.cancel()
-        thumbnailLoadTask = nil
-        guard callbacks != nil else { return }
+    /// 按需缩略图管线：仅加载可视区 + 上下 2 行预取窗口（≤18 张），首屏可见优先，并发 ≤4
+    func scheduleVisibleThumbnailsLoad() {
+        guard isVisible, activeTab == .visual, callbacks != nil, !matches.isEmpty else { return }
+        let prefetchRange = visibleIndexRange(overscanRows: 2)
+        guard !prefetchRange.isEmpty else { return }
+        let visibleRange = visibleIndexRange(overscanRows: 0)
 
-        var ordered: [HistoryRecord] = []
-        ordered.reserveCapacity(records.count)
-        var seen = Set<String>()
-        for record in records where !seen.contains(record.id) {
-            seen.insert(record.id)
+        var desiredIDs = Set<String>()
+        var visibleMissing: [HistoryRecord] = []
+        var overscanMissing: [HistoryRecord] = []
+
+        for index in prefetchRange {
+            let record = matches[index].record
+            guard desiredIDs.insert(record.id).inserted else { continue }
             guard thumbnailCache[record.id] == nil else { continue }
-            ordered.append(record)
-        }
-        guard !ordered.isEmpty else { return }
-
-        let headCount = min(9, ordered.count)
-        let planned = Array(ordered[0..<headCount]) + Array(ordered[headCount...])
-
-        thumbnailLoadTask = Task { [weak self] in
-            await withTaskGroup(of: Void.self) { group in
-                let maxConcurrent = 4
-                var nextIndex = 0
-                while nextIndex < planned.count, nextIndex < maxConcurrent {
-                    let record = planned[nextIndex]
-                    nextIndex += 1
-                    group.addTask { [weak self] in
-                        await self?.loadAndApplyThumbnail(record, epoch: epoch)
-                    }
-                }
-                while nextIndex < planned.count {
-                    guard !Task.isCancelled else {
-                        group.cancelAll()
-                        return
-                    }
-                    _ = await group.next()
-                    let record = planned[nextIndex]
-                    nextIndex += 1
-                    group.addTask { [weak self] in
-                        await self?.loadAndApplyThumbnail(record, epoch: epoch)
-                    }
-                }
-                await group.waitForAll()
+            guard !inFlightThumbnailIDs.contains(record.id) else { continue }
+            if visibleRange.contains(index) {
+                visibleMissing.append(record)
+            } else {
+                overscanMissing.append(record)
             }
         }
+
+        pendingThumbnailRecords = visibleMissing + overscanMissing
+
+        for (id, task) in thumbnailLoadTasks where !desiredIDs.contains(id) {
+            task.cancel()
+            thumbnailLoadTasks.removeValue(forKey: id)
+            inFlightThumbnailIDs.remove(id)
+        }
+
+        pumpThumbnailQueue(epoch: presentationEpoch)
+    }
+
+    private func pumpThumbnailQueue(epoch: Int) {
+        let maxConcurrent = 4
+        while inFlightThumbnailIDs.count < maxConcurrent, !pendingThumbnailRecords.isEmpty {
+            let record = pendingThumbnailRecords.removeFirst()
+            let recordID = record.id
+            guard thumbnailCache[recordID] == nil,
+                  !inFlightThumbnailIDs.contains(recordID) else { continue }
+            inFlightThumbnailIDs.insert(recordID)
+            let task = Task { [weak self] in
+                guard let self else { return }
+                await self.loadAndApplyThumbnail(record, epoch: epoch)
+                if !Task.isCancelled {
+                    self.inFlightThumbnailIDs.remove(recordID)
+                    self.thumbnailLoadTasks.removeValue(forKey: recordID)
+                    if self.isVisible, self.presentationEpoch == epoch, self.activeTab == .visual {
+                        self.pumpThumbnailQueue(epoch: epoch)
+                    }
+                }
+            }
+            thumbnailLoadTasks[recordID] = task
+        }
+    }
+
+    func cancelAllThumbnailLoads() {
+        for task in thumbnailLoadTasks.values {
+            task.cancel()
+        }
+        thumbnailLoadTasks.removeAll(keepingCapacity: false)
+        inFlightThumbnailIDs.removeAll(keepingCapacity: false)
+        pendingThumbnailRecords.removeAll(keepingCapacity: false)
     }
 
     /// 单个缩略图加载单元：取图与落图都在 MainActor，NSImage 不跨 actor
@@ -364,14 +532,14 @@ extension HistorySpotlightPanel {
         applyLoadedThumbnail(image, recordID: record.id, epoch: epoch)
     }
 
-    /// 补图落地：epoch / 可见性双重校验后写本地缓存并只刷仍展示同一记录的卡片
+    /// 补图落地：epoch / 展示态双重校验（允许面板淡入前 45ms 预热栅栏提前落图）
     func applyLoadedThumbnail(_ image: NSImage, recordID: String, epoch: Int) {
-        guard isVisible, presentationEpoch == epoch else { return }
+        guard isPresented, presentationEpoch == epoch else { return }
         thumbnailCache[recordID] = image
         guard let index = matches.firstIndex(where: { $0.record.id == recordID }),
-              cardPool.indices.contains(index),
-              !cardPool[index].isHidden else { return }
-        cardPool[index].updateThumbnail(image, forRecordID: recordID)
+              let card = activeCardsByIndex[index],
+              !card.isHidden else { return }
+        card.updateThumbnail(image, forRecordID: recordID)
     }
 
     func selectCard(at newIndex: Int, ensureVisible: Bool) {
@@ -379,29 +547,28 @@ extension HistorySpotlightPanel {
         let oldIndex = selectedIndex
         selectedIndex = newIndex
 
-        if let oldIndex, cardPool.indices.contains(oldIndex), !cardPool[oldIndex].isHidden {
-            cardPool[oldIndex].setSelected(false)
+        if let oldIndex {
+            activeCardsByIndex[oldIndex]?.setSelected(false)
         }
-        if cardPool.indices.contains(newIndex), !cardPool[newIndex].isHidden {
-            cardPool[newIndex].setSelected(true)
-            if ensureVisible {
-                scrollCardToVisible(at: newIndex)
-            }
+        if ensureVisible {
+            scrollCardToVisible(at: newIndex)
+            syncVisibleCards(forceReconfigureExisting: false)
         }
+        activeCardsByIndex[newIndex]?.setSelected(true)
         updateFooterActionButtons()
     }
 
     func scrollCardToVisible(at index: Int) {
-        guard cardPool.indices.contains(index), !cardPool[index].isHidden else { return }
-        let cardFrame = cardPool[index].frame.insetBy(dx: 0, dy: -8)
+        guard matches.indices.contains(index) else { return }
+        let targetFrame = cardFrame(at: index, cardWidth: currentGridCardWidth).insetBy(dx: 0, dy: -8)
         let clipBounds = scrollView.contentView.bounds
         var targetOrigin = clipBounds.origin
 
-        if cardFrame.minY < clipBounds.minY {
-            targetOrigin.y = max(0, cardFrame.minY)
-        } else if cardFrame.maxY > clipBounds.maxY {
+        if targetFrame.minY < clipBounds.minY {
+            targetOrigin.y = max(0, targetFrame.minY)
+        } else if targetFrame.maxY > clipBounds.maxY {
             let maxOriginY = max(0, gridDocumentView.frame.height - clipBounds.height)
-            targetOrigin.y = min(maxOriginY, cardFrame.maxY - clipBounds.height)
+            targetOrigin.y = min(maxOriginY, targetFrame.maxY - clipBounds.height)
         } else {
             return
         }

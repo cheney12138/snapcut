@@ -308,9 +308,9 @@ extension HistorySpotlightPanel {
         }
 
         let showAllCheckboxes = isBatchSelectMode || !checkedRecordOrder.isEmpty
-        for index in 0..<matches.count where cardPool.indices.contains(index) && !cardPool[index].isHidden {
+        for (index, card) in activeCardsByIndex where matches.indices.contains(index) && !card.isHidden {
             let recordID = matches[index].record.id
-            cardPool[index].setCheckState(
+            card.setCheckState(
                 order: orderMap[recordID],
                 batchModeActive: isBatchSelectMode,
                 showCheckboxes: showAllCheckboxes
@@ -660,7 +660,7 @@ extension HistorySpotlightPanel {
     // MARK: - 卡片拖出（功能 #2「随手拖拽出图」）
 
     /// 卡片拖出：若当前卡片在批量勾选列表内且勾选数量 > 1，自动打包全部已勾选项按勾选顺序拖出；
-    /// 否则仅拖出当前单张卡片。拖放结束后面板原地保持打开，支持连续拖出。
+    /// 否则仅拖出当前单张卡片。落放结束后自动收起面板，避免遮挡目标输入框并把焦点还给外部应用。
     func beginCardDragOut(at index: Int, event: NSEvent, from view: NSView) {
         guard matches.indices.contains(index) else { return }
         let record = matches[index].record
@@ -744,13 +744,26 @@ extension HistorySpotlightPanel {
             event: event,
             onEnd: { [weak self] dropped in
                 guard let self else { return }
-                self.dragResignGraceUntil = Date().addingTimeInterval(0.65)
                 self.isDragSuspended = false
+                self.dragResignGraceUntil = .distantPast
                 guard dropped else {
                     Log.event(.history, "spotlight.drag.cancel", [
                         "count": "\(dragCount)",
                         "id": singleRecordID ?? "batch",
                     ])
+                    guard self.isVisible else { return }
+                    if NSApp.isActive {
+                        self.panel?.makeKey()
+                    } else {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                            guard let self,
+                                  self.isVisible,
+                                  !self.isDragSessionActive,
+                                  !self.isContextMenuOpen,
+                                  !NSApp.isActive else { return }
+                            self.dismissInternal(restoreFocus: false, notifyDismiss: true)
+                        }
+                    }
                     return
                 }
                 CaptureToast.show(
@@ -761,6 +774,7 @@ extension HistorySpotlightPanel {
                     "count": "\(dragCount)",
                     "id": singleRecordID ?? "batch",
                 ])
+                self.dismissInternal(restoreFocus: false, notifyDismiss: true)
             }
         )
         if started {

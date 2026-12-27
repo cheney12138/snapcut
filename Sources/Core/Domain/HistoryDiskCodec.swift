@@ -39,6 +39,14 @@ public enum HistoryDiskCodec {
         directory.appendingPathComponent("\(id).motion.json", isDirectory: false)
     }
 
+    public static func transcriptURL(in directory: URL, id: String) -> URL {
+        directory.appendingPathComponent("\(id).transcript.json", isDirectory: false)
+    }
+
+    public static func semanticContextURL(in directory: URL, id: String) -> URL {
+        directory.appendingPathComponent("\(id).context.json", isDirectory: false)
+    }
+
     /// 唯一脱敏隐私守卫：只要标注集合里存在任意 `.mosaic` 脱敏块，严禁向外暴露未打码的 `<id>.base.png` 底图。
     public static func shouldForbidCleanBaseImage(annotations: [AnnotationModel]?) -> Bool {
         guard let annotations, !annotations.isEmpty else { return false }
@@ -91,5 +99,29 @@ public enum HistoryDiskCodec {
             return nil
         }
         return try? JSONDecoder().decode(RecordingTelemetryFile.self, from: data)
+    }
+
+    /// 解码 `<id>.transcript.json` 录屏离线语音转写 Sidecar 文件
+    public static func decodeTranscript(in directory: URL, id: String) -> RecordingTranscriptFile? {
+        guard isSafeRecordID(id) else { return nil }
+        let url = transcriptURL(in: directory, id: id)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(RecordingTranscriptFile.self, from: data)
+    }
+
+    /// 解码 `<id>.context.json` 截图 Desktop Grab 语义上下文 Sidecar 文件
+    public static func decodeSemanticContext(in directory: URL, id: String) -> CaptureSemanticContextFile? {
+        guard isSafeRecordID(id) else { return nil }
+        let url = semanticContextURL(in: directory, id: id)
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(CaptureSemanticContextFile.self, from: data)
     }
 }

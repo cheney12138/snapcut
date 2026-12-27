@@ -151,6 +151,8 @@ public struct RecordingResult: Sendable {
     public let frameCount: Int
     public let thumbnail: CGImage?
     public let isTemporaryFile: Bool
+    /// 可选的独立麦克风纯净人声音轨（仅供本地离线语音转写使用，用完即清理）
+    public let isolatedMicAudioURL: URL?
 
     public init(
         format: RecordingFormat,
@@ -161,7 +163,8 @@ public struct RecordingResult: Sendable {
         fileSizeBytes: Int64,
         frameCount: Int = 0,
         thumbnail: CGImage?,
-        isTemporaryFile: Bool = false
+        isTemporaryFile: Bool = false,
+        isolatedMicAudioURL: URL? = nil
     ) {
         self.format = format
         self.fileURL = fileURL
@@ -172,6 +175,7 @@ public struct RecordingResult: Sendable {
         self.frameCount = frameCount
         self.thumbnail = thumbnail
         self.isTemporaryFile = isTemporaryFile
+        self.isolatedMicAudioURL = isolatedMicAudioURL
     }
 
     public var formattedDuration: String {

@@ -79,6 +79,7 @@ final class RecordingDemoOverlayController {
         var rippleRecords: [(layer: CAShapeLayer, bornAt: TimeInterval)] = []
         var dragDotLayer: CAShapeLayer?
         var dragHaloLayer: CAShapeLayer?
+        var isWindowVisible: Bool = false
 
         init(
             displayID: CGDirectDisplayID,
@@ -174,8 +175,7 @@ final class RecordingDemoOverlayController {
                 continue
             }
             let surface = buildSurface(displayID: displayID, regionGlobal: rect)
-            // 先上屏再读 windowNumber：SCK 只能列举到已经在屏幕上的窗口
-            surface.window.orderFrontRegardless()
+            // defer: false 已分配有效 windowNumber，空闲时不 orderFrontRegardless()，有事件时再按需上屏
             surfaces[displayID] = surface
         }
 
@@ -185,7 +185,6 @@ final class RecordingDemoOverlayController {
         }
 
         installMonitors()
-        startTicker()
 
         let windowIDs = currentWindowIDs()
         if surfaces.count == 1, let onlySurface = surfaces.values.first {
@@ -215,8 +214,11 @@ final class RecordingDemoOverlayController {
 
     private func currentWindowIDs() -> [CGDirectDisplayID: CGWindowID] {
         var result: [CGDirectDisplayID: CGWindowID] = [:]
-        for (displayID, surface) in surfaces where surface.window.windowNumber > 0 {
-            result[displayID] = CGWindowID(surface.window.windowNumber)
+        for (displayID, surface) in surfaces {
+            let num = surface.window.windowNumber
+            if num > 0, let wid = CGWindowID(exactly: num) {
+                result[displayID] = wid
+            }
         }
         return result
     }
@@ -232,6 +234,7 @@ final class RecordingDemoOverlayController {
             if paused {
                 endDragDot(on: surface, removeImmediately: true)
                 surface.hudStack?.isHidden = true
+                hideSurfaceIfIdle(surface)
             } else {
                 surface.hudStack?.isHidden = false
             }
@@ -244,8 +247,7 @@ final class RecordingDemoOverlayController {
         isStopped = true
 
         removeMonitors()
-        ticker?.invalidate()
-        ticker = nil
+        stopTicker()
 
         for surface in surfaces.values {
             removeDragLayers(on: surface)
@@ -255,6 +257,7 @@ final class RecordingDemoOverlayController {
             }
             surface.rippleRecords.removeAll()
             surface.window.orderOut(nil)
+            surface.isWindowVisible = false
             surface.window.close()
             surface.hudStack = nil
         }
@@ -269,8 +272,18 @@ final class RecordingDemoOverlayController {
     // MARK: - 构建
 
     private func buildSurface(displayID: CGDirectDisplayID, regionGlobal: CGRect) -> DisplayOverlaySurface {
+        let windowFrame: CGRect
+        if !showClickRipple && showKeystrokeHUD {
+            let hudW = min(regionGlobal.width, 460)
+            let hudH = min(regionGlobal.height, 72)
+            let hudX = (regionGlobal.midX - hudW / 2).rounded()
+            let hudY = regionGlobal.minY
+            windowFrame = CGRect(x: hudX, y: hudY, width: hudW, height: hudH)
+        } else {
+            windowFrame = regionGlobal
+        }
         let win = RecordingDemoOverlayWindow(
-            contentRect: regionGlobal,
+            contentRect: windowFrame,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -287,7 +300,7 @@ final class RecordingDemoOverlayController {
         win.animationBehavior = .none
         win.appearance = NSAppearance(named: .darkAqua)
 
-        let root = RecordingDemoOverlayRootView(frame: CGRect(origin: .zero, size: regionGlobal.size))
+        let root = RecordingDemoOverlayRootView(frame: CGRect(origin: .zero, size: windowFrame.size))
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.clear.cgColor
         root.autoresizingMask = [.width, .height]
@@ -480,9 +493,27 @@ final class RecordingDemoOverlayController {
         )
     }
 
+    private func showSurfaceIfNeeded(_ surface: DisplayOverlaySurface) {
+        guard !surface.isWindowVisible else { return }
+        surface.window.orderFrontRegardless()
+        surface.isWindowVisible = true
+    }
+
+    private func hideSurfaceIfIdle(_ surface: DisplayOverlaySurface) {
+        guard surface.isWindowVisible,
+              surface.rippleRecords.isEmpty,
+              surface.dragDotLayer == nil,
+              surface.hudCapsules.isEmpty else {
+            return
+        }
+        surface.window.orderOut(nil)
+        surface.isWindowVisible = false
+    }
+
     /// 画一次柔光涟漪：路径从 14pt 圆环扩散到 46pt，同时整层淡出（0.36s ease-out）
     private func emitRipple(on surface: DisplayOverlaySurface, at point: CGPoint, tint: NSColor) {
         guard let hostLayer = surface.rootView.layer else { return }
+        showSurfaceIfNeeded(surface)
 
         if surface.rippleRecords.count >= Style.maxRipples {
             let overflow = surface.rippleRecords.count - Style.maxRipples + 1
@@ -539,11 +570,13 @@ final class RecordingDemoOverlayController {
         layer.add(group, forKey: "ripple")
 
         surface.rippleRecords.append((layer: layer, bornAt: now))
+        startTickerIfNeeded()
     }
 
     private func beginDragDot(on surface: DisplayOverlaySurface, at point: CGPoint, tint: NSColor) {
         guard let hostLayer = surface.rootView.layer else { return }
         removeDragLayers(on: surface)
+        showSurfaceIfNeeded(surface)
 
         let halo = CAShapeLayer()
         halo.frame = CGRect(
@@ -611,6 +644,7 @@ final class RecordingDemoOverlayController {
         if removeImmediately {
             dot.removeFromSuperlayer()
             halo.removeFromSuperlayer()
+            hideSurfaceIfIdle(surface)
             return
         }
         // 松手渐隐：复用涟漪的回收队列（0.22s 淡完，tick 在 0.6s 内收掉图层）
@@ -627,6 +661,7 @@ final class RecordingDemoOverlayController {
             shape.add(fade, forKey: "dragFade")
             surface.rippleRecords.append((layer: shape, bornAt: stamp))
         }
+        startTickerIfNeeded()
     }
 
     private func removeDragLayers(on surface: DisplayOverlaySurface) {
@@ -679,6 +714,7 @@ final class RecordingDemoOverlayController {
 
         timeline.push(label: token.label, at: now)
         syncHUD(on: targetSurface)
+        startTickerIfNeeded()
     }
 
     private static func hotkeyModifiers(from flags: NSEvent.ModifierFlags) -> HotkeyModifiers {
@@ -692,8 +728,8 @@ final class RecordingDemoOverlayController {
 
     // MARK: - 定时收敛（涟漪回收 / HUD 过期）
 
-    private func startTicker() {
-        ticker?.invalidate()
+    private func startTickerIfNeeded() {
+        guard ticker == nil, !isStopped else { return }
         let timer = Timer.scheduledTimer(withTimeInterval: Style.tickInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -701,8 +737,16 @@ final class RecordingDemoOverlayController {
         ticker = timer
     }
 
+    private func stopTicker() {
+        ticker?.invalidate()
+        ticker = nil
+    }
+
     private func tick() {
-        guard !isStopped else { return }
+        guard !isStopped else {
+            stopTicker()
+            return
+        }
         let stamp = now
 
         // 1. 回收已经淡完的涟漪图层（动画末态已是不可见，这里只是别让图层无限堆积）
@@ -719,13 +763,25 @@ final class RecordingDemoOverlayController {
         }
 
         // 2. HUD 过期：静止 1.4s 后柔和淡出并移除
-        guard showKeystrokeHUD else { return }
-        let changed = timeline.pruneExpired(at: stamp, ttl: Style.hudTTL)
-        for surface in surfaces.values {
-            let isTarget = surface.displayID == activeHUDDisplayID
-            if (isTarget && changed) || !surface.hudCapsules.isEmpty {
-                syncHUD(on: surface, now: stamp)
+        if showKeystrokeHUD {
+            let changed = timeline.pruneExpired(at: stamp, ttl: Style.hudTTL)
+            for surface in surfaces.values {
+                let isTarget = surface.displayID == activeHUDDisplayID
+                if (isTarget && changed) || !surface.hudCapsules.isEmpty {
+                    syncHUD(on: surface, now: stamp)
+                }
             }
+        }
+
+        // 3. 空闲窗口立刻 orderOut；全部涟漪、拖拽光点与 HUD 胶囊清空后立即恢复 0Hz 空闲
+        for surface in surfaces.values {
+            hideSurfaceIfIdle(surface)
+        }
+        let anyActiveSurface = surfaces.values.contains {
+            !$0.rippleRecords.isEmpty || !$0.hudCapsules.isEmpty || $0.dragDotLayer != nil
+        }
+        if !anyActiveSurface && timeline.items.isEmpty {
+            stopTicker()
         }
     }
 
@@ -738,6 +794,7 @@ final class RecordingDemoOverlayController {
             capsule.removeFromSuperview()
         }
         surface.hudCapsules.removeAll()
+        hideSurfaceIfIdle(surface)
     }
 
     private func syncHUD(on surface: DisplayOverlaySurface, now stamp: TimeInterval? = nil) {
@@ -758,9 +815,15 @@ final class RecordingDemoOverlayController {
         }
 
         // 仅在当前活跃 HUD 屏新增或更新胶囊，避免非目标屏误创建
-        guard surface.displayID == activeHUDDisplayID else { return }
+        guard surface.displayID == activeHUDDisplayID else {
+            hideSurfaceIfIdle(surface)
+            return
+        }
 
         // 新增项：入场淡入 + 轻微上浮
+        if !timeline.items.isEmpty && !isPaused {
+            showSurfaceIfNeeded(surface)
+        }
         for item in timeline.items where surface.hudCapsules[item.id] == nil {
             let capsule = KeystrokeHUDCapsuleView(item: item)
             surface.hudCapsules[item.id] = capsule
@@ -772,6 +835,7 @@ final class RecordingDemoOverlayController {
         for item in timeline.items {
             surface.hudCapsules[item.id]?.update(item)
         }
+        hideSurfaceIfIdle(surface)
     }
 }
 

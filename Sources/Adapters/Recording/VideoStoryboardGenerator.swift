@@ -115,7 +115,8 @@ enum VideoStoryboardGenerator: Sendable {
         samplingMode: StoryboardSamplingMode = .event,
         autoCrop: Bool = false,
         cropROI: NormalizedCropROI? = nil,
-        includeDiagnosticHeader: Bool = false
+        includeDiagnosticHeader: Bool = false,
+        transcriptSegments: [RecordingTranscriptSegment] = []
     ) async throws -> StoryboardOutput {
         let asset = AVURLAsset(url: sourceURL)
         try await validateReadable(asset, sourceURL: sourceURL)
@@ -165,7 +166,11 @@ enum VideoStoryboardGenerator: Sendable {
             effectiveCropROI = cropROI
         } else if autoCrop {
             effectiveCropROI = diagnostics.flatMap {
-                RecordingMotionAnalyzer.recommendedCropROI(in: $0, range: effectiveRange)
+                RecordingMotionAnalyzer.suggestFocusedCropROI(
+                    in: $0,
+                    range: effectiveRange,
+                    events: events
+                )?.roi
             }
         } else {
             effectiveCropROI = nil
@@ -177,7 +182,8 @@ enum VideoStoryboardGenerator: Sendable {
             events: events,
             deltaSamples: deltas,
             samplingMode: samplingMode,
-            hitches: diagnostics?.hitches ?? []
+            hitches: diagnostics?.hitches ?? [],
+            transcriptSegments: transcriptSegments
         )
         let frames = plan.frames
 
@@ -593,6 +599,7 @@ enum VideoStoryboardGenerator: Sendable {
             : Int(motionAdaptiveSampleCount)
         var samples: [VideoMotionFrameSample] = []
         samples.reserveCapacity(capacityHint)
+        var densityGrid = [Double](repeating: 0.0, count: 256)
 
         var previousGrid: [UInt8]?
         var previousGridWidth = 0
@@ -630,7 +637,13 @@ enum VideoStoryboardGenerator: Sendable {
                previousGridHeight == gridH,
                let prevTS = previousTimestamp {
                 let dt = max(0, clampedPTS - prevTS)
-                let diff = computeFrameDiff(prev: prev, curr: currentGrid, width: gridW, height: gridH)
+                let diff = computeFrameDiff(
+                    prev: prev,
+                    curr: currentGrid,
+                    width: gridW,
+                    height: gridH,
+                    densityGrid: &densityGrid
+                )
                 samples.append(VideoMotionFrameSample(
                     timestamp: clampedPTS,
                     dtSeconds: dt,
@@ -671,13 +684,15 @@ enum VideoStoryboardGenerator: Sendable {
             resolvedFPS = 30.0
         }
 
+        let motionDensityGrid: [Double]? = densityGrid.contains(where: { $0 > 0 }) ? densityGrid : nil
         return RecordingMotionAnalyzer.analyze(
             samples: samples,
             durationSeconds: effectiveDuration,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
             nominalFPS: resolvedFPS,
-            actualFrameCount: actualFrameCount
+            actualFrameCount: actualFrameCount,
+            motionDensityGrid: motionDensityGrid
         )
     }
 
@@ -742,7 +757,8 @@ enum VideoStoryboardGenerator: Sendable {
         prev: [UInt8],
         curr: [UInt8],
         width: Int,
-        height: Int
+        height: Int,
+        densityGrid: inout [Double]
     ) -> (madScore: Double, changedRatio: Double, changedBBox: NormalizedCropROI?) {
         let count = width * height
         guard count > 0, prev.count == count, curr.count == count else {
@@ -782,6 +798,11 @@ enum VideoStoryboardGenerator: Sendable {
                 if col > maxCol { maxCol = col }
                 if row < minRow { minRow = row }
                 if row > maxRow { maxRow = row }
+                if densityGrid.count == 256 {
+                    let bx = min(15, (col * 16) / width)
+                    let by = min(15, (row * 16) / height)
+                    densityGrid[by * 16 + bx] += 1.0
+                }
             }
         }
 
@@ -1055,8 +1076,43 @@ enum VideoStoryboardGenerator: Sendable {
                 ctx.restoreGState()
             }
 
-            // 3. 可选点击双环准星（Y-down 0...1 换算到 Y-up 画布坐标；裁剪模式重映射且框外不画）
-            if showClickMarkers, let rawPoint = frame.clickNormalizedPoint {
+            // 3. 可选拖拽路径箭头 / 点击或双击准星（Y-down 0...1 换算到 Y-up 画布坐标）
+            if showClickMarkers,
+               let rawStart = frame.dragStartNormalizedPoint,
+               let rawEnd = frame.dragEndNormalizedPoint,
+               rawStart.x.isFinite, rawStart.y.isFinite,
+               rawEnd.x.isFinite, rawEnd.y.isFinite {
+                let localStart: CGPoint
+                let localEnd: CGPoint
+                if let cropROI, cropROI.width > 0, cropROI.height > 0 {
+                    localStart = CGPoint(
+                        x: (Double(rawStart.x) - cropROI.x) / cropROI.width,
+                        y: (Double(rawStart.y) - cropROI.y) / cropROI.height
+                    )
+                    localEnd = CGPoint(
+                        x: (Double(rawEnd.x) - cropROI.x) / cropROI.width,
+                        y: (Double(rawEnd.y) - cropROI.y) / cropROI.height
+                    )
+                } else {
+                    localStart = rawStart
+                    localEnd = rawEnd
+                }
+                let minX = min(localStart.x, localEnd.x)
+                let maxX = max(localStart.x, localEnd.x)
+                let minY = min(localStart.y, localEnd.y)
+                let maxY = max(localStart.y, localEnd.y)
+                if maxX >= 0.0 && minX <= 1.0 && maxY >= 0.0 && minY <= 1.0 {
+                    let startPt = CGPoint(
+                        x: drawRect.minX + localStart.x * drawRect.width,
+                        y: drawRect.maxY - localStart.y * drawRect.height
+                    )
+                    let endPt = CGPoint(
+                        x: drawRect.minX + localEnd.x * drawRect.width,
+                        y: drawRect.maxY - localEnd.y * drawRect.height
+                    )
+                    drawDragMarker(from: startPt, to: endPt, clippedTo: imageRect, context: ctx)
+                }
+            } else if showClickMarkers, let rawPoint = frame.clickNormalizedPoint {
                 let mappedPoint: CGPoint?
                 if let cropROI {
                     mappedPoint = cropROI.mapNormalizedPoint(rawPoint)
@@ -1070,7 +1126,12 @@ enum VideoStoryboardGenerator: Sendable {
                         x: drawRect.minX + nx * drawRect.width,
                         y: drawRect.maxY - ny * drawRect.height
                     )
-                    drawClickMarker(at: markerCenter, clippedTo: imageRect, context: ctx)
+                    drawClickMarker(
+                        at: markerCenter,
+                        clippedTo: imageRect,
+                        isDoubleClick: frame.isDoubleClickMarker,
+                        context: ctx
+                    )
                 }
             }
 
@@ -1189,9 +1250,103 @@ enum VideoStoryboardGenerator: Sendable {
         context.restoreGState()
     }
 
+    private static func drawDragMarker(
+        from startPt: CGPoint,
+        to endPt: CGPoint,
+        clippedTo imageRect: CGRect,
+        context: CGContext
+    ) {
+        let amberColor = CGColor(srgbRed: 1.0, green: 149.0 / 255.0, blue: 0.0, alpha: 1.0)
+        let redColor = CGColor(srgbRed: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0, alpha: 1.0)
+        let whiteColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
+        let haloColor = CGColor(srgbRed: 0.0, green: 0.0, blue: 0.0, alpha: 0.65)
+
+        let dx = endPt.x - startPt.x
+        let dy = endPt.y - startPt.y
+        let dist = hypot(dx, dy)
+
+        context.saveGState()
+        context.clip(to: imageRect)
+
+        // 路径线：深色对比外晕 + 琥珀橙实线
+        if dist >= 1.0 {
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+
+            context.setStrokeColor(haloColor)
+            context.setLineWidth(5.0)
+            context.beginPath()
+            context.move(to: startPt)
+            context.addLine(to: endPt)
+            context.strokePath()
+
+            context.setStrokeColor(amberColor)
+            context.setLineWidth(2.6)
+            context.beginPath()
+            context.move(to: startPt)
+            context.addLine(to: endPt)
+            context.strokePath()
+        }
+
+        // 起点锚点空心环（半径 6pt：暗外晕 + 白边 + 琥珀橙环）
+        let startRingRect = CGRect(x: startPt.x - 6.0, y: startPt.y - 6.0, width: 12.0, height: 12.0)
+        context.setStrokeColor(haloColor)
+        context.setLineWidth(4.8)
+        context.strokeEllipse(in: startRingRect)
+        context.setStrokeColor(whiteColor)
+        context.setLineWidth(3.0)
+        context.strokeEllipse(in: startRingRect)
+        context.setStrokeColor(amberColor)
+        context.setLineWidth(1.8)
+        context.strokeEllipse(in: startRingRect)
+
+        // 终点实心三角箭头（沿方向角 ±28°、长 11pt，带深色外描边）+ 红色核心圆点
+        if dist >= 2.0 {
+            let angle = atan2(dy, dx)
+            let arrowLen: CGFloat = 11.0
+            let spread: CGFloat = 28.0 * .pi / 180.0
+            let wing1 = CGPoint(
+                x: endPt.x - arrowLen * cos(angle - spread),
+                y: endPt.y - arrowLen * sin(angle - spread)
+            )
+            let wing2 = CGPoint(
+                x: endPt.x - arrowLen * cos(angle + spread),
+                y: endPt.y - arrowLen * sin(angle + spread)
+            )
+
+            context.beginPath()
+            context.move(to: endPt)
+            context.addLine(to: wing1)
+            context.addLine(to: wing2)
+            context.closePath()
+            context.setLineJoin(.round)
+            context.setStrokeColor(haloColor)
+            context.setLineWidth(2.4)
+            context.strokePath()
+
+            context.beginPath()
+            context.move(to: endPt)
+            context.addLine(to: wing1)
+            context.addLine(to: wing2)
+            context.closePath()
+            context.setFillColor(amberColor)
+            context.fillPath()
+        }
+
+        let endDotHaloRect = CGRect(x: endPt.x - 3.6, y: endPt.y - 3.6, width: 7.2, height: 7.2)
+        context.setFillColor(haloColor)
+        context.fillEllipse(in: endDotHaloRect)
+        let endDotRect = CGRect(x: endPt.x - 2.6, y: endPt.y - 2.6, width: 5.2, height: 5.2)
+        context.setFillColor(redColor)
+        context.fillEllipse(in: endDotRect)
+
+        context.restoreGState()
+    }
+
     private static func drawClickMarker(
         at center: CGPoint,
         clippedTo imageRect: CGRect,
+        isDoubleClick: Bool = false,
         context: CGContext
     ) {
         let whiteRingColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.96)
@@ -1201,22 +1356,50 @@ enum VideoStoryboardGenerator: Sendable {
         context.saveGState()
         context.clip(to: imageRect)
 
-        // 外白环（半径 12px，线宽 2.5px）
-        context.saveGState()
-        context.setShadow(offset: .zero, blur: 3.0, color: shadowColor)
-        context.setStrokeColor(whiteRingColor)
-        context.setLineWidth(2.5)
-        context.strokeEllipse(in: CGRect(x: center.x - 12.0, y: center.y - 12.0, width: 24.0, height: 24.0))
-        context.restoreGState()
+        if isDoubleClick {
+            // 双击双同心红环（半径 14.5pt + 9.0pt，各带白边/暗晕）
+            let outerRect = CGRect(x: center.x - 14.5, y: center.y - 14.5, width: 29.0, height: 29.0)
+            let innerRect = CGRect(x: center.x - 9.0, y: center.y - 9.0, width: 18.0, height: 18.0)
 
-        // 内红环（半径 8px，线宽 2.5px）
-        context.setStrokeColor(redColor)
-        context.setLineWidth(2.5)
-        context.strokeEllipse(in: CGRect(x: center.x - 8.0, y: center.y - 8.0, width: 16.0, height: 16.0))
+            context.saveGState()
+            context.setShadow(offset: .zero, blur: 3.0, color: shadowColor)
+            context.setStrokeColor(whiteRingColor)
+            context.setLineWidth(4.0)
+            context.strokeEllipse(in: outerRect)
+            context.restoreGState()
 
-        // 中心小红点（半径 2.5px）
-        context.setFillColor(redColor)
-        context.fillEllipse(in: CGRect(x: center.x - 2.5, y: center.y - 2.5, width: 5.0, height: 5.0))
+            context.setStrokeColor(redColor)
+            context.setLineWidth(2.2)
+            context.strokeEllipse(in: outerRect)
+
+            context.setStrokeColor(whiteRingColor)
+            context.setLineWidth(3.6)
+            context.strokeEllipse(in: innerRect)
+
+            context.setStrokeColor(redColor)
+            context.setLineWidth(2.2)
+            context.strokeEllipse(in: innerRect)
+
+            context.setFillColor(redColor)
+            context.fillEllipse(in: CGRect(x: center.x - 2.8, y: center.y - 2.8, width: 5.6, height: 5.6))
+        } else {
+            // 外白环（半径 12px，线宽 2.5px）
+            context.saveGState()
+            context.setShadow(offset: .zero, blur: 3.0, color: shadowColor)
+            context.setStrokeColor(whiteRingColor)
+            context.setLineWidth(2.5)
+            context.strokeEllipse(in: CGRect(x: center.x - 12.0, y: center.y - 12.0, width: 24.0, height: 24.0))
+            context.restoreGState()
+
+            // 内红环（半径 8px，线宽 2.5px）
+            context.setStrokeColor(redColor)
+            context.setLineWidth(2.5)
+            context.strokeEllipse(in: CGRect(x: center.x - 8.0, y: center.y - 8.0, width: 16.0, height: 16.0))
+
+            // 中心小红点（半径 2.5px）
+            context.setFillColor(redColor)
+            context.fillEllipse(in: CGRect(x: center.x - 2.5, y: center.y - 2.5, width: 5.0, height: 5.0))
+        }
 
         context.restoreGState()
     }

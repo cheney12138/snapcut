@@ -345,21 +345,21 @@ public enum MCPProtocol {
     public static let supportedVersions: [String] = ["2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
     public static let serverName = "snapcut-mcp"
-    public static let serverVersion = "0.8.4.1"
+    public static let serverVersion = "0.8.5"
     public static let supportedMediaFileExtensions: Set<String> = ["mp4", "mov", "m4v", "gif"]
 
     public static let serverInstructions: String = """
     Snapcut local visual memory bridge (100% offline, read-only). Follow a 3-step funnel to save vision tokens:
     1. Filter first (0 vision tokens): use list_captures(since_minutes, before, offset, has_text, has_annotations, starred_only, app, text_mode) or search_visual_memory(query, before, offset) to narrow down relevant captures; paginate with before/next_before on list_captures or offset/next_offset on search.
-    2. Read text & motion diagnostics first (0 vision tokens): prefer read_capture_text or list_captures(text_mode="full") whenever you only need OCR text, errors, logs, URLs, window_title, created_at_local, or annotation_text (user notes & boxed-region OCR). For screen recordings/GIFs, read_capture_text also runs 0-token motion diagnostics (returning active segments, hitch/freeze alerts, Active BBox, click/hotkey timeline, and optional include_frame_table=true with start_sec/end_sec).
-    3. Fetch pixels only for visual inspection (layout, styling, colors, icons, UI bugs): call get_capture_image or get_recording_storyboard. For recordings, use get_recording_storyboard with auto_crop=true, crop_roi, sampling_mode="dense", and max_frames up to 16 for targeted local-window drilldown. Omit id or pass id="latest" (with optional filters like app/has_text/has_annotations/since_minutes) to fetch the latest match in one call.
-    4. Local media paths (.mp4, .mov, .m4v, .gif): whenever the user shares, pastes, or drags a local .mp4, .mov, .m4v, or .gif path, DO NOT raw-sample the video directly — call read_capture_text(file_path=...) first (0 vision tokens, auto-matches Snapcut click telemetry if present), then call get_recording_storyboard(file_path=..., start_sec, end_sec, auto_crop=true, sampling_mode="dense") only when visual frames are needed.
+    2. Read text & motion diagnostics first (0 vision tokens): prefer read_capture_text or list_captures(text_mode="full") whenever you only need OCR text, errors, logs, URLs, window_title, created_at_local, annotation_text (user notes & boxed-region OCR), or Desktop Grab UI context (page_url & UI control id/roles, surfaced automatically in list_captures, read_capture_text, get_capture_image, and crop_capture). For screen recordings/GIFs, read_capture_text also runs 0-token motion diagnostics (returning active segments, hitch/freeze alerts, Active BBox, suggested_crop_roi fallback when broad cursor motion exceeds 65%, semantic click/double_click/drag(from->to, duration)/hotkey timeline up to 36 entries without early truncation, and optional include_frame_table=true with start_sec/end_sec). For .mp4/.mov/.m4v recordings with speech/microphone audio, read_capture_text also returns time-aligned offline narration transcripts (0 vision tokens).
+    3. Fetch pixels only for visual inspection (layout, styling, colors, icons, UI bugs): call get_capture_image or get_recording_storyboard. For recordings, use get_recording_storyboard with auto_crop=true (automatically falling back to suggested_crop_roi when active_bbox exceeds 65%), crop_roi, sampling_mode="dense", and max_frames up to 16 for targeted local-window drilldown; storyboard frames annotate double-click dual rings and drag path arrows, and include the time-window aligned offline narration transcript when available. Omit id or pass id="latest" (with optional filters like app/has_text/has_annotations/since_minutes) to fetch the latest match in one call.
+    4. Local media paths (.mp4, .mov, .m4v, .gif): whenever the user shares, pastes, or drags a local .mp4, .mov, .m4v, or .gif path, DO NOT raw-sample the video directly — call read_capture_text(file_path=...) first (0 vision tokens, auto-matches Snapcut click telemetry & offline narration transcript if present), then call get_recording_storyboard(file_path=..., start_sec, end_sec, auto_crop=true, sampling_mode="dense") only when visual frames are needed.
     """
 
     public static let toolDefinitions: [MCPToolDefinition] = [
         MCPToolDefinition(
             name: .listCaptures,
-            description: "Filter and list recent Snapcut screenshots and recordings without fetching image pixels (0 vision tokens). Supports time window (since_minutes), pagination (before/offset returning has_more, next_before, total), OCR text filter (has_text), user annotations filter (has_annotations), starred_only, app filter, and text_mode ('none' | 'preview' | 'full'). Each item includes annotation_text, window_title, and created_at_local. Combine has_text=true + text_mode='full' to inspect text across recent captures in one call.",
+            description: "Filter and list recent Snapcut screenshots and recordings without fetching image pixels (0 vision tokens). Supports time window (since_minutes), pagination (before/offset returning has_more, next_before, total), OCR text filter (has_text), user annotations filter (has_annotations), starred_only, app filter, and text_mode ('none' | 'preview' | 'full'). Each item includes annotation_text, window_title, created_at_local, and Desktop Grab page_url/UI context when available. Combine has_text=true + text_mode='full' to inspect text across recent captures in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -475,7 +475,7 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .readCaptureText,
-            description: "Read full OCR text, user annotation manifest, and source window metadata of a screenshot—or run 0-token motion diagnostics (active segments, hitch/freeze alerts, Active BBox, click/hotkey timeline, and optional per-frame table) on a screen recording/GIF—with ZERO vision tokens. Prefer this over get_capture_image or get_recording_storyboard first. Pass file_path for any local .mp4/.mov/.m4v/.gif (auto-matching Snapcut history & click telemetry when available), or omit id / pass 'latest' (with optional app/has_text/has_annotations/since_minutes/starred_only filters) to read the most recent match in one call.",
+            description: "Read full OCR text, user annotation manifest, source window metadata, and Desktop Grab UI context (page_url & UI control id/roles, when captured) of a screenshot—or run 0-token motion diagnostics (active segments, hitch/freeze alerts, Active BBox, suggested_crop_roi fallback via motion-density/interaction clustering when active_bbox > 65%, semantic click/double_click/drag(from->to, duration)/hotkey timeline showing up to 36 entries without early truncation, and optional per-frame table) plus time-aligned offline narration transcripts for .mp4/.mov/.m4v recordings with speech/mic audio—with ZERO vision tokens. Prefer this over get_capture_image or get_recording_storyboard first. Pass file_path for any local .mp4/.mov/.m4v/.gif (auto-matching Snapcut history & click telemetry when available), or omit id / pass 'latest' (with optional app/has_text/has_annotations/since_minutes/starred_only filters) to read the most recent match in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -541,7 +541,7 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .getCaptureImage,
-            description: "Fetch a compressed screenshot image for visual inspection (layout, styling, colors, icons, UI bugs). Prefer read_capture_text when you only need text. Omit id or pass 'latest' (optionally with app/has_text/has_annotations/starred_only/since_minutes) to fetch the most recent matching screenshot in one call.",
+            description: "Fetch a compressed screenshot image for visual inspection (layout, styling, colors, icons, UI bugs), including Desktop Grab UI context (page_url & UI control id/roles) when captured. Prefer read_capture_text when you only need text. Omit id or pass 'latest' (optionally with app/has_text/has_annotations/starred_only/since_minutes) to fetch the most recent matching screenshot in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -589,7 +589,7 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .cropCapture,
-            description: "Crop a normalized rectangular region (0.0 to 1.0) from a screenshot for high-detail visual inspection. Omit id or pass 'latest' to crop the most recent screenshot.",
+            description: "Crop a normalized rectangular region (0.0 to 1.0) from a screenshot for high-detail visual inspection, surfacing Desktop Grab UI context (page_url & UI control id/roles) when captured. Omit id or pass 'latest' to crop the most recent screenshot.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -640,7 +640,7 @@ public enum MCPProtocol {
         ),
         MCPToolDefinition(
             name: .getRecordingStoryboard,
-            description: "Generate a storyboard contact sheet and click/hotkey timeline for a screen recording or GIF. Supports file_path for any local .mp4/.mov/.m4v/.gif (auto-matching Snapcut history & click telemetry when available), auto_crop, custom crop_roi, sampling_mode ('event' | 'dense'), and up to 16 frames for targeted visual drilldown. Omit id or pass 'latest' (optionally with app/since_minutes/starred_only) to inspect the most recent recording in one call.",
+            description: "Generate a storyboard contact sheet, semantic click/double_click/drag/hotkey timeline, and time-window aligned offline narration transcript (when speech/mic audio is present) for a screen recording or GIF (overlaying double-click dual rings and drag path arrows). Supports file_path for any local .mp4/.mov/.m4v/.gif (auto-matching Snapcut history & click telemetry when available), auto_crop (falls back to suggested_crop_roi via motion-density/interaction clustering when active_bbox > 65%), custom crop_roi, sampling_mode ('event' | 'dense'), and up to 16 frames for targeted visual drilldown. Omit id or pass 'latest' (optionally with app/since_minutes/starred_only) to inspect the most recent recording in one call.",
             inputSchema: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -690,7 +690,7 @@ public enum MCPProtocol {
                     ]),
                     "auto_crop": .object([
                         "type": .string("boolean"),
-                        "description": .string("When true, automatically crop storyboard frames to the active motion bounding box when area <= 0.65 and size >= 120px."),
+                        "description": .string("When true, automatically crop storyboard frames to the active motion bounding box (area <= 0.65, size >= 120px), falling back to suggested_crop_roi (motion-density or interaction cluster) when active_bbox exceeds 65%."),
                         "default": .bool(false),
                     ]),
                     "crop_roi": .object([

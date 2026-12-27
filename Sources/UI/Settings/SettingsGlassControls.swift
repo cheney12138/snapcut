@@ -942,21 +942,29 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
     private let minValue: Int
     private let maxValue: Int
     private let unitSuffix: String
+    private let step: Int
     private(set) var value: Int
 
     var onValueChange: (Int) -> Void = { _ in }
 
     private let minusBtn = GlassStepperButton(cornerSide: .leading)
     private let plusBtn = GlassStepperButton(cornerSide: .trailing)
+    private let divLeft = NSView()
+    private let divRight = NSView()
+    private let centerArea = GlassStepperCenterArea()
     private let valueLabel = NSTextField(labelWithString: "")
-    private let inputField = NSTextField()
+    private let inputField = FocusTrackingTextField()
     private var isEditing = false
+    private var holdTickCount = 0
 
-    init(value: Int, minValue: Int, maxValue: Int, unitSuffix: String = "条") {
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    init(value: Int, minValue: Int, maxValue: Int, unitSuffix: String = "条", step: Int = 1) {
         self.value = min(max(value, minValue), maxValue)
         self.minValue = minValue
         self.maxValue = maxValue
         self.unitSuffix = unitSuffix
+        self.step = max(1, step)
         super.init(frame: .zero)
         wantsLayer = true
         translatesAutoresizingMaskIntoConstraints = false
@@ -966,32 +974,56 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
         layer?.shadowOpacity = 1
         layer?.shadowRadius = 1.5
         layer?.shadowOffset = CGSize(width: 0, height: -0.5)
+        toolTip = "点击数字可直接输入（\(minValue)–\(maxValue)）；点击 +/- 每次 ±\(self.step)，按住加速，⌥ 微调 ±1"
 
         configureStepButton(minusBtn, symbol: "minus", action: #selector(decrementTapped))
         configureStepButton(plusBtn, symbol: "plus", action: #selector(incrementTapped))
+        minusBtn.onPressBegin = { [weak self] in self?.holdTickCount = 0 }
+        minusBtn.onPressEnd = { [weak self] in self?.holdTickCount = 0 }
+        plusBtn.onPressBegin = { [weak self] in self?.holdTickCount = 0 }
+        plusBtn.onPressEnd = { [weak self] in self?.holdTickCount = 0 }
 
-        let divLeft = makeDivider()
-        let divRight = makeDivider()
+        divLeft.wantsLayer = true
+        divLeft.translatesAutoresizingMaskIntoConstraints = false
+        divRight.wantsLayer = true
+        divRight.translatesAutoresizingMaskIntoConstraints = false
+
+        centerArea.isEditingActive = { [weak self] in self?.isEditing ?? false }
+        centerArea.onClick = { [weak self] in self?.beginInlineEdit() }
+        centerArea.onHoverChange = { [weak self] _ in
+            guard let self else { return }
+            self.centerArea.updateFill(isEditing: self.isEditing, animated: true)
+        }
 
         valueLabel.font = DesignTokens.Font.monoDigit(12)
         valueLabel.alignment = .center
         valueLabel.translatesAutoresizingMaskIntoConstraints = false
-        let click = NSClickGestureRecognizer(target: self, action: #selector(beginInlineEdit))
-        valueLabel.addGestureRecognizer(click)
 
         inputField.font = DesignTokens.Font.monoDigit(12)
         inputField.alignment = .center
+        inputField.isEditable = true
+        inputField.isSelectable = true
         inputField.isBordered = false
         inputField.drawsBackground = false
         inputField.focusRingType = .none
+        inputField.usesSingleLineMode = true
+        inputField.maximumNumberOfLines = 1
+        inputField.lineBreakMode = .byClipping
+        if let cell = inputField.cell as? NSTextFieldCell {
+            cell.isScrollable = true
+            cell.wraps = false
+            cell.usesSingleLineMode = true
+        }
         inputField.isHidden = true
         inputField.delegate = self
         inputField.translatesAutoresizingMaskIntoConstraints = false
 
+        centerArea.addSubview(valueLabel)
+        centerArea.addSubview(inputField)
+
         addSubview(minusBtn)
         addSubview(divLeft)
-        addSubview(valueLabel)
-        addSubview(inputField)
+        addSubview(centerArea)
         addSubview(divRight)
         addSubview(plusBtn)
 
@@ -1019,13 +1051,18 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
             divRight.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -5),
             divRight.widthAnchor.constraint(equalToConstant: 0.5),
 
-            valueLabel.leadingAnchor.constraint(equalTo: divLeft.trailingAnchor, constant: 2),
-            valueLabel.trailingAnchor.constraint(equalTo: divRight.leadingAnchor, constant: -2),
-            valueLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            centerArea.leadingAnchor.constraint(equalTo: divLeft.trailingAnchor, constant: 2),
+            centerArea.trailingAnchor.constraint(equalTo: divRight.leadingAnchor, constant: -2),
+            centerArea.topAnchor.constraint(equalTo: topAnchor, constant: 2.5),
+            centerArea.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2.5),
 
-            inputField.leadingAnchor.constraint(equalTo: divLeft.trailingAnchor, constant: 2),
-            inputField.trailingAnchor.constraint(equalTo: divRight.leadingAnchor, constant: -2),
-            inputField.centerYAnchor.constraint(equalTo: centerYAnchor),
+            valueLabel.leadingAnchor.constraint(equalTo: centerArea.leadingAnchor, constant: 1),
+            valueLabel.trailingAnchor.constraint(equalTo: centerArea.trailingAnchor, constant: -1),
+            valueLabel.centerYAnchor.constraint(equalTo: centerArea.centerYAnchor),
+
+            inputField.leadingAnchor.constraint(equalTo: centerArea.leadingAnchor, constant: 1),
+            inputField.trailingAnchor.constraint(equalTo: centerArea.trailingAnchor, constant: -1),
+            inputField.centerYAnchor.constraint(equalTo: centerArea.centerYAnchor),
         ])
 
         syncUI()
@@ -1050,13 +1087,6 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
         btn.translatesAutoresizingMaskIntoConstraints = false
     }
 
-    private func makeDivider() -> NSView {
-        let v = NSView()
-        v.wantsLayer = true
-        v.translatesAutoresizingMaskIntoConstraints = false
-        return v
-    }
-
     func setValue(_ newValue: Int) {
         value = min(max(newValue, minValue), maxValue)
         syncUI()
@@ -1070,10 +1100,59 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
         plusBtn.contentTintColor = plusBtn.isEnabled ? DesignTokens.label1 : DesignTokens.label3
     }
 
+    private func effectiveStep() -> Int {
+        let mods = NSApp.currentEvent?.modifierFlags ?? []
+        if mods.contains(.option) {
+            return 1
+        }
+        if mods.contains(.shift) {
+            return step * 5
+        }
+        if holdTickCount <= 4 {
+            return step
+        } else if holdTickCount <= 10 {
+            return step * 2
+        } else {
+            return step * 5
+        }
+    }
+
+    private func steppedValue(from current: Int, increasing: Bool, delta: Int) -> Int {
+        let candidate: Int
+        if delta > 1 {
+            if increasing {
+                candidate = (current % delta == 0)
+                    ? current + delta
+                    : ((current / delta) + 1) * delta
+            } else {
+                candidate = (current % delta == 0)
+                    ? current - delta
+                    : (current / delta) * delta
+            }
+        } else {
+            candidate = increasing ? current + 1 : current - 1
+        }
+        return min(max(candidate, minValue), maxValue)
+    }
+
+    private func parseClampedValue(from text: String) -> Int? {
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let digits = trimmed.filter { $0.isASCII && $0.isNumber }
+        guard !digits.isEmpty else { return nil }
+        if trimmed.hasPrefix("-") {
+            return minValue
+        }
+        let parsed = Int(digits) ?? maxValue
+        return min(max(parsed, minValue), maxValue)
+    }
+
     @objc private func decrementTapped() {
         commitInlineEditIfNeeded()
         guard value > minValue else { return }
-        value -= 1
+        holdTickCount += 1
+        let next = steppedValue(from: value, increasing: false, delta: effectiveStep())
+        guard next != value else { return }
+        value = next
         syncUI()
         onValueChange(value)
     }
@@ -1081,7 +1160,10 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
     @objc private func incrementTapped() {
         commitInlineEditIfNeeded()
         guard value < maxValue else { return }
-        value += 1
+        holdTickCount += 1
+        let next = steppedValue(from: value, increasing: true, delta: effectiveStep())
+        guard next != value else { return }
+        value = next
         syncUI()
         onValueChange(value)
     }
@@ -1092,22 +1174,27 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
         inputField.stringValue = "\(value)"
         valueLabel.isHidden = true
         inputField.isHidden = false
+        applyBorderStyle(animated: true)
+        centerArea.updateFill(isEditing: true, animated: true)
         window?.makeFirstResponder(inputField)
-        inputField.selectText(nil)
+        if let editor = inputField.currentEditor() {
+            editor.selectAll(nil)
+        } else {
+            inputField.selectText(nil)
+        }
     }
 
     private func commitInlineEditIfNeeded() {
         guard isEditing else { return }
         isEditing = false
-        if let parsed = Int(inputField.stringValue.trimmingCharacters(in: .whitespaces)) {
-            let clamped = min(max(parsed, minValue), maxValue)
-            if clamped != value {
-                value = clamped
-                onValueChange(value)
-            }
+        if let clamped = parseClampedValue(from: inputField.stringValue), clamped != value {
+            value = clamped
+            onValueChange(value)
         }
         inputField.isHidden = true
         valueLabel.isHidden = false
+        applyBorderStyle(animated: true)
+        centerArea.updateFill(isEditing: false, animated: true)
         syncUI()
     }
 
@@ -1123,22 +1210,52 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
             isEditing = false
+            inputField.stringValue = "\(value)"
             inputField.isHidden = true
             valueLabel.isHidden = false
+            applyBorderStyle(animated: true)
+            centerArea.updateFill(isEditing: false, animated: true)
             window?.makeFirstResponder(nil)
+            return true
+        }
+        if commandSelector == #selector(NSResponder.moveUp(_:)) ||
+           commandSelector == #selector(NSResponder.moveDown(_:)) {
+            let increasing = commandSelector == #selector(NSResponder.moveUp(_:))
+            let mods = NSApp.currentEvent?.modifierFlags ?? []
+            let delta = mods.contains(.option) ? 1 : step
+            let base = parseClampedValue(from: inputField.stringValue) ?? value
+            let next = steppedValue(from: base, increasing: increasing, delta: delta)
+            textView.string = "\(next)"
+            inputField.stringValue = "\(next)"
+            textView.selectAll(nil)
             return true
         }
         return false
     }
 
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        addCursorRect(bounds, cursor: .pointingHand)
-    }
-
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyStyle()
+    }
+
+    private func applyBorderStyle(animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.isDark
+            let borderColor: CGColor
+            let borderWidth: CGFloat
+            if isEditing {
+                borderColor = DesignTokens.accent.withAlphaComponent(0.85).cgColor
+                borderWidth = 1.5
+            } else {
+                borderColor = (isDark
+                    ? NSColor.white.withAlphaComponent(0.14)
+                    : NSColor.black.withAlphaComponent(0.10)).cgColor
+                borderWidth = 0.5
+            }
+            let shouldAnimate = animated && window != nil
+            GlassMotion.animateBorderColor(layer, to: borderColor, duration: 0.14, animated: shouldAnimate)
+            GlassMotion.animateBorderWidth(layer, to: borderWidth, duration: 0.14, animated: shouldAnimate)
+        }
     }
 
     private func applyStyle() {
@@ -1147,16 +1264,102 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
             layer?.backgroundColor = (isDark
                 ? NSColor.white.withAlphaComponent(0.08)
                 : NSColor.white.withAlphaComponent(0.78)).cgColor
-            layer?.borderColor = (isDark
-                ? NSColor.white.withAlphaComponent(0.14)
-                : NSColor.black.withAlphaComponent(0.10)).cgColor
             layer?.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.2 : 0.05).cgColor
             valueLabel.textColor = DesignTokens.label1
             inputField.textColor = DesignTokens.label1
-            for sub in subviews where !(sub is NSButton) && !(sub is NSTextField) {
-                sub.layer?.backgroundColor = DesignTokens.hair.cgColor
-            }
+            divLeft.layer?.backgroundColor = DesignTokens.hair.cgColor
+            divRight.layer?.backgroundColor = DesignTokens.hair.cgColor
+            applyBorderStyle(animated: false)
+            centerArea.updateFill(isEditing: isEditing, animated: false)
             syncUI()
+        }
+    }
+}
+
+// MARK: - 步进器中间整区直接输入交互容器
+
+@MainActor
+private final class GlassStepperCenterArea: NSView {
+    var isEditingActive: (() -> Bool)?
+    var onClick: (() -> Void)?
+    var onHoverChange: ((Bool) -> Void)?
+    private var isHot = false
+    private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 4.5
+        layer?.cornerCurve = .continuous
+        translatesAutoresizingMaskIntoConstraints = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if isEditingActive?() == true {
+            return super.hitTest(point)
+        }
+        return self
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .cursorUpdate],
+            owner: self
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.iBeam.set()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHot = true
+        onHoverChange?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHot = false
+        onHoverChange?(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    func updateFill(isEditing: Bool, animated: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.isDark
+            let bg: NSColor
+            if isEditing {
+                bg = isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.white.withAlphaComponent(0.92)
+            } else if isHot {
+                bg = isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.black.withAlphaComponent(0.05)
+            } else {
+                bg = .clear
+            }
+            GlassMotion.animateBackgroundColor(
+                layer,
+                to: bg.cgColor,
+                duration: 0.12,
+                animated: animated && window != nil
+            )
         }
     }
 }
@@ -1167,10 +1370,15 @@ final class GlassStepperControl: NSView, NSTextFieldDelegate {
 private final class GlassStepperButton: NSButton {
     enum CornerSide { case leading, trailing }
 
+    var onPressBegin: (() -> Void)?
+    var onPressEnd: (() -> Void)?
+
     private let cornerSide: CornerSide
     private var isHot = false
     private var isPressed = false
     private var trackingArea: NSTrackingArea?
+
+    override var mouseDownCanMoveWindow: Bool { false }
 
     init(cornerSide: CornerSide) {
         self.cornerSide = cornerSide
@@ -1192,6 +1400,7 @@ private final class GlassStepperButton: NSButton {
         set {
             super.isEnabled = newValue
             if !newValue { isHot = false; isPressed = false }
+            window?.invalidateCursorRects(for: self)
             applyFill(animated: false)
         }
     }
@@ -1202,6 +1411,13 @@ private final class GlassStepperButton: NSButton {
         let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self)
         addTrackingArea(area)
         trackingArea = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isEnabled {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -1217,10 +1433,12 @@ private final class GlassStepperButton: NSButton {
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
+        onPressBegin?()
         isPressed = true
         applyFill(animated: true)
         TactilePress.animate(view: self, pressed: true, scale: 0.92)
         super.mouseDown(with: event)
+        onPressEnd?()
         isPressed = false
         TactilePress.animate(view: self, pressed: false)
         applyFill(animated: true)

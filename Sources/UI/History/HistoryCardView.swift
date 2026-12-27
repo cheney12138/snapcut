@@ -20,6 +20,8 @@ final class HistoryCardView: NSView {
     /// 多选态点击 / ⌘+Click / ⇧+Click 手势
     var onCheckGesture: ((Int, NSEvent.ModifierFlags) -> Void)?
 
+    /// 滚动期间静音 hover 重绘（避免滑过卡片密集触发 corner button 与视觉态重算）
+    var isScrollHoverSuppressed: (() -> Bool)?
     /// 按下点（卡片坐标）与按下事件（起拖热点用）
     private var pressOrigin: CGPoint?
     private var pressEvent: NSEvent?
@@ -36,7 +38,21 @@ final class HistoryCardView: NSView {
     private var trackingArea: NSTrackingArea?
 
     private let thumbContainer = NSView()
-    private let thumbImageView = NSImageView()
+    private let thumbContentView = NSView()
+    private var currentThumbnailImage: NSImage?
+    private var lastAppTitle: String?
+    private var lastMetaText: String?
+    private var lastSnippetCacheKey: SnippetCacheKey?
+
+    private struct SnippetCacheKey: Equatable {
+        let recordID: String
+        let snippet: String?
+        let terms: [String]
+        let fallbackTitle: String?
+        let isMediaRecording: Bool
+        let mediaKindRaw: String
+        let mediaFilename: String?
+    }
     private let editableBadge = NSView()
     private let editableLabel = NSTextField(labelWithString: "✎ 可重编")
     private let mediaBadge = NSView()
@@ -50,6 +66,7 @@ final class HistoryCardView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         layer?.cornerRadius = DesignTokens.Radius.lg
 
         buildSubviews()
@@ -61,16 +78,20 @@ final class HistoryCardView: NSView {
 
     private func buildSubviews() {
         thumbContainer.wantsLayer = true
+        thumbContainer.layerContentsRedrawPolicy = .onSetNeedsDisplay
         thumbContainer.layer?.cornerRadius = DesignTokens.Radius.sm
         thumbContainer.layer?.masksToBounds = true
         thumbContainer.layer?.borderWidth = 0.5
         thumbContainer.translatesAutoresizingMaskIntoConstraints = false
         addSubview(thumbContainer)
 
-        thumbImageView.imageScaling = .scaleProportionallyUpOrDown
-        thumbImageView.imageAlignment = .alignCenter
-        thumbImageView.translatesAutoresizingMaskIntoConstraints = false
-        thumbContainer.addSubview(thumbImageView)
+        thumbContentView.wantsLayer = true
+        thumbContentView.layerContentsRedrawPolicy = .onSetNeedsDisplay
+        thumbContentView.layer?.contentsGravity = .resizeAspect
+        thumbContentView.layer?.magnificationFilter = .trilinear
+        thumbContentView.layer?.minificationFilter = .trilinear
+        thumbContentView.translatesAutoresizingMaskIntoConstraints = false
+        thumbContainer.addSubview(thumbContentView)
 
         editableBadge.wantsLayer = true
         editableBadge.layer?.cornerRadius = 9
@@ -142,10 +163,10 @@ final class HistoryCardView: NSView {
             thumbContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             thumbContainer.heightAnchor.constraint(equalToConstant: 114),
 
-            thumbImageView.topAnchor.constraint(equalTo: thumbContainer.topAnchor, constant: 2),
-            thumbImageView.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -2),
-            thumbImageView.leadingAnchor.constraint(equalTo: thumbContainer.leadingAnchor, constant: 2),
-            thumbImageView.trailingAnchor.constraint(equalTo: thumbContainer.trailingAnchor, constant: -2),
+            thumbContentView.topAnchor.constraint(equalTo: thumbContainer.topAnchor, constant: 2),
+            thumbContentView.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -2),
+            thumbContentView.leadingAnchor.constraint(equalTo: thumbContainer.leadingAnchor, constant: 2),
+            thumbContentView.trailingAnchor.constraint(equalTo: thumbContainer.trailingAnchor, constant: -2),
 
             // 「✎ 可重编」置于左下角，与右下角 mediaBadge 对称，左上角让给勾选圆钮
             editableBadge.bottomAnchor.constraint(equalTo: thumbContainer.bottomAnchor, constant: -6),
@@ -196,7 +217,8 @@ final class HistoryCardView: NSView {
         isSelected: Bool,
         checkOrder: Int?,
         isBatchModeActive: Bool,
-        showCheckboxes: Bool
+        showCheckboxes: Bool,
+        mediaFileExists: Bool = true
     ) {
         self.index = index
         self.isSelectedCard = isSelected
@@ -208,74 +230,97 @@ final class HistoryCardView: NSView {
         if currentRecordID != record.id {
             // 卡片复用：换了记录必须先清掉上一张图，否则异步补图会串图
             currentRecordID = record.id
-            thumbImageView.image = thumbnail
-        } else if thumbImageView.image == nil, let thumbnail {
+            applyThumbnailImage(thumbnail)
+        } else if currentThumbnailImage == nil, let thumbnail {
             // 同一条记录：已有异步补上的图就保留，避免回退成占位
-            thumbImageView.image = thumbnail
+            applyThumbnailImage(thumbnail)
         }
 
         editableBadge.isHidden = !record.hasEditableAnnotations
-        configureMediaBadge(for: record)
-        checkButton.setCheckOrder(checkOrder)
-        checkButton.setBatchModeActive(showsAllCheckboxes)
-        checkButton.setCardHovered(isHovered)
-        starButton.setStarred(record.isStarred)
-        starButton.setCardHovered(isHovered)
+        configureMediaBadge(for: record, fileExists: mediaFileExists)
+        checkButton.setCheckOrder(checkOrder, animated: false)
+        checkButton.setBatchModeActive(showsAllCheckboxes, animated: false)
+        checkButton.setCardHovered(isHovered, animated: false)
+        starButton.setStarred(record.isStarred, animated: false)
+        starButton.setCardHovered(isHovered, animated: false)
 
         let sourceTitle = record.sourceApp?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAppTitle: String
         if let sourceTitle, !sourceTitle.isEmpty {
-            appLabel.stringValue = sourceTitle
+            resolvedAppTitle = sourceTitle
         } else if record.isMediaRecording {
-            appLabel.stringValue = record.mediaKind == .gif ? "GIF 录制" : "屏幕录制"
+            resolvedAppTitle = record.mediaKind == .gif ? "GIF 录制" : "屏幕录制"
         } else {
-            appLabel.stringValue = "截图"
+            resolvedAppTitle = "截图"
         }
-        metaLabel.stringValue = metaText
+        if lastAppTitle != resolvedAppTitle {
+            lastAppTitle = resolvedAppTitle
+            appLabel.stringValue = resolvedAppTitle
+        }
+        if lastMetaText != metaText {
+            lastMetaText = metaText
+            metaLabel.stringValue = metaText
+        }
 
-        if let snippet = match.matchedSnippet, !snippet.isEmpty {
-            snippetLabel.attributedStringValue = Self.highlightedSnippet(
-                snippet,
-                terms: match.matchedTerms
-            )
-        } else if let title = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !title.isEmpty {
-            snippetLabel.attributedStringValue = NSAttributedString(
-                string: title,
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5),
-                    .foregroundColor: DesignTokens.label3,
-                ]
-            )
-        } else if record.isMediaRecording {
-            let fallbackText = record.mediaFileURL?.lastPathComponent
-                ?? (record.mediaKind == .gif ? "GIF 动图" : "MP4 录屏")
-            snippetLabel.attributedStringValue = NSAttributedString(
-                string: fallbackText,
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11.5),
-                    .foregroundColor: DesignTokens.label3,
-                ]
-            )
-        } else {
-            snippetLabel.attributedStringValue = NSAttributedString(
-                string: "无识别文字",
-                attributes: [
-                    .font: NSFont.systemFont(ofSize: 11),
-                    .foregroundColor: DesignTokens.label3,
-                ]
-            )
+        let trimmedTitle = record.windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mediaFilename = record.mediaFileURL?.lastPathComponent
+        let snippetKey = SnippetCacheKey(
+            recordID: record.id,
+            snippet: match.matchedSnippet,
+            terms: match.matchedTerms,
+            fallbackTitle: trimmedTitle,
+            isMediaRecording: record.isMediaRecording,
+            mediaKindRaw: record.mediaKind.rawValue,
+            mediaFilename: mediaFilename
+        )
+        if lastSnippetCacheKey != snippetKey {
+            lastSnippetCacheKey = snippetKey
+            if let snippet = match.matchedSnippet, !snippet.isEmpty {
+                snippetLabel.attributedStringValue = Self.highlightedSnippet(
+                    snippet,
+                    terms: match.matchedTerms
+                )
+            } else if let title = trimmedTitle, !title.isEmpty {
+                snippetLabel.attributedStringValue = NSAttributedString(
+                    string: title,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 11.5),
+                        .foregroundColor: DesignTokens.label3,
+                    ]
+                )
+            } else if record.isMediaRecording {
+                let fallbackText = mediaFilename
+                    ?? (record.mediaKind == .gif ? "GIF 动图" : "MP4 录屏")
+                snippetLabel.attributedStringValue = NSAttributedString(
+                    string: fallbackText,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 11.5),
+                        .foregroundColor: DesignTokens.label3,
+                    ]
+                )
+            } else {
+                snippetLabel.attributedStringValue = NSAttributedString(
+                    string: "无识别文字",
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 11),
+                        .foregroundColor: DesignTokens.label3,
+                    ]
+                )
+            }
         }
 
         applyVisualState()
     }
 
-    private func configureMediaBadge(for record: HistoryRecord) {
+    private func configureMediaBadge(for record: HistoryRecord, fileExists: Bool) {
         guard record.isMediaRecording else {
-            mediaBadge.isHidden = true
+            if !mediaBadge.isHidden { mediaBadge.isHidden = true }
             return
         }
-        mediaBadge.isHidden = false
-        let fileExists = record.mediaFilePath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        if mediaBadge.isHidden { mediaBadge.isHidden = false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         if !fileExists {
             mediaBadge.layer?.backgroundColor = NSColor(srgbRed: 0.45, green: 0.16, blue: 0.16, alpha: 0.84).cgColor
             mediaBadge.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
@@ -318,17 +363,87 @@ final class HistoryCardView: NSView {
         }
     }
 
+    /// 回收进复用池前干净复位可见性与瞬态交互态（不销毁对象）
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        isHidden = true
+        pressOrigin = nil
+        pressEvent = nil
+        dragStarted = false
+        pendingCheckClickFlags = nil
+        clearHoverState()
+    }
+
     /// 面板收起时释放缩略图解码位图，避免常驻内存
     func clearThumbnail() {
-        thumbImageView.image = nil
+        applyThumbnailImage(nil)
         currentRecordID = nil
+        lastAppTitle = nil
+        lastMetaText = nil
+        lastSnippetCacheKey = nil
     }
 
     /// 异步补图落到卡片：只有仍展示同一条记录时才换图（防止复用卡片串图）
     func updateThumbnail(_ image: NSImage, forRecordID id: String) {
         guard currentRecordID == id else { return }
-        guard thumbImageView.image !== image else { return }
-        thumbImageView.image = image
+        guard currentThumbnailImage !== image else { return }
+        applyThumbnailImage(image)
+    }
+
+    private func applyThumbnailImage(_ image: NSImage?) {
+        currentThumbnailImage = image
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let layer = thumbContentView.layer else { return }
+        guard let image else {
+            layer.contents = nil
+            return
+        }
+        layer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            layer.contents = cgImage
+        } else {
+            layer.contents = image
+        }
+    }
+
+    /// 无动画复位卡片及两个角钮的悬停态（用于滚动开始或复用回收）
+    func clearHoverState() {
+        let hadHover = isHovered
+        isHovered = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        checkButton.clearHoverState()
+        starButton.clearHoverState()
+        if hadHover && !isSelectedCard && checkOrder == nil {
+            applyVisualState()
+        }
+    }
+
+    /// 滚动结束时仅对指针正下方的那 1 张可见卡片恢复悬停态
+    func refreshHoverForWindowPoint(_ windowPoint: NSPoint) {
+        guard !isHidden else { return }
+        let local = convert(windowPoint, from: nil)
+        let shouldHover = bounds.contains(local)
+        guard isHovered != shouldHover else { return }
+        isHovered = shouldHover
+        checkButton.setCardHovered(shouldHover, animated: true)
+        starButton.setCardHovered(shouldHover, animated: true)
+        if !isSelectedCard && checkOrder == nil {
+            applyVisualState()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if currentThumbnailImage != nil, let scale = window?.backingScaleFactor {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            thumbContentView.layer?.contentsScale = scale
+            CATransaction.commit()
+        }
     }
 
     override func updateTrackingAreas() {
@@ -371,6 +486,8 @@ final class HistoryCardView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        if isScrollHoverSuppressed?() == true { return }
+        guard !isHovered else { return }
         isHovered = true
         checkButton.setCardHovered(true)
         starButton.setCardHovered(true)
@@ -378,6 +495,8 @@ final class HistoryCardView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
+        if isScrollHoverSuppressed?() == true { return }
+        guard isHovered else { return }
         isHovered = false
         checkButton.setCardHovered(false)
         starButton.setCardHovered(false)
@@ -434,6 +553,9 @@ final class HistoryCardView: NSView {
     }
 
     private func applyVisualState() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             if checkOrder != nil {
                 layer?.backgroundColor = NSColor(srgbRed: 0.89, green: 0.95, blue: 1.0, alpha: 0.94).cgColor

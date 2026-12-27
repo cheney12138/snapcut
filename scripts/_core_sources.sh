@@ -14,6 +14,8 @@ SNAPCUT_CORE_MCP_SOURCES=(
     Sources/Core/Domain/HistoryRecord.swift
     Sources/Core/Domain/HistoryDiskCodec.swift
     Sources/Core/Domain/RecordingModel.swift
+    Sources/Core/Domain/RecordingTranscriptModel.swift
+    Sources/Core/Domain/CaptureSemanticContextModel.swift
     Sources/Core/Domain/RecordingMotionDiagnostics.swift
     Sources/Core/Domain/RecordingTimelineModel.swift
     Sources/Core/Domain/MCPProtocolModel.swift
@@ -24,6 +26,7 @@ SNAPCUT_CORE_MCP_SOURCES=(
 SNAPCUT_MCP_HELPER_SOURCES=(
     MCPHelper/HistoryDiskReader.swift
     MCPHelper/MCPToolDispatcher.swift
+    Sources/Adapters/Recording/OfflineSpeechTranscriber.swift
     Sources/Adapters/Recording/VideoStoryboardGenerator.swift
     "${SNAPCUT_CORE_MCP_SOURCES[@]}"
 )
@@ -54,6 +57,8 @@ SNAPCUT_CORE_PORTS_SOURCES=(
     Sources/Core/Domain/OrthogonalTableGridAnalyzer.swift
     Sources/Core/Domain/RGBAColor.swift
     Sources/Core/Domain/RecordingModel.swift
+    Sources/Core/Domain/RecordingTranscriptModel.swift
+    Sources/Core/Domain/CaptureSemanticContextModel.swift
     Sources/Core/Domain/RecordingMotionDiagnostics.swift
     Sources/Core/Domain/RecordingTimelineModel.swift
     Sources/Core/Domain/SensitiveTextDetector.swift

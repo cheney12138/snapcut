@@ -126,6 +126,88 @@ struct HistoryDiskReader: Sendable {
         HistoryDiskCodec.decodeTelemetry(in: historyDirectory, id: id)
     }
 
+    /// 读取 `<id>.transcript.json` 录屏离线语音转写 Sidecar 文件
+    func loadTranscript(for id: String) -> RecordingTranscriptFile? {
+        HistoryDiskCodec.decodeTranscript(in: historyDirectory, id: id)
+    }
+
+    /// 读取 `<id>.context.json` 截图 Desktop Grab 语义上下文 Sidecar 文件
+    func loadSemanticContext(for id: String) -> CaptureSemanticContextFile? {
+        HistoryDiskCodec.decodeSemanticContext(in: historyDirectory, id: id)
+    }
+
+    /// 原子写入 `<id>.transcript.json` 录屏离线语音转写 Sidecar 文件（失败静默忽略）
+    func saveTranscript(_ transcript: RecordingTranscriptFile, for id: String) {
+        guard Self.isSafeRecordID(id) else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(transcript) else { return }
+        try? FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
+        let url = HistoryDiskCodec.transcriptURL(in: historyDirectory, id: id)
+        try? data.write(to: url, options: .atomic)
+    }
+
+    /// 读取 `<hash>.transcript.json` 录屏离线语音转写旁路缓存（校验 `mediaMtime` 与 `mediaFileSize`）
+    /// - Parameter isExternal: 为 `true` 时读取临时隔离目录 `SnapcutMCPTranscriptCache`
+    func loadCachedTranscript(
+        for mediaURL: URL,
+        isExternal: Bool = false
+    ) -> RecordingTranscriptFile? {
+        let standardizedURL = mediaURL.standardizedFileURL
+        guard let signature = Self.mediaFileSignature(for: standardizedURL) else {
+            return nil
+        }
+        let cacheURL = isExternal
+            ? Self.externalTranscriptCacheURL(for: standardizedURL, signature: signature)
+            : transcriptCacheURL(for: standardizedURL)
+        guard FileManager.default.fileExists(atPath: cacheURL.path),
+              let data = try? Data(contentsOf: cacheURL),
+              !data.isEmpty,
+              let cached = try? JSONDecoder().decode(CachedTranscriptFile.self, from: data) else {
+            return nil
+        }
+        guard cached.schemaVersion == 1,
+              cached.mediaPath == standardizedURL.path,
+              cached.mediaFileSize == signature.fileSize,
+              abs(cached.mediaMtime - signature.mtime) < 0.001 else {
+            return nil
+        }
+        return cached.transcript
+    }
+
+    /// 写入 `.transcript.json` 录屏离线语音转写旁路缓存（写盘失败静默忽略）
+    /// - Parameter isExternal: 为 `true` 时写入临时隔离目录 `SnapcutMCPTranscriptCache` 并维护最多 24 份缓存上限
+    func saveCachedTranscript(
+        _ transcript: RecordingTranscriptFile,
+        for mediaURL: URL,
+        isExternal: Bool = false
+    ) {
+        let standardizedURL = mediaURL.standardizedFileURL
+        guard let signature = Self.mediaFileSignature(for: standardizedURL) else {
+            return
+        }
+        let payload = CachedTranscriptFile(
+            mediaPath: standardizedURL.path,
+            mediaMtime: signature.mtime,
+            mediaFileSize: signature.fileSize,
+            transcript: transcript
+        )
+        guard let data = try? JSONEncoder().encode(payload) else {
+            return
+        }
+        if isExternal {
+            let cacheDir = Self.externalTranscriptCacheDirectory()
+            try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+            let cacheURL = Self.externalTranscriptCacheURL(for: standardizedURL, signature: signature)
+            try? data.write(to: cacheURL, options: .atomic)
+            Self.pruneCacheDirectory(cacheDir, maxEntries: 24)
+        } else {
+            try? FileManager.default.createDirectory(at: historyDirectory, withIntermediateDirectories: true)
+            let cacheURL = transcriptCacheURL(for: standardizedURL)
+            try? data.write(to: cacheURL, options: .atomic)
+        }
+    }
+
     /// 读取 `<hash>.motion.json` 录屏运动体检旁路缓存（校验 `mediaMtime` 与 `mediaFileSize`，视频被裁剪替换后自动失效）
     /// - Parameter isExternal: 为 `true` 时读取临时隔离目录 `SnapcutMCPMotionCache`（绝不污染 history 目录或外部用户文件夹）
     func loadCachedMotionDiagnostics(
@@ -193,9 +275,20 @@ struct HistoryDiskReader: Sendable {
         return historyDirectory.appendingPathComponent("\(hex).motion.json", isDirectory: false)
     }
 
+    private func transcriptCacheURL(for standardizedMediaURL: URL) -> URL {
+        let digest = SHA256.hash(data: Data(standardizedMediaURL.path.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return historyDirectory.appendingPathComponent("\(hex).transcript.json", isDirectory: false)
+    }
+
     private static func externalMotionCacheDirectory() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("SnapcutMCPMotionCache", isDirectory: true)
+    }
+
+    private static func externalTranscriptCacheDirectory() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("SnapcutMCPTranscriptCache", isDirectory: true)
     }
 
     private static func externalMotionCacheURL(
@@ -209,8 +302,22 @@ struct HistoryDiskReader: Sendable {
             .appendingPathComponent("\(hex).motion.json", isDirectory: false)
     }
 
+    private static func externalTranscriptCacheURL(
+        for standardizedMediaURL: URL,
+        signature: (mtime: TimeInterval, fileSize: Int64)
+    ) -> URL {
+        let keyInput = "\(standardizedMediaURL.path)|\(signature.fileSize)|\(String(format: "%.6f", signature.mtime))"
+        let digest = SHA256.hash(data: Data(keyInput.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return externalTranscriptCacheDirectory()
+            .appendingPathComponent("\(hex).transcript.json", isDirectory: false)
+    }
+
     private static func pruneExternalMotionCache(maxEntries: Int) {
-        let dir = externalMotionCacheDirectory()
+        pruneCacheDirectory(externalMotionCacheDirectory(), maxEntries: maxEntries)
+    }
+
+    private static func pruneCacheDirectory(_ dir: URL, maxEntries: Int) {
         let resourceKeys: Set<URLResourceKey> = [
             .contentModificationDateKey,
             .creationDateKey,
@@ -562,6 +669,14 @@ private struct CachedMotionFile: Codable, Sendable {
     let mediaMtime: TimeInterval
     let mediaFileSize: Int64
     let diagnostics: RecordingMotionDiagnostics
+}
+
+private struct CachedTranscriptFile: Codable, Sendable {
+    var schemaVersion: Int = 1
+    let mediaPath: String
+    let mediaMtime: TimeInterval
+    let mediaFileSize: Int64
+    let transcript: RecordingTranscriptFile
 }
 
 // MARK: - HistoryStore 磁盘 index.json 解码镜像

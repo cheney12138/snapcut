@@ -65,6 +65,31 @@ final class RecordingControlBar: NSPanel {
     private var options: RecordingOptions
     private var callbacks: Callbacks
     private var phase: RecordingPhase = .preparing
+    private var lastDisplayedTimerText: String = ""
+    var onVisualFrameChanged: ((CGRect) -> Void)?
+
+    var panelWindowID: CGWindowID? {
+        guard windowNumber > 0 else { return nil }
+        return CGWindowID(exactly: windowNumber)
+    }
+
+    /// 实际玻璃条 + 12pt 可见环境阴影（排除最外侧 16pt 透明窗口留白）
+    var visualFrameGlobal: CGRect {
+        let trim = Self.shadowMargin - 12
+        return frame.insetBy(dx: trim, dy: trim)
+    }
+
+    var targetVisualFrameGlobal: CGRect {
+        if hasPresentedOnce && targetVisualBarWidth > 0 && morphTargetWindowY.isFinite {
+            return CGRect(
+                x: targetVisualCenterX - targetVisualBarWidth / 2,
+                y: morphTargetWindowY,
+                width: targetVisualBarWidth,
+                height: metrics.height
+            ).insetBy(dx: -12, dy: -12)
+        }
+        return visualFrameGlobal
+    }
     private var dualDisplayState: DualDisplayBarState = .unavailable
     private var selectionSizePoints: CGSize = .zero
     private var backingScale: CGFloat = 2
@@ -194,6 +219,7 @@ final class RecordingControlBar: NSPanel {
         hasShadow = false
         isMovableByWindowBackground = false
         isReleasedWhenClosed = false
+        sharingType = .none
 
         buildUI()
         rebuildStack(for: .preparing)
@@ -307,6 +333,20 @@ final class RecordingControlBar: NSPanel {
     }
 
     func updatePhase(_ newPhase: RecordingPhase, anchorGlobalRect: CGRect?, on screen: NSScreen?) {
+        // 录制中 4Hz 进度刷新快路径：仅更新计时文案，位数变化时才触发测量与形变
+        if case .recording = phase, case .recording(let elapsed) = newPhase {
+            phase = newPhase
+            let formatted = RecordingGeometry.formatDuration(elapsed)
+            if formatted != lastDisplayedTimerText {
+                let lengthChanged = formatted.count != lastDisplayedTimerText.count
+                lastDisplayedTimerText = formatted
+                timerLabel.stringValue = formatted
+                if lengthChanged && abs(measuredBarSize().width - targetVisualBarWidth) >= 0.5 {
+                    relayoutToFitCurrentContent(animated: true)
+                }
+            }
+            return
+        }
         let wasPreparing: Bool = {
             if case .preparing = phase { return true }
             return false
@@ -342,11 +382,10 @@ final class RecordingControlBar: NSPanel {
     func place(nearGlobalRect rect: CGRect, on screen: NSScreen, animated: Bool = false) {
         let barSize = measuredBarSize()
         let visible = screen.visibleFrame
-        let gap: CGFloat = 10
+        let gap: CGFloat = 14
         let margin: CGFloat = 10
 
-        var x = rect.midX - barSize.width / 2
-        x = max(visible.minX + margin, min(x, visible.maxX - barSize.width - margin))
+        var x = max(visible.minX + margin, min(rect.midX - barSize.width / 2, visible.maxX - barSize.width - margin))
 
         let belowY = rect.minY - gap - barSize.height
         let aboveY = rect.maxY + gap
@@ -355,6 +394,12 @@ final class RecordingControlBar: NSPanel {
             y = belowY
         } else if aboveY + barSize.height <= visible.maxY - margin {
             y = aboveY
+        } else if rect.minX - gap - barSize.width >= visible.minX + margin {
+            x = rect.minX - gap - barSize.width
+            y = max(visible.minY + margin, min(rect.minY, visible.maxY - margin - barSize.height))
+        } else if rect.maxX + gap + barSize.width <= visible.maxX - margin {
+            x = rect.maxX + gap
+            y = max(visible.minY + margin, min(rect.minY, visible.maxY - margin - barSize.height))
         } else {
             y = visible.minY + 24
         }
@@ -394,6 +439,7 @@ final class RecordingControlBar: NSPanel {
         recMicBadge?.reset()
         // 下次唤起重新播一次入场浮现；残留的 transform / opacity 一律归零
         hasPresentedOnce = false
+        lastDisplayedTimerText = ""
         BarMotion.reset(motionHost)
         alphaValue = 1
         orderOut(nil)
@@ -457,6 +503,7 @@ final class RecordingControlBar: NSPanel {
             self.targetVisualCenterX = self.currentVisualCenterX
             self.targetVisualBarWidth = self.currentVisualBarWidth
             self.morphTargetWindowY = self.frame.minY + Self.shadowMargin
+            self.onVisualFrameChanged?(self.targetVisualFrameGlobal)
         }
 
         motionHost.wantsLayer = true
@@ -984,6 +1031,7 @@ final class RecordingControlBar: NSPanel {
     }
 
     private func rebuildStack(for phase: RecordingPhase) {
+        lastDisplayedTimerText = ""
         // `detachesHiddenViews` 下隐藏控件已脱离视图层级，但仍是 arrangedSubview：
         // 两者都要显式摘除，否则下次 addArrangedSubview 会重复排入
         var stale = stackManagedViews
@@ -1167,7 +1215,9 @@ final class RecordingControlBar: NSPanel {
             recDotLayer.removeAllAnimations()
             syncAudioBadgePhase(paused: true)
         case .recording(let elapsed):
-            timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
+            let formatted = RecordingGeometry.formatDuration(elapsed)
+            lastDisplayedTimerText = formatted
+            timerLabel.stringValue = formatted
             setStateTag(dualDisplayState.isDualDisplay ? "双屏" : options.format.displayName)
             drawToggleButton.isEnabled = !dualDisplayState.isDualDisplay
             pauseButton.setSymbol("pause.fill", animated: true)
@@ -1178,7 +1228,9 @@ final class RecordingControlBar: NSPanel {
             updateDotAnimation(paused: false)
             _ = syncLiveAnnotationUI(animated: false)
         case .paused(let elapsed):
-            timerLabel.stringValue = RecordingGeometry.formatDuration(elapsed)
+            let formatted = RecordingGeometry.formatDuration(elapsed)
+            lastDisplayedTimerText = formatted
+            timerLabel.stringValue = formatted
             setStateTag("已暂停")
             drawToggleButton.isEnabled = false
             pauseButton.setSymbol("play.fill", animated: true)
@@ -1244,22 +1296,9 @@ final class RecordingControlBar: NSPanel {
     }
 
     private func updateDotAnimation(paused: Bool) {
-        if paused {
-            recDotLayer.removeAllAnimations()
-            recDotLayer.backgroundColor = DesignTokens.statusWarn.cgColor
-            recDotLayer.opacity = 1
-        } else {
-            recDotLayer.backgroundColor = DesignTokens.statusError.cgColor
-            if recDotLayer.animation(forKey: "dot.pulse") == nil, !DesignTokens.Motion.reduceMotion {
-                let anim = CABasicAnimation(keyPath: "opacity")
-                anim.fromValue = 0.35
-                anim.toValue = 1.0
-                anim.duration = 0.7
-                anim.autoreverses = true
-                anim.repeatCount = .infinity
-                recDotLayer.add(anim, forKey: "dot.pulse")
-            }
-        }
+        recDotLayer.removeAllAnimations()
+        recDotLayer.backgroundColor = (paused ? DesignTokens.statusWarn : DesignTokens.statusError).cgColor
+        recDotLayer.opacity = 1.0
     }
 
     private func cycleFPS() {
@@ -1450,6 +1489,7 @@ final class RecordingControlBar: NSPanel {
         targetVisualBarWidth = barWidth
         targetVisualCenterX = visualCenterX
         startBarMorph()
+        onVisualFrameChanged?(targetVisualFrameGlobal)
     }
 
     /// 无动画路径：窗口与玻璃条严格等宽（barWidth + shadowMargin × 2）硬跟，零拖影
@@ -1475,6 +1515,7 @@ final class RecordingControlBar: NSPanel {
         if frame != target { setFrame(target, display: true) }
         contentView?.layoutSubtreeIfNeeded()
         outerShadowView.refreshGeometry()
+        onVisualFrameChanged?(targetVisualFrameGlobal)
     }
 
     private func startBarMorph() {
@@ -3000,10 +3041,10 @@ private final class BarAudioActivityBadge: NSView {
         static let dotHeight: CGFloat = 2.6
         static let badgeWidth: CGFloat = horizontalPadding * 2 + iconSize + iconSpacing + waveWidth
         /// 有效声音阈值：低于它视为静音，收敛成圆点
-        static let activeThreshold: Float = 0.04
-        /// 快起慢落（上升 0.07s / 回落 0.15s）
-        static let riseDuration: CFTimeInterval = 0.07
-        static let fallDuration: CFTimeInterval = 0.15
+        static let activeThreshold: Float = 0.06
+        /// 快起慢落（上升 0.06s / 回落 0.11s，在下一帧 0.16s 电平到达前收敛）
+        static let riseDuration: CFTimeInterval = 0.06
+        static let fallDuration: CFTimeInterval = 0.11
         static let tintDuration: CFTimeInterval = 0.16
     }
 
@@ -3110,7 +3151,18 @@ private final class BarAudioActivityBadge: NSView {
     /// 推入一帧电平（0.0...1.0）
     func updateLevel(_ newLevel: Float) {
         guard !isPaused else { return }
-        level = min(max(newLevel, 0), 1)
+        let clamped = min(max(newLevel, 0), 1)
+        let wasActive = level > Metrics.activeThreshold
+        let isActive = clamped > Metrics.activeThreshold
+        // 静音稳态短路：避免定时器每帧提交无意义的 CALayer 变更与动画
+        if !isActive && !wasActive && tone == .idle {
+            level = clamped
+            return
+        }
+        if isActive && wasActive && abs(clamped - level) < 0.025 {
+            return
+        }
+        level = clamped
         phase += 0.55
         render(animated: true)
     }
@@ -3277,6 +3329,7 @@ private final class BarTooltipWindow: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         ignoresMouseEvents = true
+        sharingType = .none
         isReleasedWhenClosed = false
 
         let pill = DesignTokens.Mat.glass(material: DesignTokens.Mat.hud, cornerRadius: 7)

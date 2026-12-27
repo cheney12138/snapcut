@@ -133,10 +133,10 @@ public enum MCPClientConfigurator {
 
     1. **Filter first (0 vision tokens)**: Call `list_captures` or `search_visual_memory` (`since_minutes`, `app`, `has_text`, `has_annotations`, `text_mode="full"`).
     2. **Text & Motion Diagnostics first (0 vision tokens)**:
-       - Local `.mp4`/`.mov`/`.m4v`/`.gif` path: **NEVER** directly `read_file` or raw-sample the video first; call `read_capture_text(file_path="<path>")` for FPS, active segments, hitch/freeze alerts, Active BBox, and matched click/hotkey telemetry.
+       - Local `.mp4`/`.mov`/`.m4v`/`.gif` path: **NEVER** directly `read_file` or raw-sample the video first; call `read_capture_text(file_path="<path>")` for FPS, active segments, hitch/freeze alerts, Active BBox, matched click/hotkey telemetry, and time-aligned offline narration transcripts (0 vision tokens).
        - Screenshots / recent captures: call `read_capture_text(id="latest")` (or a specific `id`) for OCR text, `window_title`, and `annotation_text`.
     3. **Fetch pixels ONLY for visual inspection**:
-       - Recordings: `get_recording_storyboard(file_path="..." | id="...", start_sec, end_sec, auto_crop=true, sampling_mode="dense"|"event", max_frames=6..16)`.
+       - Recordings: `get_recording_storyboard(file_path="..." | id="...", start_sec, end_sec, auto_crop=true, sampling_mode="dense"|"event", max_frames=6..16)` (also returns the aligned offline narration transcript within that window).
        - Screenshots: `get_capture_image` or `crop_capture`.
     4. **Need a fresh capture**: Call `request_user_capture(mode="region"|"recording", hint="...")`.
 

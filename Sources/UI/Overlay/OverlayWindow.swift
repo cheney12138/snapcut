@@ -1036,6 +1036,7 @@ final class OverlayWindow: NSWindow {
         hasShadow = false
         ignoresMouseEvents = false
         acceptsMouseMovedEvents = true
+        sharingType = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
@@ -1050,6 +1051,7 @@ final class OverlayWindow: NSWindow {
             setFrame(screen.frame, display: false)
         }
         ignoresMouseEvents = false
+        acceptsMouseMovedEvents = true
         frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
@@ -1080,6 +1082,7 @@ final class OverlayWindow: NSWindow {
             setFrame(screen.frame, display: false)
         }
         ignoresMouseEvents = false
+        acceptsMouseMovedEvents = true
     }
 
     /// 同一截图会话内光标移去其他屏时挂起本屏窗口：保留冻结底图、采样器与视觉框选缓存，仅清理瞬态悬停与起拖状态
@@ -1142,33 +1145,40 @@ final class OverlayWindow: NSWindow {
         overlayView.exitScrollMode()
     }
 
-    /// 录屏准备态：隐藏冻结底图露出实时桌面，保留可调选区框
+    /// 录屏准备态：隐藏并释放冻结底图纹理，露出实时桌面并保留可调选区框
     func enterRecordingPreparingMode(globalRect: CGRect) {
+        frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
         selectionBadgeView.hide(shrink: false)
         magnifierView.hide(shrink: false)
         ignoresMouseEvents = false
+        acceptsMouseMovedEvents = true
         overlayView.enterRecordingPreparingMode(globalRect: globalRect)
     }
 
-    /// 双屏录制整屏准备态：整屏红框 + 左上角屏号徽章（不可拖选或缩放）
+    /// 双屏录制整屏准备态：释放冻结底图纹理，整屏红框 + 左上角屏号徽章（不可拖选或缩放）
     func enterDualDisplayPreparingMode(badgeText: String) {
+        frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
+        ignoresMouseEvents = false
+        acceptsMouseMovedEvents = true
+        overlayView.enterDualDisplayPreparingMode(badgeText: badgeText)
+        // `overlayView.enterDualDisplayPreparingMode` 内调用了 `clearHover()`，放在其后确保 chrome 不会被重新显示
         selectionChromeView.hide()
         selectionBadgeView.hide(shrink: false)
         magnifierView.hide(shrink: false)
-        ignoresMouseEvents = false
-        overlayView.enterDualDisplayPreparingMode(badgeText: badgeText)
     }
 
-    /// 录屏进行中：事件完全穿透下层 App，仅保留外围录制边框
+    /// 录屏进行中：释放冻结底图纹理，事件完全穿透下层 App，仅保留外围录制边框
     func enterRecordingActiveMode(globalRect: CGRect, paused: Bool) {
+        frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
         selectionBadgeView.hide(shrink: false)
         magnifierView.hide(shrink: false)
         ignoresMouseEvents = true
+        acceptsMouseMovedEvents = false
         overlayView.enterRecordingActiveMode(globalRect: globalRect, paused: paused)
     }
 
@@ -1182,6 +1192,7 @@ final class OverlayWindow: NSWindow {
 
     func exitRecordingMode() {
         ignoresMouseEvents = false
+        acceptsMouseMovedEvents = true
         overlayView.exitRecordingMode()
     }
 
@@ -1658,6 +1669,7 @@ final class OverlayView: NSView {
         axHintBannerRect = nil
         axHintCloseRect = nil
         axHintHovered = false
+        updateTrackingAreas()
         needsDisplay = true
     }
 
@@ -1730,6 +1742,13 @@ final class OverlayView: NSView {
     }
 
     func enterRecordingPreparingMode(globalRect: CGRect) {
+        frozenSamplerTask?.cancel()
+        frozenSamplerTask = nil
+        frozenImage = nil
+        frozenSampler = nil
+        smartProbeTask?.cancel()
+        smartProbeTask = nil
+        smartProbeEpoch &+= 1
         textField?.removeFromSuperview()
         textField = nil
         pendingAnnotation = nil
@@ -1755,10 +1774,15 @@ final class OverlayView: NSView {
         recordingMode = .preparing
         isRecordingDrawingMode = false
         phase = .confirmed
+        updateTrackingAreas()
         needsDisplay = true
     }
 
     func enterDualDisplayPreparingMode(badgeText: String) {
+        frozenSamplerTask?.cancel()
+        frozenSamplerTask = nil
+        frozenImage = nil
+        frozenSampler = nil
         textField?.removeFromSuperview()
         textField = nil
         pendingAnnotation = nil
@@ -1778,10 +1802,18 @@ final class OverlayView: NSView {
         recordingMode = .preparing
         isRecordingDrawingMode = false
         phase = .confirmed
+        updateTrackingAreas()
         needsDisplay = true
     }
 
     func enterRecordingActiveMode(globalRect: CGRect, paused: Bool) {
+        frozenSamplerTask?.cancel()
+        frozenSamplerTask = nil
+        frozenImage = nil
+        frozenSampler = nil
+        smartProbeTask?.cancel()
+        smartProbeTask = nil
+        smartProbeEpoch &+= 1
         editGesture = .none
         hoverEdge = nil
         isDualDisplayFullScreenPreparing = false
@@ -1799,14 +1831,9 @@ final class OverlayView: NSView {
         recordingRectLocal = local
         isRecordingDrawingMode = false
         recordingMode = .active(paused: paused)
-        if recordingBorderView == nil {
-            let border = RecordingRegionBorderView(frame: bounds)
-            border.autoresizingMask = [.width, .height]
-            addSubview(border)
-            recordingBorderView = border
-        }
-        recordingBorderView?.update(rect: local)
-        updateRecordingBorderMode()
+        recordingBorderView?.removeFromSuperview()
+        recordingBorderView = nil
+        updateTrackingAreas()
         needsDisplay = true
     }
 
@@ -1849,6 +1876,7 @@ final class OverlayView: NSView {
         hoverEdge = nil
         recordingBorderView?.removeFromSuperview()
         recordingBorderView = nil
+        updateTrackingAreas()
         if usesGPUSelectionChrome {
             syncSelectionChromeAndScheduleMorphIfNeeded()
             syncMagnifier()
@@ -1987,7 +2015,11 @@ final class OverlayView: NSView {
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+            trackingAreaRef = nil
+        }
+        if case .active = recordingMode { return }
         let area = NSTrackingArea(
             rect: .zero,
             options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],

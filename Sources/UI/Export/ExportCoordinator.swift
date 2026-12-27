@@ -215,7 +215,8 @@ final class ExportCoordinator {
                     fileSizeBytes: result.fileSizeBytes,
                     frameCount: result.frameCount,
                     thumbnail: result.thumbnail,
-                    isTemporaryFile: false
+                    isTemporaryFile: false,
+                    isolatedMicAudioURL: result.isolatedMicAudioURL
                 )
                 Log.event(.recording, "recording.save.ok", ["format": result.format.rawValue])
                 self?.releaseFocus()

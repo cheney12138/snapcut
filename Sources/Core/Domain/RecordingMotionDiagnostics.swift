@@ -206,6 +206,9 @@ public struct RecordingMotionDiagnostics: Equatable, Codable, Sendable {
     public let activeSegments: [ActiveMotionSegment]
     public let hitches: [MotionHitchEvent]
     public let samples: [VideoMotionFrameSample]
+    public let motionDensityGrid: [Double]?
+    public let suggestedCropROI: NormalizedCropROI?
+    public let suggestedCropReason: String?
 
     public init(
         schemaVersion: Int = 1,
@@ -220,7 +223,10 @@ public struct RecordingMotionDiagnostics: Equatable, Codable, Sendable {
         recommendedAutoCropROI: NormalizedCropROI?,
         activeSegments: [ActiveMotionSegment],
         hitches: [MotionHitchEvent],
-        samples: [VideoMotionFrameSample]
+        samples: [VideoMotionFrameSample],
+        motionDensityGrid: [Double]? = nil,
+        suggestedCropROI: NormalizedCropROI? = nil,
+        suggestedCropReason: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.durationSeconds = durationSeconds
@@ -235,6 +241,9 @@ public struct RecordingMotionDiagnostics: Equatable, Codable, Sendable {
         self.activeSegments = activeSegments
         self.hitches = hitches
         self.samples = samples
+        self.motionDensityGrid = motionDensityGrid
+        self.suggestedCropROI = suggestedCropROI
+        self.suggestedCropReason = suggestedCropReason
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -251,6 +260,9 @@ public struct RecordingMotionDiagnostics: Equatable, Codable, Sendable {
         case activeSegments
         case hitches
         case samples
+        case motionDensityGrid
+        case suggestedCropROI
+        case suggestedCropReason
     }
 
     public init(from decoder: Decoder) throws {
@@ -268,6 +280,9 @@ public struct RecordingMotionDiagnostics: Equatable, Codable, Sendable {
         activeSegments = (try? container.decodeIfPresent([ActiveMotionSegment].self, forKey: .activeSegments)) ?? []
         hitches = (try? container.decodeIfPresent([MotionHitchEvent].self, forKey: .hitches)) ?? []
         samples = (try? container.decodeIfPresent([VideoMotionFrameSample].self, forKey: .samples)) ?? []
+        motionDensityGrid = try? container.decodeIfPresent([Double].self, forKey: .motionDensityGrid)
+        suggestedCropROI = try? container.decodeIfPresent(NormalizedCropROI.self, forKey: .suggestedCropROI)
+        suggestedCropReason = try? container.decodeIfPresent(String.self, forKey: .suggestedCropReason)
     }
 
     /// 转换为 `StoryboardPlanner` 可直接消费的差分样本（兼顾小范围高对比动效）
@@ -290,19 +305,25 @@ public enum RecordingMotionAnalyzer {
     private static let maxAutoCropArea: Double = 0.65
     private static let minAutoCropPixelEdge: CGFloat = 120
 
+    private static let densityGridSize = 16
+    private static let densityGridCellCount = 256
+
     public static func analyze(
         samples: [VideoMotionFrameSample],
         durationSeconds: TimeInterval,
         pixelWidth: Int,
         pixelHeight: Int,
         nominalFPS: Double,
-        actualFrameCount: Int
+        actualFrameCount: Int,
+        motionDensityGrid: [Double]? = nil,
+        events: [RecordingTelemetryEvent] = []
     ) -> RecordingMotionDiagnostics {
         let safeDuration = durationSeconds.isFinite ? max(0, durationSeconds) : 0
         let safeWidth = max(1, pixelWidth)
         let safeHeight = max(1, pixelHeight)
         let safeNominalFPS = (nominalFPS.isFinite && nominalFPS > 0) ? nominalFPS : 30.0
         let safeFrameCount = max(0, actualFrameCount)
+        let sanitizedGrid = sanitizedDensityGrid(motionDensityGrid)
 
         let sortedSamples = samples
             .filter {
@@ -312,6 +333,16 @@ public enum RecordingMotionAnalyzer {
             .sorted { $0.timestamp < $1.timestamp }
 
         guard !sortedSamples.isEmpty else {
+            let analysisEnd = max(safeDuration, events.map(\.timestamp).filter(\.isFinite).max() ?? 0)
+            let suggestion = computeFocusedSuggestion(
+                samples: [],
+                motionDensityGrid: sanitizedGrid,
+                isFullWindow: true,
+                events: events,
+                pixelWidth: safeWidth,
+                pixelHeight: safeHeight,
+                range: VideoTrimRange(start: 0, end: analysisEnd, totalDuration: analysisEnd)
+            )
             return RecordingMotionDiagnostics(
                 durationSeconds: safeDuration,
                 pixelWidth: safeWidth,
@@ -324,7 +355,10 @@ public enum RecordingMotionAnalyzer {
                 recommendedAutoCropROI: nil,
                 activeSegments: [],
                 hitches: [],
-                samples: []
+                samples: [],
+                motionDensityGrid: sanitizedGrid,
+                suggestedCropROI: suggestion?.roi,
+                suggestedCropReason: suggestion?.reason
             )
         }
 
@@ -404,6 +438,32 @@ public enum RecordingMotionAnalyzer {
             pixelHeight: safeHeight
         )
 
+        let suggestedCropROI: NormalizedCropROI?
+        let suggestedCropReason: String?
+        if let strict = recommendedAutoCropROI {
+            suggestedCropROI = strict
+            suggestedCropReason = "active_bbox"
+        } else {
+            let maxSampleTs = sortedSamples.last?.timestamp ?? 0
+            let maxEventTs = events.map { ev -> TimeInterval in
+                guard ev.timestamp.isFinite else { return 0 }
+                let dur = (ev.durationSeconds?.isFinite == true) ? max(0, ev.durationSeconds!) : 0
+                return ev.kind == .drag ? ev.timestamp + dur : ev.timestamp
+            }.max() ?? 0
+            let analysisEnd = max(safeDuration, maxSampleTs, maxEventTs)
+            let suggestion = computeFocusedSuggestion(
+                samples: sortedSamples,
+                motionDensityGrid: sanitizedGrid,
+                isFullWindow: true,
+                events: events,
+                pixelWidth: safeWidth,
+                pixelHeight: safeHeight,
+                range: VideoTrimRange(start: 0, end: analysisEnd, totalDuration: analysisEnd)
+            )
+            suggestedCropROI = suggestion?.roi
+            suggestedCropReason = suggestion?.reason
+        }
+
         return RecordingMotionDiagnostics(
             durationSeconds: safeDuration,
             pixelWidth: safeWidth,
@@ -416,7 +476,10 @@ public enum RecordingMotionAnalyzer {
             recommendedAutoCropROI: recommendedAutoCropROI,
             activeSegments: segments,
             hitches: hitches,
-            samples: sortedSamples
+            samples: sortedSamples,
+            motionDensityGrid: sanitizedGrid,
+            suggestedCropROI: suggestedCropROI,
+            suggestedCropReason: suggestedCropReason
         )
     }
 
@@ -451,6 +514,35 @@ public enum RecordingMotionAnalyzer {
         return diagnostics.recommendedAutoCropROI
     }
 
+    /// 聚焦推荐裁剪：先走严格 `recommendedCropROI`，超过 65% 时基于密度核心聚类与点击/拖拽交互聚类兜底
+    public static func suggestFocusedCropROI(
+        in diagnostics: RecordingMotionDiagnostics,
+        range: VideoTrimRange,
+        events: [RecordingTelemetryEvent] = []
+    ) -> (roi: NormalizedCropROI, reason: String)? {
+        if let strict = recommendedCropROI(in: diagnostics, range: range) {
+            return (strict, "active_bbox")
+        }
+
+        let safeStart = max(0, range.start)
+        let safeEnd = max(safeStart, range.end)
+        let isFullWindow = safeStart <= 0.05 && safeEnd >= max(0, diagnostics.durationSeconds - 0.05)
+
+        return computeFocusedSuggestion(
+            samples: diagnostics.samples,
+            motionDensityGrid: sanitizedDensityGrid(diagnostics.motionDensityGrid),
+            isFullWindow: isFullWindow,
+            events: events,
+            pixelWidth: diagnostics.pixelWidth,
+            pixelHeight: diagnostics.pixelHeight,
+            range: VideoTrimRange(
+                start: safeStart,
+                end: safeEnd,
+                totalDuration: max(diagnostics.durationSeconds, safeEnd)
+            )
+        )
+    }
+
     /// 诚实保守基线：直接按 1fps 抽原始帧喂给 LLM（保守上限 12 帧、至少 2 帧）的总视觉 Token
     public static func baselineVisionTokens(
         durationSeconds: TimeInterval,
@@ -473,7 +565,8 @@ public enum RecordingMotionAnalyzer {
         sourceApp: String?,
         captureID: String?,
         includeFrameTable: Bool = false,
-        maxTableRows: Int = 60
+        maxTableRows: Int = 60,
+        transcript: RecordingTranscriptFile? = nil
     ) -> String {
         let safeStart = max(0, range.start)
         let safeEnd = max(safeStart, range.end)
@@ -494,6 +587,29 @@ public enum RecordingMotionAnalyzer {
         ]
 
         // Active BBox 与静态背景占比
+        let windowRange = VideoTrimRange(
+            start: safeStart,
+            end: safeEnd,
+            totalDuration: max(diagnostics.durationSeconds, safeEnd)
+        )
+        let rawWindowEvents = events.filter { ev in
+            guard ev.timestamp.isFinite else { return false }
+            let dur = (ev.durationSeconds?.isFinite == true) ? max(0, ev.durationSeconds!) : 0
+            let evEnd = ev.kind == .drag ? ev.timestamp + dur : ev.timestamp
+            return evEnd >= safeStart && ev.timestamp <= safeEnd
+        }
+        let windowEvents = RecordingTelemetryNormalizer.normalize(rawWindowEvents)
+
+        let isFullWindow = safeStart <= 0.05 && safeEnd >= max(0, diagnostics.durationSeconds - 0.05)
+        let windowFocusedSuggestion: (roi: NormalizedCropROI, reason: String)?
+        if let computed = suggestFocusedCropROI(in: diagnostics, range: windowRange, events: windowEvents) {
+            windowFocusedSuggestion = computed
+        } else if isFullWindow, let saved = diagnostics.suggestedCropROI, let savedReason = diagnostics.suggestedCropReason {
+            windowFocusedSuggestion = (saved, savedReason)
+        } else {
+            windowFocusedSuggestion = nil
+        }
+
         if let bbox = diagnostics.activeBBox {
             let areaPct = Int((bbox.area * 100.0).rounded())
             let cropHint = diagnostics.recommendedAutoCropROI != nil
@@ -508,24 +624,35 @@ public enum RecordingMotionAnalyzer {
             lines.append("有效变化区: 无显著画面变化 (静态背景 \(diagnostics.staticBackgroundPercent)%)")
         }
 
-        // 活跃区间列表（限 3 行以控总行数 <= 20）
+        if diagnostics.recommendedAutoCropROI == nil,
+           let suggestion = windowFocusedSuggestion,
+           suggestion.reason != "active_bbox" {
+            let areaPct = Int((suggestion.roi.area * 100.0).rounded())
+            lines.append(String(
+                format: "推荐聚焦裁剪 (suggested_crop_roi): x=%.2f y=%.2f w=%.2f h=%.2f (面积 %d%% · 来源: %@ · 可直接传 auto_crop=true 或 crop_roi)",
+                suggestion.roi.x, suggestion.roi.y, suggestion.roi.width, suggestion.roi.height,
+                areaPct, suggestion.reason
+            ))
+        }
+
+        // 活跃区间列表（放宽至 12 段）
         let windowSegments = diagnostics.activeSegments.filter {
             $0.end >= safeStart && $0.start <= safeEnd
         }
         if windowSegments.isEmpty {
             lines.append("活跃区间: 窗口内无显著运动段")
         } else {
-            let headSegs = windowSegments.prefix(3).map { seg in
+            let headSegs = windowSegments.prefix(12).map { seg in
                 String(
                     format: "#%d[%.2f-%.2fs Δ%.1f%%]",
                     seg.index, seg.start, seg.end, seg.peakDeltaScore * 100.0
                 )
             }.joined(separator: ", ")
-            let extra = windowSegments.count > 3 ? " (+\(windowSegments.count - 3)段)" : ""
+            let extra = windowSegments.count > 12 ? " (+\(windowSegments.count - 12)段)" : ""
             lines.append("活跃区间(\(windowSegments.count)): \(headSegs)\(extra)")
         }
 
-        // ⚠️ 中途冻结告警（限 4 行）
+        // ⚠️ 中途冻结告警（放宽至 10 处）
         let windowHitches = diagnostics.hitches.filter {
             $0.end >= safeStart && $0.start <= safeEnd
         }
@@ -533,45 +660,90 @@ public enum RecordingMotionAnalyzer {
             lines.append("⚠️ 卡顿告警: 0 处（无中途冻结）")
         } else {
             lines.append("⚠️ 卡顿告警: 检出 \(windowHitches.count) 处中途冻结")
-            for hitch in windowHitches.prefix(3) {
+            for hitch in windowHitches.prefix(10) {
                 lines.append(String(
                     format: "  - ⚠️ 段#%d %.2fs..%.2fs | stall=%dms | %@ (%d帧)",
                     hitch.segmentIndex, hitch.start, hitch.end,
                     hitch.stallMs, hitch.kind.rawValue, hitch.frameCount
                 ))
             }
-            if windowHitches.count > 3 {
-                lines.append("  - 其余 \(windowHitches.count - 3) 处卡顿已省略，可缩小 start_sec/end_sec 排查")
+            if windowHitches.count > 10 {
+                lines.append("  - 其余 \(windowHitches.count - 10) 处卡顿已省略，可缩小 start_sec/end_sec 排查")
             }
         }
 
-        // 交互点击/快捷键事件时间轴（限 4 行）
-        let windowEvents = events
-            .filter { $0.timestamp.isFinite && $0.timestamp >= safeStart && $0.timestamp <= safeEnd }
-            .sorted { $0.timestamp < $1.timestamp }
+        // 交互点击/双击/拖拽/快捷键事件时间轴（放宽至 36 条，每行 3 条用 | 分隔）
         if windowEvents.isEmpty {
             lines.append("交互事件: 无点击/快捷键记录")
         } else {
-            let formattedEvents = windowEvents.prefix(4).map { ev -> String in
+            let maxDisplayedEvents = 36
+            let displayed = windowEvents.prefix(maxDisplayedEvents).map { ev -> String in
                 let t = String(format: "%.2fs", ev.timestamp)
                 switch ev.kind {
                 case .leftClick:
-                    if let nx = ev.normalizedX, let ny = ev.normalizedY {
-                        return String(format: "%@ 左键(%.2f,%.2f)", t, nx, ny)
+                    if let pt = ev.startNormalizedPoint {
+                        return String(format: "%@ click(%.2f,%.2f)", t, pt.x, pt.y)
                     }
-                    return "\(t) 左键"
+                    return "\(t) click"
                 case .rightClick:
-                    if let nx = ev.normalizedX, let ny = ev.normalizedY {
-                        return String(format: "%@ 右键(%.2f,%.2f)", t, nx, ny)
+                    if let pt = ev.startNormalizedPoint {
+                        return String(format: "%@ right_click(%.2f,%.2f)", t, pt.x, pt.y)
                     }
-                    return "\(t) 右键"
+                    return "\(t) right_click"
+                case .doubleClick:
+                    if let pt = ev.startNormalizedPoint {
+                        return String(format: "%@ double_click(%.2f,%.2f)", t, pt.x, pt.y)
+                    }
+                    return "\(t) double_click"
+                case .drag:
+                    let durMs: Int?
+                    if let dur = ev.durationSeconds, dur.isFinite, dur >= 0 {
+                        durMs = Int((dur * 1000.0).rounded())
+                    } else {
+                        durMs = nil
+                    }
+                    if let startPt = ev.startNormalizedPoint, let endPt = ev.endNormalizedPoint {
+                        if let durMs {
+                            return String(
+                                format: "%@ drag(%.2f,%.2f->%.2f,%.2f, %dms)",
+                                t, startPt.x, startPt.y, endPt.x, endPt.y, durMs
+                            )
+                        }
+                        return String(format: "%@ drag(%.2f,%.2f->%.2f,%.2f)", t, startPt.x, startPt.y, endPt.x, endPt.y)
+                    } else if let startPt = ev.startNormalizedPoint {
+                        if let durMs {
+                            return String(format: "%@ drag(%.2f,%.2f, %dms)", t, startPt.x, startPt.y, durMs)
+                        }
+                        return String(format: "%@ drag(%.2f,%.2f)", t, startPt.x, startPt.y)
+                    }
+                    if let durMs {
+                        return "\(t) drag(\(durMs)ms)"
+                    }
+                    return "\(t) drag"
                 case .shortcut:
                     let key = ev.keyLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     return key.isEmpty ? "\(t) 快捷键" : "\(t) \(key)"
                 }
-            }.joined(separator: " · ")
-            let extraEv = windowEvents.count > 4 ? " (+\(windowEvents.count - 4)条)" : ""
-            lines.append("交互事件(\(windowEvents.count)): \(formattedEvents)\(extraEv)")
+            }
+            let extraEv = windowEvents.count > maxDisplayedEvents ? " (+\(windowEvents.count - maxDisplayedEvents)条)" : ""
+            if displayed.count <= 3 {
+                lines.append("交互事件(\(windowEvents.count)): \(displayed.joined(separator: " | "))\(extraEv)")
+            } else {
+                lines.append("交互事件(\(windowEvents.count)):\(extraEv)")
+                var cursor = 0
+                while cursor < displayed.count {
+                    let endIdx = min(displayed.count, cursor + 3)
+                    lines.append("  " + displayed[cursor..<endIdx].joined(separator: " | "))
+                    cursor = endIdx
+                }
+            }
+        }
+
+        if let speechSection = RecordingTranscriptFormatter.renderMCPSection(
+            transcript: transcript,
+            range: windowRange
+        ) {
+            lines.append(speechSection)
         }
 
         // 下一步钻取建议
@@ -588,14 +760,26 @@ public enum RecordingMotionAnalyzer {
             drillStart = safeStart
             drillEnd = safeEnd
         }
-        let windowCrop = recommendedCropROI(
-            in: diagnostics,
-            range: VideoTrimRange(start: drillStart, end: drillEnd, totalDuration: max(diagnostics.durationSeconds, drillEnd))
+        let drillRange = VideoTrimRange(
+            start: drillStart,
+            end: drillEnd,
+            totalDuration: max(diagnostics.durationSeconds, drillEnd)
         )
-        let cropArg = windowCrop != nil ? ", auto_crop=true" : ""
+        let drillSuggestion = suggestFocusedCropROI(in: diagnostics, range: drillRange, events: events)
+            ?? windowFocusedSuggestion
+        let cropArg = drillSuggestion != nil ? ", auto_crop=true" : ""
+        let roiHint: String
+        if let drillSuggestion, drillSuggestion.reason != "active_bbox" {
+            roiHint = String(
+                format: "  // 或 crop_roi={\"x\":%.2f,\"y\":%.2f,\"w\":%.2f,\"h\":%.2f}",
+                drillSuggestion.roi.x, drillSuggestion.roi.y, drillSuggestion.roi.width, drillSuggestion.roi.height
+            )
+        } else {
+            roiHint = ""
+        }
         lines.append(String(
-            format: "下一步建议: get_recording_storyboard(id=\"%@\", start_sec=%.2f, end_sec=%.2f, sampling_mode=\"dense\", max_frames=12%@)",
-            idArg, drillStart, drillEnd, cropArg
+            format: "下一步建议: get_recording_storyboard(id=\"%@\", start_sec=%.2f, end_sec=%.2f, sampling_mode=\"dense\", max_frames=12%@)%@",
+            idArg, drillStart, drillEnd, cropArg, roiHint
         ))
 
         if includeFrameTable {
@@ -623,6 +807,321 @@ public enum RecordingMotionAnalyzer {
     }
 
     // MARK: - Private Helpers
+
+    private static func sanitizedDensityGrid(_ raw: [Double]?) -> [Double]? {
+        guard let raw, raw.count == densityGridCellCount else { return nil }
+        return raw.map { ($0.isFinite && $0 > 0) ? $0 : 0.0 }
+    }
+
+    private static func computeFocusedSuggestion(
+        samples: [VideoMotionFrameSample],
+        motionDensityGrid: [Double]?,
+        isFullWindow: Bool,
+        events: [RecordingTelemetryEvent],
+        pixelWidth: Int,
+        pixelHeight: Int,
+        range: VideoTrimRange
+    ) -> (roi: NormalizedCropROI, reason: String)? {
+        let densityROI = computeDensityClusterROI(
+            samples: samples,
+            motionDensityGrid: motionDensityGrid,
+            isFullWindow: isFullWindow,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            range: range
+        )
+        let interactionROI = computeInteractionClusterROI(
+            events: events,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            range: range
+        )
+
+        switch (densityROI, interactionROI) {
+        case (.some(let dROI), .some(let iROI)):
+            if let merged = NormalizedCropROI.union(dROI, iROI),
+               let validMerged = validatedAutoCropROI(merged, pixelWidth: pixelWidth, pixelHeight: pixelHeight) {
+                return (validMerged, "motion_density_cluster")
+            }
+            return (dROI, "motion_density_cluster")
+        case (.some(let dROI), .none):
+            return (dROI, "motion_density_cluster")
+        case (.none, .some(let iROI)):
+            return (iROI, "interaction_cluster")
+        case (.none, .none):
+            return nil
+        }
+    }
+
+    private static func computeDensityClusterROI(
+        samples: [VideoMotionFrameSample],
+        motionDensityGrid: [Double]?,
+        isFullWindow: Bool,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        range: VideoTrimRange
+    ) -> NormalizedCropROI? {
+        let g = densityGridSize
+        var grid: [Double]
+        if isFullWindow, let precomputed = motionDensityGrid, precomputed.count == densityGridCellCount {
+            grid = precomputed
+        } else {
+            grid = Array(repeating: 0.0, count: densityGridCellCount)
+            let start = max(0, range.start)
+            let end = max(start, range.end)
+            for sample in samples {
+                guard sample.timestamp >= start, sample.timestamp <= end,
+                      sample.isMotionActive,
+                      let box = sample.changedBBox else {
+                    continue
+                }
+                let weight = max(sample.changedRatio, sample.madScore)
+                guard weight.isFinite, weight > 0 else { continue }
+
+                let colStart = max(0, min(g - 1, Int(floor(box.x * Double(g)))))
+                let colEnd = max(colStart, min(g - 1, Int(floor((box.x + box.width - 1e-9) * Double(g)))))
+                let rowStart = max(0, min(g - 1, Int(floor(box.y * Double(g)))))
+                let rowEnd = max(rowStart, min(g - 1, Int(floor((box.y + box.height - 1e-9) * Double(g)))))
+                let cellCount = Double((colEnd - colStart + 1) * (rowEnd - rowStart + 1))
+                let share = weight / max(1.0, cellCount)
+                for row in rowStart...rowEnd {
+                    let rowOffset = row * g
+                    for col in colStart...colEnd {
+                        grid[rowOffset + col] += share
+                    }
+                }
+            }
+        }
+
+        var maxDensity = 0.0
+        var peakIndex = 0
+        var totalEnergy = 0.0
+        for idx in grid.indices {
+            let val = grid[idx]
+            if val > 0 {
+                totalEnergy += val
+                if val > maxDensity {
+                    maxDensity = val
+                    peakIndex = idx
+                }
+            }
+        }
+        guard maxDensity > 0, totalEnergy > 0 else { return nil }
+
+        let rankedCells = grid.indices
+            .filter { grid[$0] > 0 }
+            .sorted { lhs, rhs in
+                if grid[lhs] != grid[rhs] {
+                    return grid[lhs] > grid[rhs]
+                }
+                return lhs < rhs
+            }
+
+        func bboxForCells(_ cells: [Int]) -> NormalizedCropROI? {
+            guard !cells.isEmpty else { return nil }
+            var minCol = g
+            var maxCol = -1
+            var minRow = g
+            var maxRow = -1
+            for idx in cells {
+                let row = idx / g
+                let col = idx % g
+                if col < minCol { minCol = col }
+                if col > maxCol { maxCol = col }
+                if row < minRow { minRow = row }
+                if row > maxRow { maxRow = row }
+            }
+            guard maxCol >= minCol, maxRow >= minRow else { return nil }
+            let inv = 1.0 / Double(g)
+            return NormalizedCropROI(
+                x: Double(minCol) * inv,
+                y: Double(minRow) * inv,
+                width: Double(maxCol - minCol + 1) * inv,
+                height: Double(maxRow - minRow + 1) * inv
+            )
+        }
+
+        func topEnergyCells(fraction: Double) -> [Int] {
+            let target = totalEnergy * fraction
+            var acc = 0.0
+            var chosen: [Int] = []
+            var cutoffDensity: Double?
+            for idx in rankedCells {
+                let d = grid[idx]
+                if let cutoff = cutoffDensity {
+                    if d >= cutoff - 1e-12 {
+                        chosen.append(idx)
+                        continue
+                    }
+                    break
+                }
+                chosen.append(idx)
+                acc += d
+                if acc >= target {
+                    cutoffDensity = d
+                }
+            }
+            return chosen
+        }
+
+        // 集中度守卫 1：若 >= maxDensity * 0.50 的高密度格本身已覆盖 > 65% 画面，视为全屏均匀变化
+        let highDensityCells = rankedCells.filter { grid[$0] >= maxDensity * 0.50 }
+        if let highBBox = bboxForCells(highDensityCells), highBBox.area > maxAutoCropArea {
+            return nil
+        }
+
+        // 集中度守卫 2：若覆盖 60% 能量的无填充外接框面积仍 > 0.65，视为真正全屏均匀变化
+        if let core60 = bboxForCells(topEnergyCells(fraction: 0.60)), core60.area > maxAutoCropArea {
+            return nil
+        }
+
+        // 优先尝试覆盖 70% 总能量的外接框（绝对 pad 0.08）
+        if let raw70 = bboxForCells(topEnergyCells(fraction: 0.70)),
+           let valid70 = validatedAutoCropROI(
+               expandClamped(raw70, by: 0.08),
+               pixelWidth: pixelWidth,
+               pixelHeight: pixelHeight
+           ) {
+            return valid70
+        }
+
+        // 收紧到围绕峰值格的 4-邻域连通核心（>= maxDensity * 0.35）
+        let threshold = maxDensity * 0.35
+        var visited = Set<Int>([peakIndex])
+        var queue: [Int] = [peakIndex]
+        var cursor = 0
+        while cursor < queue.count {
+            let cur = queue[cursor]
+            cursor += 1
+            let row = cur / g
+            let col = cur % g
+            let neighbors = [
+                row > 0 ? cur - g : -1,
+                row + 1 < g ? cur + g : -1,
+                col > 0 ? cur - 1 : -1,
+                col + 1 < g ? cur + 1 : -1,
+            ]
+            for nb in neighbors where nb >= 0 && grid[nb] >= threshold && !visited.contains(nb) {
+                visited.insert(nb)
+                queue.append(nb)
+            }
+        }
+        if let rawCore = bboxForCells(queue),
+           let validCore = validatedAutoCropROI(
+               expandClamped(rawCore, by: 0.08),
+               pixelWidth: pixelWidth,
+               pixelHeight: pixelHeight
+           ) {
+            return validCore
+        }
+
+        // 再尝试覆盖 55% 总能量的外接框（绝对 pad 0.08）
+        if let raw55 = bboxForCells(topEnergyCells(fraction: 0.55)),
+           let valid55 = validatedAutoCropROI(
+               expandClamped(raw55, by: 0.08),
+               pixelWidth: pixelWidth,
+               pixelHeight: pixelHeight
+           ) {
+            return valid55
+        }
+
+        return nil
+    }
+
+    private static func computeInteractionClusterROI(
+        events: [RecordingTelemetryEvent],
+        pixelWidth: Int,
+        pixelHeight: Int,
+        range: VideoTrimRange
+    ) -> NormalizedCropROI? {
+        let start = max(0, range.start)
+        let end = max(start, range.end)
+        let rawWindow = events.filter { ev in
+            guard ev.timestamp.isFinite else { return false }
+            let dur = (ev.durationSeconds?.isFinite == true) ? max(0, ev.durationSeconds!) : 0
+            let evEnd = ev.kind == .drag ? ev.timestamp + dur : ev.timestamp
+            return evEnd >= start && ev.timestamp <= end
+        }
+        let normalized = RecordingTelemetryNormalizer.normalize(rawWindow)
+
+        var points: [CGPoint] = []
+        var hasDragWithPoint = false
+        for ev in normalized {
+            switch ev.kind {
+            case .leftClick, .rightClick, .doubleClick:
+                if let pt = ev.startNormalizedPoint {
+                    points.append(pt)
+                }
+            case .drag:
+                let startPt = ev.startNormalizedPoint
+                let endPt = ev.endNormalizedPoint
+                if let startPt {
+                    points.append(startPt)
+                    hasDragWithPoint = true
+                }
+                if let endPt {
+                    points.append(endPt)
+                    hasDragWithPoint = true
+                }
+            case .shortcut:
+                break
+            }
+        }
+
+        guard points.count >= 2 || hasDragWithPoint else { return nil }
+
+        let sortedXs = points.map { Double($0.x) }.sorted()
+        let sortedYs = points.map { Double($0.y) }.sorted()
+        let medX = median(ofSorted: sortedXs)
+        let medY = median(ofSorted: sortedYs)
+
+        let byDistance = points.sorted { lhs, rhs in
+            let dl = hypot(Double(lhs.x) - medX, Double(lhs.y) - medY)
+            let dr = hypot(Double(rhs.x) - medX, Double(rhs.y) - medY)
+            return dl < dr
+        }
+        let coreCount = min(points.count, max(2, Int(ceil(Double(points.count) * 0.75))))
+        let corePoints = byDistance.prefix(coreCount)
+
+        guard let minX = corePoints.map({ Double($0.x) }).min(),
+              let maxX = corePoints.map({ Double($0.x) }).max(),
+              let minY = corePoints.map({ Double($0.y) }).min(),
+              let maxY = corePoints.map({ Double($0.y) }).max() else {
+            return nil
+        }
+
+        let pad = 0.10
+        let minEdge = 0.24
+
+        var x0 = max(0.0, minX - pad)
+        var x1 = min(1.0, maxX + pad)
+        var y0 = max(0.0, minY - pad)
+        var y1 = min(1.0, maxY + pad)
+
+        if x1 - x0 < minEdge {
+            let center = (x0 + x1) * 0.5
+            x0 = max(0.0, min(1.0 - minEdge, center - minEdge * 0.5))
+            x1 = min(1.0, x0 + minEdge)
+        }
+        if y1 - y0 < minEdge {
+            let center = (y0 + y1) * 0.5
+            y0 = max(0.0, min(1.0 - minEdge, center - minEdge * 0.5))
+            y1 = min(1.0, y0 + minEdge)
+        }
+
+        guard let roi = NormalizedCropROI(x: x0, y: y0, width: x1 - x0, height: y1 - y0) else {
+            return nil
+        }
+        return validatedAutoCropROI(roi, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+    }
+
+    private static func expandClamped(_ roi: NormalizedCropROI, by pad: Double) -> NormalizedCropROI {
+        let minX = max(0.0, roi.x - pad)
+        let minY = max(0.0, roi.y - pad)
+        let maxX = min(1.0, roi.x + roi.width + pad)
+        let maxY = min(1.0, roi.y + roi.height + pad)
+        return NormalizedCropROI(x: minX, y: minY, width: maxX - minX, height: maxY - minY) ?? roi
+    }
 
     private static func validatedAutoCropROI(
         _ roi: NormalizedCropROI?,
