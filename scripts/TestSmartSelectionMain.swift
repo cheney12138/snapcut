@@ -44,6 +44,7 @@ struct TestSmartSelectionMain {
             try test20OffsetAXTableYieldsToPixelGrid()
             try test21BarcodeSurvivesGrayImageAndBeatsContainer()
             try test22AXVisualMediaSurvivesGrayImageWhileGhostDivFiltered()
+            try test23BarcodePayloadPropagationAndMerge()
             print("[TestSmartSelection] ALL PASS ✅")
         } catch {
             print("[TestSmartSelection] FAILED ❌: \(error)")
@@ -1434,6 +1435,90 @@ struct TestSmartSelectionMain {
         try expectTrue(stack.candidates[stack.defaultIndex].isVisualMedia, "保留 isVisualMedia 标记")
         try expectEqual(stack.candidates[stack.defaultIndex].rectGlobal, qrImageRect, "选中矩形为 AXImage")
         try expectTrue(!stack.candidates.contains { $0.kind == .container && $0.rectGlobal == ghostDivRect }, "纯白幽灵 <div> 仍被灰图验真过滤")
+    }
+
+    // MARK: - 场景 R：DetectedSmartBarcode 载荷透传、空白裁剪、近重复合并不丢载荷与 barcodeRects 向后兼容
+
+    static func test23BarcodePayloadPropagationAndMerge() throws {
+        print("[TestSmartSelection] 场景R: DetectedSmartBarcode 载荷透传、裁剪、合并保载荷与旧接口兼容")
+
+        let qrRect = CGRect(x: 600, y: 340, width: 200, height: 200)
+        let hoverPoint = CGPoint(x: 700, y: 440)
+
+        // 1. 空白裁剪：前后空格/换行应被 trim；纯空白应归一为 nil
+        let trimmed = DetectedSmartBarcode(rectGlobal: qrRect, payload: "  https://example.com/qr \n")
+        try expectEqual(trimmed.payload, "https://example.com/qr", "payload 前后空白应被裁剪")
+        let emptyPayload = DetectedSmartBarcode(rectGlobal: qrRect, payload: "   \n\t ")
+        try expectEqual(emptyPayload.payload, nil, "纯空白 payload 应归一为 nil")
+
+        // 2. 默认命中候选携带 barcodePayload
+        let stack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: hoverPoint,
+            screenFrame: screen,
+            textLines: [CGRect(x: 640, y: 430, width: 120, height: 20)],
+            visualRects: [],
+            detectedBarcodes: [trimmed],
+            axCandidates: [
+                SmartSelectionCandidate(rectGlobal: CGRect(x: 520, y: 260, width: 360, height: 360), kind: .container),
+            ],
+            windowCandidate: nil
+        )
+        let active = stack.candidates[stack.defaultIndex]
+        try expectTrue(active.isBarcode, "默认命中光学条码")
+        try expectEqual(active.barcodePayload, "https://example.com/qr", "默认命中携带解码载荷")
+
+        // 3. 与重叠 AX 元素 / visualRect / 旧 barcodeRects 并存时，合并后不丢 isBarcode 与 barcodePayload
+        let overlappingAX = SmartSelectionCandidate(
+            rectGlobal: CGRect(x: 601, y: 341, width: 198, height: 198),
+            kind: .element,
+            isVisualMedia: true,
+            isBarcode: false
+        )
+        let overlappingVisual = CGRect(x: 599, y: 339, width: 202, height: 202)
+        let mergedStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: hoverPoint,
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [overlappingVisual],
+            barcodeRects: [CGRect(x: 600, y: 340, width: 200, height: 200)],
+            detectedBarcodes: [trimmed],
+            axCandidates: [overlappingAX],
+            windowCandidate: nil
+        )
+        let barcodeMatches = mergedStack.candidates.filter { $0.isBarcode }
+        try expectEqual(barcodeMatches.count, 1, "近重复合并后仅保留 1 条条码候选")
+        try expectEqual(barcodeMatches[0].barcodePayload, "https://example.com/qr", "重叠 AX/visualRect/旧 barcodeRects 时仍保留 payload")
+        try expectEqual(mergedStack.candidates[mergedStack.defaultIndex].barcodePayload, "https://example.com/qr", "默认候选仍携带 payload")
+
+        // 4. 仅传旧 barcodeRects（未传 detectedBarcodes）仍向后兼容，barcodePayload 为 nil
+        let legacyStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: hoverPoint,
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            barcodeRects: [qrRect],
+            axCandidates: [],
+            windowCandidate: nil
+        )
+        try expectEqual(legacyStack.candidates.count, 1, "旧 barcodeRects 兼容保留 1 条候选")
+        try expectTrue(legacyStack.candidates[0].isBarcode, "旧 barcodeRects 仍标记 isBarcode")
+        try expectEqual(legacyStack.candidates[0].barcodePayload, nil, "旧 barcodeRects 的 barcodePayload 为 nil")
+
+        // 5. 同时传无重叠的 detectedBarcodes 与旧 barcodeRects 时各自保留
+        let secondQR = CGRect(x: 100, y: 100, width: 120, height: 120)
+        let dualStack = SmartCandidateResolver.buildStack(
+            atGlobalPoint: CGPoint(x: 160, y: 160),
+            screenFrame: screen,
+            textLines: [],
+            visualRects: [],
+            barcodeRects: [secondQR],
+            detectedBarcodes: [trimmed],
+            axCandidates: [],
+            windowCandidate: nil
+        )
+        try expectEqual(dualStack.candidates.count, 1, "未覆盖的旧 barcodeRect 仍正常输出")
+        try expectTrue(dualStack.candidates[0].isBarcode, "未覆盖的旧 barcodeRect 标记 isBarcode")
+        try expectEqual(dualStack.candidates[0].barcodePayload, nil, "未覆盖的旧 barcodeRect payload 为 nil")
     }
 
     // MARK: - 断言工具

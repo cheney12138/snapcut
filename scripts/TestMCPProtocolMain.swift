@@ -164,7 +164,7 @@ struct TestMCPProtocolMain {
         try expectOptionalEqual(obj["protocolVersion"]?.stringValue, "2025-03-26", "negotiated protocolVersion")
         let serverInfo = try unwrap(obj["serverInfo"]?.objectValue, "serverInfo")
         try expectOptionalEqual(serverInfo["name"]?.stringValue, "snapcut-mcp", "serverInfo.name")
-        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.5", "serverInfo.version")
+        try expectOptionalEqual(serverInfo["version"]?.stringValue, "0.8.5.1", "serverInfo.version")
         try expectTrue(obj["capabilities"]?.objectValue?["tools"] != nil, "capabilities.tools 存在")
 
         let instructions = try unwrap(obj["instructions"]?.stringValue, "initialize.instructions")

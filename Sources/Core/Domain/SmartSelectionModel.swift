@@ -101,6 +101,18 @@ public struct DetectedVisualTable: Sendable, Equatable {
     }
 }
 
+/// 光学识别到的二维码 / 二维条码及其可选解码载荷（AppKit 全局坐标，Y 向上）
+public struct DetectedSmartBarcode: Sendable, Equatable {
+    public let rectGlobal: CGRect
+    public let payload: String?
+
+    public init(rectGlobal: CGRect, payload: String? = nil) {
+        self.rectGlobal = rectGlobal
+        let trimmed = payload?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.payload = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+}
+
 /// 一个候选框（全局 Y-up 坐标）
 public struct SmartSelectionCandidate: Sendable, Equatable {
     /// 全局坐标下的矩形（原点主屏左下，Y 向上）
@@ -116,6 +128,8 @@ public struct SmartSelectionCandidate: Sendable, Equatable {
     public let isVisualMedia: Bool
     /// 是否经光学条码/二维码验真
     public let isBarcode: Bool
+    /// 光学条码/二维码解码载荷（可选，仅当成功解码且非空白时有值）
+    public let barcodePayload: String?
 
     public init(
         rectGlobal: CGRect,
@@ -124,7 +138,8 @@ public struct SmartSelectionCandidate: Sendable, Equatable {
         ownerName: String = "",
         title: String = "",
         isVisualMedia: Bool = false,
-        isBarcode: Bool = false
+        isBarcode: Bool = false,
+        barcodePayload: String? = nil
     ) {
         self.rectGlobal = rectGlobal
         self.kind = kind
@@ -133,6 +148,7 @@ public struct SmartSelectionCandidate: Sendable, Equatable {
         self.title = title
         self.isVisualMedia = isVisualMedia
         self.isBarcode = isBarcode
+        self.barcodePayload = barcodePayload
     }
 }
 
@@ -213,7 +229,8 @@ public enum SmartCandidateResolver {
     ///   - screenFrame: 当前屏幕全局 frame
     ///   - textLines: Vision 文本行（全局坐标）
     ///   - visualRects: Vision 视觉矩形（全局坐标）
-    ///   - barcodeRects: Vision 光学二维码/二维条码矩形（全局坐标）
+    ///   - barcodeRects: Vision 光学二维码/二维条码矩形（全局坐标，向后兼容旧调用）
+    ///   - detectedBarcodes: Vision 光学二维码/二维条码及其可选解码载荷（全局坐标）
     ///   - visualTables: Vision 视觉表格结构（整表/行/列/单元格，全局坐标）；
     ///     AX 没给出表格内部粒度时用它补齐层级，默认空以向后兼容
     ///   - axCandidates: AX 探测到的元素（含 kind / windowID / ownerName / title）
@@ -225,6 +242,7 @@ public enum SmartCandidateResolver {
         textLines: [CGRect],
         visualRects: [CGRect],
         barcodeRects: [CGRect] = [],
+        detectedBarcodes: [DetectedSmartBarcode] = [],
         visualTables: [DetectedVisualTable] = [],
         axCandidates: [SmartSelectionCandidate],
         windowCandidate: SmartSelectionCandidate?,
@@ -329,7 +347,8 @@ public enum SmartCandidateResolver {
                     ownerName: candidate.ownerName,
                     title: candidate.title,
                     isVisualMedia: candidate.isVisualMedia,
-                    isBarcode: candidate.isBarcode
+                    isBarcode: candidate.isBarcode,
+                    barcodePayload: candidate.barcodePayload
                 )
             )
         }
@@ -337,9 +356,29 @@ public enum SmartCandidateResolver {
 
         // MARK: 3.5. 光学二维码 / 二维条码（不受 deepestAXArea 或 grayImage 抑制）
 
+        var emittedBarcodeRects: [CGRect] = []
+        for item in detectedBarcodes {
+            guard let clipped = validRect(item.rectGlobal, within: childBounds), containsPoint(clipped, point)
+            else { continue }
+            emittedBarcodeRects.append(clipped)
+            collected.append(
+                SmartSelectionCandidate(
+                    rectGlobal: clipped,
+                    kind: .element,
+                    isVisualMedia: true,
+                    isBarcode: true,
+                    barcodePayload: item.payload
+                )
+            )
+        }
         for rect in barcodeRects {
             guard let clipped = validRect(rect, within: childBounds), containsPoint(clipped, point)
             else { continue }
+            let alreadyCovered = emittedBarcodeRects.contains { existing in
+                maxEdgeDelta(existing, clipped) < dedupeEdgeDelta
+                    || intersectionOverUnion(existing, clipped) > dedupeIoU
+            }
+            guard !alreadyCovered else { continue }
             collected.append(
                 SmartSelectionCandidate(
                     rectGlobal: clipped,
@@ -720,7 +759,28 @@ public enum SmartCandidateResolver {
         _ rhs: SmartSelectionCandidate
     ) -> SmartSelectionCandidate {
         if lhs.isBarcode != rhs.isBarcode {
-            return lhs.isBarcode ? lhs : rhs
+            let barcode = lhs.isBarcode ? lhs : rhs
+            let other = lhs.isBarcode ? rhs : lhs
+            if barcode.barcodePayload == nil, let otherPayload = other.barcodePayload {
+                return SmartSelectionCandidate(
+                    rectGlobal: barcode.rectGlobal,
+                    kind: barcode.kind,
+                    windowID: barcode.windowID,
+                    ownerName: barcode.ownerName,
+                    title: barcode.title,
+                    isVisualMedia: barcode.isVisualMedia,
+                    isBarcode: true,
+                    barcodePayload: otherPayload
+                )
+            }
+            return barcode
+        }
+        if lhs.isBarcode && rhs.isBarcode {
+            let lhsHasPayload = lhs.barcodePayload != nil
+            let rhsHasPayload = rhs.barcodePayload != nil
+            if lhsHasPayload != rhsHasPayload {
+                return lhsHasPayload ? lhs : rhs
+            }
         }
         if lhs.isVisualMedia != rhs.isVisualMedia {
             let media = lhs.isVisualMedia ? lhs : rhs

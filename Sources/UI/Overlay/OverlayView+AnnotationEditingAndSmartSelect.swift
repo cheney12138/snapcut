@@ -527,6 +527,12 @@ extension OverlayView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        if let qrView = qrQuickActionView, qrView.isShowingCard {
+            let local = convert(event.locationInWindow, from: nil)
+            if qrView.isPointOverCard(local) {
+                return
+            }
+        }
         if hoveredLocalRect != nil || !smartStack.isEmpty || edgeFullScreenHover {
             clearHover()
         }
@@ -569,9 +575,9 @@ extension OverlayView {
         refreshSmartStackAfterVisionUpdate()
     }
 
-    /// 视觉探测回填：二维码 / 二维条码（光学验真）
-    func updateSmartVisionBarcodes(_ rects: [CGRect]) {
-        smartBarcodes = rects
+    /// 视觉探测回填：二维码 / 二维条码（光学验真 + 可选解码载荷）
+    func updateSmartVisionBarcodes(_ barcodes: [DetectedSmartBarcode]) {
+        smartBarcodes = barcodes
         refreshSmartStackAfterVisionUpdate()
     }
 
@@ -602,7 +608,7 @@ extension OverlayView {
             screenFrame: screenFrame,
             textLines: smartTextLines,
             visualRects: smartVisualRects,
-            barcodeRects: smartBarcodes,
+            detectedBarcodes: smartBarcodes,
             visualTables: smartVisualTables,
             axCandidates: latestAXCandidates,
             windowCandidate: latestWindowCandidate,
@@ -638,9 +644,12 @@ extension OverlayView {
         }
         let next = localRect(fromGlobal: candidate.rectGlobal, frame: frame)
         if let existing = hoveredLocalRect, maxEdgeDelta(next, existing) < 1.5 {
-            // 仅在角标文案变化（异步候选数量/类型补齐）时才刷新角标；忽略 <1.5pt 微抖动避免重启 160ms 变形动画
+            // 仅在角标文案变化（异步候选数量/类型补齐）或二维码载荷到达时刷新；忽略 <1.5pt 微抖动避免重启 160ms 变形动画
             let nextLabel = hoverBadgeLabel(candidate: candidate, rect: existing)
-            if nextLabel != selectionBadgeView?.currentText {
+            let qrPayloadChanged = candidate.isBarcode
+                && candidate.barcodePayload != nil
+                && qrQuickActionView?.currentPayload != candidate.barcodePayload
+            if nextLabel != selectionBadgeView?.currentText || qrPayloadChanged {
                 requestHoverRedraw(includeHover: true, animated: false)
             }
             return
@@ -840,6 +849,7 @@ extension OverlayView {
         if usesGPUSelectionChrome {
             syncSelectionChromeAndScheduleMorphIfNeeded(animated: false)
         } else {
+            qrQuickActionView?.hide()
             needsDisplay = true
         }
     }

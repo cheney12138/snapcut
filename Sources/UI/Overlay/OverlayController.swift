@@ -1071,9 +1071,9 @@ final class OverlayController {
                 await detector.detectTextLines(in: frozen, screenFrame: screenFrame)
             }
 
-            // Lane 1：二维码 / 二维条码（~15–35ms，立即回填）
+            // Lane 1：二维码 / 二维条码（~15–35ms，立即回填含解码载荷）
             let barcodesLane = Task { @MainActor [weak self, weak window] in
-                let barcodes = await detector.detectBarcodes(in: frozen, screenFrame: screenFrame)
+                let barcodes = await detector.detectBarcodesWithPayload(in: frozen, screenFrame: screenFrame)
                 guard !Task.isCancelled, let self, self.overlaySessionEpoch == epoch else { return }
                 window?.updateSmartVisionBarcodes(barcodes)
                 Log.event(.overlay, "overlay.smart.barcodes", ["count": "\(barcodes.count)"])

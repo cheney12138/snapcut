@@ -383,6 +383,38 @@ extension OverlayController {
         }
     }
 
+    // MARK: - 二维码悬停快捷操作
+
+    func copyDetectedQRCode(_ qr: DetectedQRCode) {
+        guard !qr.payload.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(qr.payload, forType: .string)
+        Log.event(.ocr, "overlay.qr.copy", [
+            "url": qr.isOpenableURL ? "1" : "0",
+            "chars": "\(qr.payload.count)",
+        ])
+        let completion = self.completion
+        end(restorePreviousApp: true, restoreSettingsFocus: true)
+        self.completion = nil
+        completion?(.cancelled)
+        CaptureToast.show(
+            message: qr.isOpenableURL ? "已复制二维码链接" : "已复制二维码内容",
+            status: .ok
+        )
+    }
+
+    func openDetectedQRCodeURL(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto"].contains(scheme) else { return }
+        Log.event(.ocr, "overlay.qr.open", ["scheme": scheme])
+        let completion = self.completion
+        end(restorePreviousApp: false, restoreSettingsFocus: false)
+        self.completion = nil
+        completion?(.cancelled)
+        NSWorkspace.shared.open(url)
+    }
+
     // MARK: - OCR / 贴图（端口驱动）
 
     func resolveCaptureContext(

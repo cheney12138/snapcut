@@ -576,11 +576,19 @@ public protocol SmartVisionDetecting: Sendable {
     ) async -> [DetectedVisualTable]
     /// 识别二维码 / 二维条码（光学验真，无边框白底二维码亦能精准命中）
     func detectBarcodes(in image: CGImage, screenFrame: CGRect) async -> [CGRect]
+    /// 识别二维码 / 二维条码（光学验真 + 解码载荷，零额外 Vision 开销）
+    func detectBarcodesWithPayload(in image: CGImage, screenFrame: CGRect) async -> [DetectedSmartBarcode]
 }
 
 public extension SmartVisionDetecting {
     func detectBarcodes(in image: CGImage, screenFrame: CGRect) async -> [CGRect] {
         []
+    }
+
+    func detectBarcodesWithPayload(in image: CGImage, screenFrame: CGRect) async -> [DetectedSmartBarcode] {
+        await detectBarcodes(in: image, screenFrame: screenFrame).map {
+            DetectedSmartBarcode(rectGlobal: $0, payload: nil)
+        }
     }
 }
 

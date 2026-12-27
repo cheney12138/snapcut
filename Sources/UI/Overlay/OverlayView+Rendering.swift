@@ -18,6 +18,7 @@ extension OverlayView {
         if scrollMode {
             if selectionChromeView?.isHidden == false { selectionChromeView?.hide() }
             if selectionBadgeView?.isHidden == false { selectionBadgeView?.hide() }
+            if qrQuickActionView?.isHidden == false { qrQuickActionView?.hide() }
             if magnifierView?.isHidden == false { magnifierView?.hide() }
             drawScrollHUD(ctx: ctx)
             return
@@ -26,11 +27,13 @@ extension OverlayView {
         case .active:
             if selectionChromeView?.isHidden == false { selectionChromeView?.hide() }
             if selectionBadgeView?.isHidden == false { selectionBadgeView?.hide() }
+            if qrQuickActionView?.isHidden == false { qrQuickActionView?.hide() }
             if magnifierView?.isHidden == false { magnifierView?.hide() }
             return
         case .preparing:
             if selectionChromeView?.isHidden == false { selectionChromeView?.hide() }
             if selectionBadgeView?.isHidden == false { selectionBadgeView?.hide() }
+            if qrQuickActionView?.isHidden == false { qrQuickActionView?.hide() }
             if magnifierView?.isHidden == false { magnifierView?.hide() }
             drawRecordingPreparing(ctx: ctx)
             return
@@ -41,6 +44,7 @@ extension OverlayView {
         case .editing:
             if selectionChromeView?.isHidden == false { selectionChromeView?.hide() }
             if selectionBadgeView?.isHidden == false { selectionBadgeView?.hide() }
+            if qrQuickActionView?.isHidden == false { qrQuickActionView?.hide() }
             if magnifierView?.isHidden == false { magnifierView?.hide() }
             drawEditor(ctx: ctx)
             _ = drawMCPHintBannerIfNeeded(ctx: ctx)
@@ -258,6 +262,7 @@ extension OverlayView {
         guard usesGPUSelectionChrome else {
             selectionChromeView?.hide()
             selectionBadgeView?.hide()
+            qrQuickActionView?.hide()
             magnifierView?.hide()
             return
         }
@@ -267,6 +272,7 @@ extension OverlayView {
         defer { CATransaction.commit() }
 
         if selectionLocal.width > 0 || selectionLocal.height > 0 {
+            qrQuickActionView?.hide()
             selectionChromeView?.showDragging(
                 dimAlpha: dimAlpha,
                 selectionRect: selectionLocal,
@@ -320,6 +326,20 @@ extension OverlayView {
                 scale: scale,
                 animated: animated
             )
+            if !edgeFullScreenHover,
+               let candidate = smartCandidate,
+               candidate.isBarcode,
+               let payload = candidate.barcodePayload,
+               !payload.isEmpty {
+                qrQuickActionView?.show(
+                    payload: payload,
+                    anchorLocalRect: targetRect,
+                    overlayBounds: bounds,
+                    animated: animated
+                )
+            } else {
+                qrQuickActionView?.hide()
+            }
             return
         }
 
@@ -333,6 +353,7 @@ extension OverlayView {
             animated: false
         )
         selectionBadgeView?.hide()
+        qrQuickActionView?.hide()
     }
 
     /// 同步独立放大镜子视图（仅重绘 ~284×236pt 区域，不再污染全屏 OverlayView）

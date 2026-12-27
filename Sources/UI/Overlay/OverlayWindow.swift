@@ -983,6 +983,8 @@ final class OverlayWindow: NSWindow {
     let overlayView: OverlayView
     /// 独立轻量选区角标视图（避免与全屏 OverlayView 脏矩形合并）
     private let selectionBadgeView: OverlaySelectionBadgeView
+    /// 二维码悬停就近快捷操作栏（恒定浅色玻璃，平时隐藏零开销）
+    private let qrQuickActionView: OverlayQRQuickActionView
     /// 独立轻量放大镜视图（避免与全屏 OverlayView 脏矩形合并）
     private let magnifierView: OverlayMagnifierView
 
@@ -1007,21 +1009,27 @@ final class OverlayWindow: NSWindow {
         view.autoresizingMask = [.width, .height]
 
         let selectionBadge = OverlaySelectionBadgeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let qrQuickAction = OverlayQRQuickActionView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        qrQuickAction.onCopy = { [weak controller] qr in controller?.copyDetectedQRCode(qr) }
+        qrQuickAction.onOpenURL = { [weak controller] url in controller?.openDetectedQRCodeURL(url) }
         let magnifier = OverlayMagnifierView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
 
         view.selectionChromeView = selectionChrome
         view.selectionBadgeView = selectionBadge
+        view.qrQuickActionView = qrQuickAction
         view.magnifierView = magnifier
 
         root.addSubview(backdrop)
         root.addSubview(selectionChrome)
         root.addSubview(view)
         root.addSubview(selectionBadge)
+        root.addSubview(qrQuickAction)
         root.addSubview(magnifier)
         self.frozenBackdropView = backdrop
         self.selectionChromeView = selectionChrome
         self.overlayView = view
         self.selectionBadgeView = selectionBadge
+        self.qrQuickActionView = qrQuickAction
         self.magnifierView = magnifier
 
         super.init(
@@ -1055,7 +1063,7 @@ final class OverlayWindow: NSWindow {
         frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: false)
+        selectionBadgeView.hide(shrink: false); qrQuickActionView.hide()
         magnifierView.hide(shrink: false)
         overlayView.resetForReuse()
         makeFirstResponder(overlayView)
@@ -1067,7 +1075,7 @@ final class OverlayWindow: NSWindow {
         frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: true)
+        selectionBadgeView.hide(shrink: true); qrQuickActionView.hide()
         magnifierView.hide(shrink: true)
         overlayView.resetForReuse()
         if frame.width > 2 || frame.height > 2 {
@@ -1121,7 +1129,7 @@ final class OverlayWindow: NSWindow {
     /// 选区所在屏进入编辑模式（显示冻结底图 + 标注交互）
     func enterEditorMode(session: EditorSession) {
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: false)
+        selectionBadgeView.hide(shrink: false); qrQuickActionView.hide()
         magnifierView.hide(shrink: false)
         overlayView.enterEditorMode(session: session)
     }
@@ -1130,7 +1138,7 @@ final class OverlayWindow: NSWindow {
     func enterScrollMode() {
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: false)
+        selectionBadgeView.hide(shrink: false); qrQuickActionView.hide()
         magnifierView.hide(shrink: false)
         overlayView.enterScrollMode()
     }
@@ -1150,7 +1158,7 @@ final class OverlayWindow: NSWindow {
         frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: false)
+        selectionBadgeView.hide(shrink: false); qrQuickActionView.hide()
         magnifierView.hide(shrink: false)
         ignoresMouseEvents = false
         acceptsMouseMovedEvents = true
@@ -1166,7 +1174,7 @@ final class OverlayWindow: NSWindow {
         overlayView.enterDualDisplayPreparingMode(badgeText: badgeText)
         // `overlayView.enterDualDisplayPreparingMode` 内调用了 `clearHover()`，放在其后确保 chrome 不会被重新显示
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: false)
+        selectionBadgeView.hide(shrink: false); qrQuickActionView.hide()
         magnifierView.hide(shrink: false)
     }
 
@@ -1175,7 +1183,7 @@ final class OverlayWindow: NSWindow {
         frozenBackdropView.layer?.contents = nil
         frozenBackdropView.isHidden = true
         selectionChromeView.hide()
-        selectionBadgeView.hide(shrink: false)
+        selectionBadgeView.hide(shrink: false); qrQuickActionView.hide()
         magnifierView.hide(shrink: false)
         ignoresMouseEvents = true
         acceptsMouseMovedEvents = false
@@ -1250,8 +1258,8 @@ final class OverlayWindow: NSWindow {
     }
 
     /// 二维码 / 二维条码识别回填
-    func updateSmartVisionBarcodes(_ rects: [CGRect]) {
-        overlayView.updateSmartVisionBarcodes(rects)
+    func updateSmartVisionBarcodes(_ barcodes: [DetectedSmartBarcode]) {
+        overlayView.updateSmartVisionBarcodes(barcodes)
     }
 
     /// 表格结构识别回填（单元格 / 行 / 列）
@@ -1285,6 +1293,7 @@ final class OverlayView: NSView {
     unowned let controller: OverlayController
     weak var selectionChromeView: OverlaySelectionChromeView?
     weak var selectionBadgeView: OverlaySelectionBadgeView?
+    weak var qrQuickActionView: OverlayQRQuickActionView?
     weak var magnifierView: OverlayMagnifierView?
 
     var usesGPUSelectionChrome: Bool {
@@ -1414,7 +1423,7 @@ final class OverlayView: NSView {
     /// 智能框选：视觉探测缓存（文本行 / 识别区域 / 二维码，均为 AppKit 全局坐标 Y 向上）
     var smartTextLines: [CGRect] = []
     var smartVisualRects: [CGRect] = []
-    var smartBarcodes: [CGRect] = []
+    var smartBarcodes: [DetectedSmartBarcode] = []
     /// 智能框选：视觉表格结构缓存（单元格 / 行 / 列，AppKit 全局坐标 Y 向上）
     var smartVisualTables: [DetectedVisualTable] = []
     /// 智能框选：1x 对比度保留灰度图缓存（AX 可见边界验真）
@@ -1655,7 +1664,7 @@ final class OverlayView: NSView {
         frozenSampler = nil
         refreshCachedMainScreenHeight()
         selectionChromeView?.hide()
-        selectionBadgeView?.hide(shrink: false)
+        selectionBadgeView?.hide(shrink: false); qrQuickActionView?.hide()
         magnifierView?.hide(shrink: false)
         cachedWindowSnapshot = nil
         clearMosaicPreviewCache()
@@ -1701,7 +1710,7 @@ final class OverlayView: NSView {
         stylePreviewSnapshot = nil
         lastKnownTool = session.currentTool
         selectionChromeView?.hide()
-        selectionBadgeView?.hide(shrink: false)
+        selectionBadgeView?.hide(shrink: false); qrQuickActionView?.hide()
         magnifierView?.hide(shrink: false)
         clearMosaicPreviewCache()
         resetRulerState()
@@ -2007,7 +2016,7 @@ final class OverlayView: NSView {
         dualDisplayQuickBannerRect = nil
         clearHover()
         selectionChromeView?.hide()
-        selectionBadgeView?.hide(shrink: false)
+        selectionBadgeView?.hide(shrink: false); qrQuickActionView?.hide()
         magnifierView?.hide(shrink: false)
     }
 
@@ -2046,6 +2055,16 @@ final class OverlayView: NSView {
         if case .active = recordingMode { return }
         switch phase {
         case .waitingForDrag:
+            if let qrView = qrQuickActionView, qrView.isShowingCard, let qrRect = hoveredLocalRect {
+                if qrView.isPointOverCard(local) {
+                    magnifierView?.hide(shrink: false)
+                    return
+                }
+                if !qrRect.contains(local) && qrView.isPointInInteractionZone(local, qrLocalRect: qrRect) {
+                    magnifierView?.hide(shrink: false)
+                    return
+                }
+            }
             // 轻提示条 / 双屏快捷入口胶囊：手型光标（可点），且不抢占下方框选逻辑
             let overAXHint = shouldShowAXHint && axHintBannerRect?.contains(local) == true
             let overDualHint = dualDisplayQuickHintVisible && dualDisplayQuickBannerRect?.contains(local) == true

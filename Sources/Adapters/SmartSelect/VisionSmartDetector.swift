@@ -96,16 +96,22 @@ struct VisionSmartDetector: SmartVisionDetecting {
 
     /// 识别二维码 / 二维条码（光学验真，无边框白底二维码亦能精准命中）
     func detectBarcodes(in image: CGImage, screenFrame: CGRect) async -> [CGRect] {
+        await detectBarcodesWithPayload(in: image, screenFrame: screenFrame).map(\.rectGlobal)
+    }
+
+    /// 识别二维码 / 二维条码（光学验真 + 解码载荷，零额外 Vision 开销）
+    func detectBarcodesWithPayload(in image: CGImage, screenFrame: CGRect) async -> [DetectedSmartBarcode] {
         guard screenFrame.width > 0, screenFrame.height > 0 else { return [] }
         if Task.isCancelled { return [] }
         let start = ContinuousClock.now
-        let normalizedBoxes = await runBarcodeDetection(image)
+        let observations = await runBarcodeDetection(image)
         if Task.isCancelled { return [] }
 
-        var rects: [CGRect] = []
-        rects.reserveCapacity(normalizedBoxes.count)
-        for box in normalizedBoxes {
-            let global = Self.globalRect(fromNormalized: box, screenFrame: screenFrame)
+        var barcodes: [DetectedSmartBarcode] = []
+        barcodes.reserveCapacity(observations.count)
+        var withPayloadCount = 0
+        for observation in observations {
+            let global = Self.globalRect(fromNormalized: observation.boundingBox, screenFrame: screenFrame)
             guard !global.isNull, !global.isEmpty else { continue }
             guard global.width >= 24, global.height >= 24 else { continue }
 
@@ -117,20 +123,23 @@ struct VisionSmartDetector: SmartVisionDetecting {
             let coversAll = padded.width >= screenFrame.width * 0.92
                 && padded.height >= screenFrame.height * 0.90
             guard !coversAll else { continue }
-            rects.append(padded)
+            let detected = DetectedSmartBarcode(rectGlobal: padded, payload: observation.payload)
+            if detected.payload != nil { withPayloadCount += 1 }
+            barcodes.append(detected)
         }
 
         Log.event(.overlay, "smartVision.barcodes", [
             "ms": Self.elapsedMs(since: start),
-            "n": "\(rects.count)",
+            "n": "\(barcodes.count)",
+            "withPayload": "\(withPayloadCount)",
         ])
-        return rects
+        return barcodes
     }
 
     // MARK: - 后台执行
 
-    /// 二维码 / 二维条码检测（仅 2D 矩阵码，返回 Vision 归一化框，Y 上）
-    private func runBarcodeDetection(_ image: CGImage) async -> [CGRect] {
+    /// 二维码 / 二维条码检测（仅 2D 矩阵码，返回 Vision 归一化框（Y 上）与可选解码载荷）
+    private func runBarcodeDetection(_ image: CGImage) async -> [(boundingBox: CGRect, payload: String?)] {
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 if Task.isCancelled {
@@ -152,8 +161,10 @@ struct VisionSmartDetector: SmartVisionDetecting {
                     continuation.resume(returning: [])
                     return
                 }
-                let boxes = (request.results ?? []).map(\.boundingBox)
-                continuation.resume(returning: boxes)
+                let observations = (request.results ?? []).map {
+                    (boundingBox: $0.boundingBox, payload: $0.payloadStringValue)
+                }
+                continuation.resume(returning: observations)
             }
         }
     }

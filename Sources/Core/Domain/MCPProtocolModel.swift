@@ -345,7 +345,7 @@ public enum MCPProtocol {
     public static let supportedVersions: [String] = ["2025-03-26", "2024-11-05"]
     public static let defaultProtocolVersion = "2024-11-05"
     public static let serverName = "snapcut-mcp"
-    public static let serverVersion = "0.8.5"
+    public static let serverVersion = "0.8.5.1"
     public static let supportedMediaFileExtensions: Set<String> = ["mp4", "mov", "m4v", "gif"]
 
     public static let serverInstructions: String = """
