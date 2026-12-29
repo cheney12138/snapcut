@@ -1,0 +1,2246 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Snapcut v0.8.5 — 边录边说 · Desktop Grab · 二维码液态玻璃快捷浮条</title>
+  <link rel="stylesheet" href="../tokens.css" />
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 1680px;
+      height: 960px;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      color: var(--dt-label-1);
+      background: #E8ECF2;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    .canvas {
+      position: relative;
+      width: 1680px;
+      height: 960px;
+      overflow: hidden;
+      background:
+        radial-gradient(ellipse 46% 52% at 12% 12%, rgba(72, 146, 232, 0.58) 0%, rgba(118, 174, 238, 0.24) 46%, rgba(164, 204, 246, 0) 76%),
+        radial-gradient(ellipse 44% 54% at 8% 76%, rgba(124, 180, 238, 0.50) 0%, rgba(166, 204, 244, 0.20) 50%, rgba(196, 222, 248, 0) 78%),
+        radial-gradient(ellipse 56% 52% at 46% 32%, rgba(246, 250, 255, 0.88) 0%, rgba(236, 242, 250, 0.36) 54%, rgba(236, 242, 250, 0) 78%),
+        radial-gradient(ellipse 48% 52% at 91% 18%, rgba(246, 222, 194, 0.58) 0%, rgba(242, 228, 212, 0.24) 50%, rgba(242, 228, 212, 0) 78%),
+        radial-gradient(ellipse 50% 46% at 86% 88%, rgba(218, 225, 236, 0.54) 0%, rgba(218, 225, 236, 0) 76%),
+        linear-gradient(132deg, #98C2EE 0%, #CEE0F4 36%, #ECF1F8 58%, #F0E6DA 84%, #DCE2EC 100%);
+      padding: 32px 38px 30px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .canvas-silk-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* Soft atmospheric vignette so foreground glass pops with native depth */
+    .canvas::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(ellipse 90% 80% at 15% 10%, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0) 58%),
+        radial-gradient(ellipse 80% 70% at 88% 92%, rgba(20, 40, 80, 0.08) 0%, rgba(20, 40, 80, 0) 60%);
+      pointer-events: none;
+    }
+
+    /* ==================== Top Minimal Masthead ==================== */
+    .topbar {
+      position: relative;
+      z-index: 2;
+      height: 48px;
+      margin-bottom: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .brand-lockup {
+      display: flex;
+      align-items: center;
+      gap: 13px;
+    }
+
+    .app-icon {
+      width: 38px;
+      height: 38px;
+      border-radius: 9px;
+      display: block;
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.16),
+        0 5px 14px rgba(0, 0, 0, 0.14);
+      flex-shrink: 0;
+    }
+
+    .brand-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-family: var(--font-display);
+      font-size: 16.5px;
+      font-weight: 650;
+      letter-spacing: -0.02em;
+      color: rgba(16, 18, 24, 0.90);
+      line-height: 1.2;
+    }
+
+    .version-chip {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: #0062CC;
+      background: rgba(0, 122, 255, 0.11);
+      border: 0.5px solid rgba(0, 122, 255, 0.20);
+      padding: 1.5px 7px;
+      border-radius: 6px;
+      letter-spacing: 0;
+    }
+
+    .brand-subtitle {
+      font-size: 12px;
+      font-weight: 500;
+      color: rgba(16, 18, 24, 0.56);
+      letter-spacing: -0.005em;
+    }
+
+    .brand-subtitle .sep {
+      margin: 0 7px;
+      opacity: 0.42;
+    }
+
+    .top-pill {
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 560;
+      color: rgba(16, 18, 24, 0.80);
+      white-space: nowrap;
+      letter-spacing: -0.005em;
+    }
+
+    .status-dot-green {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 50%;
+      background: var(--dt-ok);
+      box-shadow: 0 0 0 2.5px rgba(40, 205, 65, 0.18);
+      flex-shrink: 0;
+    }
+
+    /* ==================== Main 54% / 46% Split Grid ==================== */
+    .grid {
+      position: relative;
+      z-index: 2;
+      flex: 1;
+      display: grid;
+      grid-template-columns: 856px 724px;
+      gap: 24px;
+      height: 828px;
+      min-height: 0;
+    }
+
+    /* ==================== Left Panel: Apple Pro Instruments Dark HUD ==================== */
+    .hud-panel {
+      position: relative;
+      height: 828px;
+      border-radius: 18px;
+      padding: 18px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: linear-gradient(180deg, rgba(28, 31, 38, 0.86) 0%, rgba(18, 20, 25, 0.94) 100%);
+      border: 0.5px solid rgba(255, 255, 255, 0.15);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.24),
+        inset 0 -0.5px 0 rgba(255, 255, 255, 0.04),
+        0 1px 3px rgba(0, 0, 0, 0.42),
+        0 16px 40px rgba(8, 12, 20, 0.28);
+    }
+
+    /* Subtle top glass refraction highlight */
+    .hud-panel::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 20px;
+      right: 20px;
+      height: 1px;
+      background: linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.34) 22%, rgba(255,255,255,0.34) 78%, rgba(255,255,255,0) 100%);
+      pointer-events: none;
+    }
+
+    .hud-header {
+      height: 52px;
+      padding-bottom: 12px;
+      margin-bottom: 12px;
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .hud-header-left {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+
+    .hud-eyebrow {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 560;
+      color: rgba(255, 255, 255, 0.52);
+      letter-spacing: 0.015em;
+    }
+
+    .hud-eyebrow svg {
+      width: 13px;
+      height: 13px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .hud-code-title {
+      font-family: var(--font-mono);
+      font-size: 12.8px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.92);
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+
+    .tok-fn { color: #FFFFFF; font-weight: 600; }
+    .tok-punct { color: rgba(255, 255, 255, 0.48); }
+    .tok-arg { color: rgba(255, 255, 255, 0.62); }
+    .tok-str { color: #7CC4FF; }
+    .tok-key { color: #9ECBFF; }
+    .tok-str-json { color: #D2E8FF; }
+    .tok-redacted {
+      display: inline-block;
+      color: #5CE07E;
+      background: rgba(48, 209, 88, 0.16);
+      border: 0.5px solid rgba(48, 209, 88, 0.30);
+      border-radius: 4px;
+      padding: 0 4px;
+      line-height: 1.3;
+      font-weight: 600;
+    }
+
+    .hud-token-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 26px;
+      padding: 0 11px;
+      border-radius: 999px;
+      background: rgba(48, 209, 88, 0.10);
+      border: 0.5px solid rgba(48, 209, 88, 0.30);
+      font-size: 11px;
+      font-weight: 580;
+      color: #6CE58B;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .hud-token-badge .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dt-ok-dark);
+    }
+
+    /* Timeline Workspace Container */
+    .timeline-shell {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    /* Continuous Vertical Freeze Band strictly spanning Track 1 + gap + Track 2 */
+    .freeze-curtain {
+      position: absolute;
+      top: 34px;
+      height: 296px;
+      left: 120px; /* matches gutter */
+      right: 1px;
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    .freeze-curtain-band {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      left: 22.02%;
+      width: 8.10%;
+      background: linear-gradient(180deg, rgba(255, 69, 58, 0.13) 0%, rgba(255, 69, 58, 0.065) 100%);
+      border-left: 0.75px dashed rgba(255, 69, 58, 0.44);
+      border-right: 0.75px dashed rgba(255, 69, 58, 0.44);
+    }
+
+    /* Ruler row */
+    .ruler-row {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      height: 24px;
+      align-items: end;
+    }
+
+    .ruler-gutter {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.36);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding-bottom: 4px;
+      padding-left: 4px;
+    }
+
+    .ruler-track {
+      position: relative;
+      height: 24px;
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .ruler-tick {
+      position: absolute;
+      bottom: 0;
+      width: 0.5px;
+      background: rgba(255, 255, 255, 0.15);
+    }
+
+    .ruler-tick.major {
+      height: 8px;
+      background: rgba(255, 255, 255, 0.32);
+    }
+
+    .ruler-tick.minor {
+      height: 4px;
+      background: rgba(255, 255, 255, 0.14);
+    }
+
+    .ruler-label {
+      position: absolute;
+      top: 0;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.50);
+      transform: translateX(-50%);
+      line-height: 1;
+    }
+
+    .ruler-label.start { transform: translateX(0); }
+    .ruler-label.end { transform: translateX(-100%); }
+
+    /* Instrument Track Card */
+    .track {
+      display: grid;
+      grid-template-columns: 120px 1fr;
+      background: #121418;
+      border: 0.5px solid rgba(255, 255, 255, 0.075);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+    }
+
+    .track-motion { height: 158px; }
+    .track-events { height: 128px; }
+    .track-voice { height: 240px; }
+
+    .track-meta {
+      padding: 13px 12px 12px 14px;
+      border-right: 0.5px solid rgba(255, 255, 255, 0.07);
+      background: rgba(255, 255, 255, 0.018);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .track-meta-top {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .track-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.88);
+      letter-spacing: -0.01em;
+    }
+
+    .track-title .swatch {
+      width: 6px;
+      height: 6px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    .track-sub {
+      font-size: 10px;
+      color: rgba(255, 255, 255, 0.42);
+      line-height: 1.3;
+    }
+
+    .track-stat {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: rgba(255, 255, 255, 0.36);
+      line-height: 1.35;
+    }
+
+    .track-stage {
+      position: relative;
+      height: 100%;
+      width: 100%;
+    }
+
+    /* Faint vertical major grid lines aligned with 0.0 / 2.0 / 4.0 / 6.0 / 8.4s */
+    .vgrid {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 0.5px;
+      background: rgba(255, 255, 255, 0.05);
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    .hgrid {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 0.5px;
+      border-top: 0.5px dashed rgba(255, 255, 255, 0.065);
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    .yaxis-lbl {
+      position: absolute;
+      right: 6px;
+      font-family: var(--font-mono);
+      font-size: 8.5px;
+      color: rgba(255, 255, 255, 0.30);
+      background: rgba(18, 20, 24, 0.85);
+      padding: 0 3px;
+      border-radius: 2px;
+      line-height: 1.1;
+      z-index: 4;
+    }
+
+    /* Spectrum SVG in Track 1 */
+    .spectrum-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+      z-index: 2;
+    }
+
+    .freeze-tag {
+      position: absolute;
+      top: 10px;
+      left: 26.07%; /* center of 22.02%..30.12% */
+      transform: translateX(-50%);
+      z-index: 5;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 20px;
+      padding: 0 8px;
+      border-radius: 999px;
+      background: rgba(48, 16, 16, 0.92);
+      border: 0.5px solid rgba(255, 69, 58, 0.52);
+      color: #FF7B72;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      white-space: nowrap;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.36);
+    }
+
+    .freeze-tag .fdot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: #FF453A;
+    }
+
+    .freeze-range-note {
+      position: absolute;
+      bottom: 8px;
+      left: 26.07%;
+      transform: translateX(-50%);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: rgba(255, 123, 114, 0.78);
+      white-space: nowrap;
+      z-index: 5;
+    }
+
+    /* Track 2: Interaction Events */
+    .event-spine {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 66%;
+      height: 1px;
+      background: rgba(255, 255, 255, 0.11);
+      z-index: 2;
+    }
+
+    .ev-marker {
+      position: absolute;
+      top: 66%;
+      z-index: 4;
+    }
+
+    .ev-dot-click {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--dt-accent-dark);
+      border: 1.5px solid rgba(255, 255, 255, 0.85);
+      transform: translate(-50%, -50%);
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    }
+
+    .ev-dot-dbl {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 1.5px solid #5AC8FA;
+      background: rgba(90, 200, 250, 0.12);
+      transform: translate(-50%, -50%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .ev-dot-dbl::after {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #0A84FF;
+      border: 1px solid #FFFFFF;
+    }
+
+    .ev-stem {
+      position: absolute;
+      bottom: calc(34% + 5px);
+      width: 0.75px;
+      background: rgba(10, 132, 255, 0.45);
+      transform: translateX(-50%);
+      z-index: 3;
+    }
+
+    .ev-label {
+      position: absolute;
+      z-index: 5;
+      background: rgba(24, 28, 36, 0.94);
+      border: 0.5px solid rgba(255, 255, 255, 0.13);
+      border-radius: 7px;
+      padding: 5px 8.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 1.5px;
+      white-space: nowrap;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.36);
+    }
+
+    .ev-label-top {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      color: #70BDFF;
+      line-height: 1.2;
+    }
+
+    .ev-label-top .ev-time {
+      color: rgba(255, 255, 255, 0.44);
+      font-weight: 500;
+    }
+
+    .ev-label-sub {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: rgba(255, 255, 255, 0.62);
+      line-height: 1.2;
+    }
+
+    /* Drag span bar */
+    .ev-drag-bar {
+      position: absolute;
+      top: 66%;
+      left: 20.24%;
+      width: 7.62%;
+      height: 6px;
+      transform: translateY(-50%);
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0A84FF 0%, #5AC8FA 100%);
+      z-index: 4;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
+    }
+
+    .ev-drag-bar::before {
+      content: "";
+      position: absolute;
+      left: -3px;
+      top: 50%;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 1.5px solid #0A84FF;
+      transform: translateY(-50%);
+    }
+
+    .ev-drag-bar::after {
+      content: "";
+      position: absolute;
+      right: -3px;
+      top: 50%;
+      width: 0;
+      height: 0;
+      border-left: 7px solid #5AC8FA;
+      border-top: 4.5px solid transparent;
+      border-bottom: 4.5px solid transparent;
+      transform: translateY(-50%);
+    }
+
+    .drag-connector {
+      position: absolute;
+      left: 24.05%;
+      top: 38px;
+      height: 41px;
+      width: 0.75px;
+      background: rgba(90, 200, 250, 0.48);
+      z-index: 3;
+    }
+
+    .drag-label {
+      position: absolute;
+      top: 14px;
+      left: 19.6%;
+    }
+
+    .ev-label.dbl-label {
+      top: 20px;
+      left: 60.95%;
+      transform: translateX(-50%);
+    }
+
+    .ev-label.click-label {
+      top: 22px;
+      left: 2.2%;
+    }
+
+    .align-note {
+      position: absolute;
+      bottom: 11px;
+      left: 26.07%;
+      transform: translateX(-50%);
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: rgba(255, 130, 120, 0.76);
+      white-space: nowrap;
+      z-index: 4;
+    }
+
+    /* Track 3: Time-aligned offline transcript */
+    .voice-spans-row {
+      position: relative;
+      height: 40px;
+      border-bottom: 0.5px dashed rgba(255, 255, 255, 0.06);
+      z-index: 2;
+    }
+
+    .voice-span {
+      position: absolute;
+      top: 19px;
+      height: 14px;
+      border-radius: 999px;
+      background: rgba(48, 209, 88, 0.14);
+      border: 0.5px solid rgba(48, 209, 88, 0.45);
+      display: flex;
+      align-items: center;
+      padding: 0 7px;
+      justify-content: space-between;
+      overflow: hidden;
+    }
+
+    .voice-span-waves {
+      display: flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 100%;
+      width: 100%;
+      justify-content: space-between;
+    }
+
+    .voice-span-waves span {
+      display: block;
+      width: 2px;
+      border-radius: 1px;
+      background: rgba(48, 209, 88, 0.72);
+    }
+
+    .voice-span-ts {
+      position: absolute;
+      top: 4px;
+      font-family: var(--font-mono);
+      font-size: 9px;
+      color: rgba(108, 229, 139, 0.80);
+      white-space: nowrap;
+    }
+
+    .utterance-card {
+      position: absolute;
+      border-radius: 10px;
+      padding: 10px 13px 11px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.048) 0%, rgba(255, 255, 255, 0.028) 100%);
+      border: 0.5px solid rgba(255, 255, 255, 0.10);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+      z-index: 4;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .utterance-card.u1 {
+      top: 56px;
+      left: 3.57%;
+      width: 392px;
+    }
+
+    .utterance-card.u2 {
+      top: 145px;
+      right: 16px;
+      width: 382px;
+    }
+
+    .utterance-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .utterance-ts {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 560;
+      color: #6CE58B;
+    }
+
+    .utterance-ts svg {
+      width: 13px;
+      height: 13px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .utterance-link-chip {
+      font-size: 9.5px;
+      font-weight: 550;
+      padding: 1.5px 6.5px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .utterance-link-chip.red {
+      color: #FF8780;
+      background: rgba(255, 69, 58, 0.13);
+      border: 0.5px solid rgba(255, 69, 58, 0.30);
+    }
+
+    .utterance-link-chip.blue {
+      color: #7AC4FF;
+      background: rgba(10, 132, 255, 0.14);
+      border: 0.5px solid rgba(10, 132, 255, 0.30);
+    }
+
+    .utterance-quote {
+      font-size: 12.6px;
+      font-weight: 480;
+      line-height: 1.48;
+      color: rgba(255, 255, 255, 0.92);
+      letter-spacing: -0.005em;
+    }
+
+    .drop-line {
+      position: absolute;
+      width: 0.75px;
+      border-left: 0.75px dashed rgba(48, 209, 88, 0.38);
+      z-index: 2;
+    }
+
+    /* Compact Instrument Spec Strip */
+    .inspector-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      height: 46px;
+      background: rgba(255, 255, 255, 0.025);
+      border: 0.5px solid rgba(255, 255, 255, 0.075);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    .ins-cell {
+      padding: 7px 13px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+      border-right: 0.5px solid rgba(255, 255, 255, 0.065);
+    }
+
+    .ins-cell:last-child { border-right: none; }
+
+    .ins-k {
+      font-size: 9.5px;
+      color: rgba(255, 255, 255, 0.42);
+      letter-spacing: 0.01em;
+    }
+
+    .ins-v {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 560;
+      color: rgba(255, 255, 255, 0.86);
+      white-space: nowrap;
+    }
+
+    .ins-v.ok { color: #6CE58B; }
+
+    /* Left Panel Footer */
+    .hud-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 0.5px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .hud-chips {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: nowrap;
+    }
+
+    .inst-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 0.5px solid rgba(255, 255, 255, 0.10);
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.62);
+      white-space: nowrap;
+    }
+
+    .inst-chip strong {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.92);
+      font-size: 10.8px;
+    }
+
+    .inst-chip .chip-dot {
+      width: 5.5px;
+      height: 5.5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .inst-chip.roi {
+      margin-left: auto;
+    }
+
+    .hud-caption {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.46);
+    }
+
+    /* ==================== Right Column: Two macOS Interaction Cards ==================== */
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+      height: 828px;
+      min-height: 0;
+    }
+
+    .light-card {
+      position: relative;
+      border-radius: 18px;
+      padding: 17px 20px 15px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: linear-gradient(180deg, rgba(253, 254, 255, 0.78) 0%, rgba(246, 248, 252, 0.70) 100%);
+      border: 0.75px solid rgba(255, 255, 255, 0.80);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.95),
+        0 0.5px 2.6px rgba(0, 0, 0, 0.22),
+        0 12px 32px rgba(15, 25, 45, 0.14);
+    }
+
+    .card-grab { height: 438px; }
+    .card-qr { height: 370px; }
+
+    .card-head {
+      height: 28px;
+      margin-bottom: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .card-title {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13.5px;
+      font-weight: 620;
+      color: rgba(16, 18, 24, 0.90);
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+    }
+
+    .card-title svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .card-meta-pill {
+      height: 22px;
+      padding: 0 8.5px;
+      border-radius: 6px;
+      background: rgba(0, 0, 0, 0.05);
+      border: 0.5px solid rgba(0, 0, 0, 0.06);
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 550;
+      color: rgba(16, 18, 24, 0.58);
+      white-space: nowrap;
+    }
+
+    /* ==================== Top Right: Desktop Grab ==================== */
+    .grab-stage {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .browser-win {
+      position: relative;
+      border-radius: 12px;
+      background: #FFFFFF;
+      border: 0.5px solid rgba(0, 0, 0, 0.13);
+      overflow: hidden;
+      box-shadow:
+        0 1px 3px rgba(0, 0, 0, 0.08),
+        0 8px 22px rgba(15, 25, 45, 0.09);
+      height: 170px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .browser-bar {
+      height: 33px;
+      padding: 0 12px;
+      background: linear-gradient(180deg, #F6F7F9 0%, #ECEDF1 100%);
+      border-bottom: 0.5px solid rgba(0, 0, 0, 0.09);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .traffic-lights {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .tl {
+      width: 9.5px;
+      height: 9.5px;
+      border-radius: 50%;
+    }
+    .tl-r { background: #FF5F57; border: 0.5px solid rgba(0,0,0,0.12); }
+    .tl-y { background: #FEBC2E; border: 0.5px solid rgba(0,0,0,0.12); }
+    .tl-g { background: #28C840; border: 0.5px solid rgba(0,0,0,0.12); }
+
+    .url-bar {
+      flex: 1;
+      height: 21px;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.85);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 0 10px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: rgba(16, 18, 24, 0.72);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+
+    .url-secret {
+      color: rgba(198, 40, 40, 0.82);
+      background: rgba(255, 59, 48, 0.09);
+      border-radius: 3px;
+      padding: 0 3px;
+    }
+
+    .browser-body {
+      flex: 1;
+      padding: 16px 20px;
+      background: linear-gradient(180deg, #FFFFFF 0%, #FAFBFD 100%);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      position: relative;
+    }
+
+    .billing-left {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      flex: 1;
+    }
+
+    .plan-tabs {
+      display: inline-flex;
+      padding: 3px;
+      background: #F1F2F6;
+      border-radius: 8px;
+      width: fit-content;
+      border: 0.5px solid rgba(0, 0, 0, 0.05);
+    }
+
+    .plan-tab {
+      height: 25px;
+      padding: 0 13px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: rgba(16, 18, 24, 0.56);
+    }
+
+    .plan-tab.active {
+      position: relative;
+      background: #FFFFFF;
+      color: #14161A;
+      font-weight: 600;
+      box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.09);
+      outline: 1px dashed rgba(0, 122, 255, 0.52);
+      outline-offset: 2px;
+    }
+
+    .pw-mock {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pw-box {
+      width: 224px;
+      height: 32px;
+      border-radius: 7px;
+      background: #F5F6F8;
+      border: 0.75px solid rgba(0, 0, 0, 0.10);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      font-size: 11px;
+      color: rgba(16, 18, 24, 0.44);
+    }
+
+    .pw-dots {
+      letter-spacing: 2px;
+      font-size: 11px;
+      color: rgba(16, 18, 24, 0.55);
+    }
+
+    .pw-skip {
+      font-size: 9.5px;
+      font-weight: 550;
+      color: #0F6B3E;
+      background: rgba(40, 205, 65, 0.12);
+      border: 0.5px solid rgba(40, 205, 65, 0.25);
+      border-radius: 5px;
+      padding: 2px 6px;
+      white-space: nowrap;
+    }
+
+    .billing-desc {
+      font-size: 11px;
+      color: rgba(16, 18, 24, 0.50);
+    }
+
+    .billing-right {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 26px;
+      flex-shrink: 0;
+      padding-right: 4px;
+      margin-top: -2px;
+    }
+
+    .price-line {
+      display: flex;
+      align-items: baseline;
+      gap: 4px;
+    }
+
+    .price-amt {
+      font-family: var(--font-display);
+      font-size: 19px;
+      font-weight: 680;
+      color: #14161A;
+      letter-spacing: -0.02em;
+    }
+
+    .price-unit {
+      font-size: 11px;
+      color: rgba(16, 18, 24, 0.46);
+    }
+
+    /* Smart Selection Box wrapping primary button */
+    .selected-wrap {
+      position: relative;
+      padding: 4px;
+    }
+
+    .sel-box {
+      position: absolute;
+      inset: 0;
+      border: 1.5px solid var(--dt-accent);
+      background: rgba(0, 122, 255, 0.055);
+      border-radius: 2px;
+      pointer-events: none;
+    }
+
+    .sel-handle {
+      position: absolute;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 1px solid rgba(0, 0, 0, 0.26);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+    }
+
+    .h-tl { top: -4px; left: -4px; }
+    .h-tc { top: -4px; left: 50%; transform: translateX(-50%); }
+    .h-tr { top: -4px; right: -4px; }
+    .h-ml { top: 50%; left: -4px; transform: translateY(-50%); }
+    .h-mr { top: 50%; right: -4px; transform: translateY(-50%); }
+    .h-bl { bottom: -4px; left: -4px; }
+    .h-bc { bottom: -4px; left: 50%; transform: translateX(-50%); }
+    .h-br { bottom: -4px; right: -4px; }
+
+    .sel-badge {
+      position: absolute;
+      top: -21px;
+      left: 0;
+      height: 17px;
+      padding: 0 6.5px;
+      border-radius: 5px;
+      background: rgba(24, 24, 27, 0.78);
+      color: #FFFFFF;
+      font-family: var(--font-mono);
+      font-size: 9.2px;
+      font-weight: 550;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.20);
+    }
+
+    .pay-btn {
+      height: 36px;
+      padding: 0 22px;
+      border-radius: 8px;
+      background: var(--dt-accent);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+
+    /* Hairline semantic link connector between Browser and JSON HUD */
+    .grab-link-row {
+      position: relative;
+      height: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding-right: 78px;
+    }
+
+    .grab-link-stem {
+      width: 1px;
+      height: 14px;
+      background: linear-gradient(180deg, #007AFF 0%, rgba(10, 132, 255, 0.35) 100%);
+      position: relative;
+    }
+
+    .grab-link-stem::before {
+      content: "";
+      position: absolute;
+      top: -2px;
+      left: 50%;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: #007AFF;
+      transform: translateX(-50%);
+    }
+
+    /* Dark HUD Context JSON Card */
+    .json-hud {
+      border-radius: 12px;
+      overflow: hidden;
+      background: linear-gradient(180deg, rgba(28, 31, 38, 0.90) 0%, rgba(18, 20, 26, 0.95) 100%);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.20),
+        0 1px 2.5px rgba(0, 0, 0, 0.32),
+        0 8px 20px rgba(10, 15, 25, 0.18);
+    }
+
+    .json-hud-bar {
+      height: 29px;
+      padding: 0 13px;
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.08);
+      background: rgba(255, 255, 255, 0.025);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .json-hud-file {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--font-mono);
+      font-size: 10.6px;
+      font-weight: 560;
+      color: rgba(255, 255, 255, 0.88);
+    }
+
+    .json-hud-file span.dim {
+      font-family: var(--font-sans);
+      color: rgba(255, 255, 255, 0.45);
+      font-weight: 500;
+    }
+
+    .json-hud-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 10px;
+      font-weight: 560;
+      color: #6CE58B;
+    }
+
+    .json-hud-tag .gdot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--dt-ok-dark);
+    }
+
+    .json-body {
+      padding: 11px 15px 12px;
+      font-family: var(--font-mono);
+      font-size: 11.1px;
+      line-height: 1.58;
+      color: rgba(255, 255, 255, 0.62);
+      white-space: pre;
+      letter-spacing: -0.015em;
+    }
+
+    .grab-footer {
+      margin-top: auto;
+      padding-top: 10px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.2px;
+      font-weight: 500;
+      color: rgba(16, 18, 24, 0.64);
+    }
+
+    .grab-footer svg {
+      width: 13.5px;
+      height: 13.5px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    /* ==================== Bottom Right: QR Quick Action ==================== */
+    .qr-stage {
+      position: relative;
+      flex: 1;
+      border-radius: 13px;
+      background:
+        radial-gradient(ellipse 75% 75% at 22% 20%, rgba(190, 218, 255, 0.46) 0%, rgba(190, 218, 255, 0) 60%),
+        radial-gradient(ellipse 70% 70% at 82% 82%, rgba(235, 224, 206, 0.42) 0%, rgba(235, 224, 206, 0) 58%),
+        linear-gradient(145deg, #EEF2F8 0%, #E7ECF4 55%, #EEECE6 100%);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.72);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      padding: 16px 14px 18px;
+    }
+
+    /* Ultra-subtle document skeleton hints so glass pill blur reads authentically */
+    .qr-bg-doc {
+      position: absolute;
+      inset: 16px 22px;
+      pointer-events: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      opacity: 0.34;
+    }
+
+    .qr-bg-lines {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      width: 112px;
+    }
+
+    .qr-bg-line {
+      height: 6px;
+      border-radius: 3px;
+      background: rgba(60, 80, 115, 0.24);
+    }
+
+    .qr-anchor-wrap {
+      position: relative;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: flex-start;
+      padding: 26px 6px 6px;
+      border: 1.5px solid rgba(10, 132, 255, 0.88);
+      background: rgba(10, 132, 255, 0.055);
+      border-radius: 6px;
+      z-index: 2;
+    }
+
+    .qr-paper {
+      background: #FFFFFF;
+      padding: 6px;
+      border-radius: 4px;
+      box-shadow:
+        0 1px 3px rgba(0, 0, 0, 0.08),
+        0 6px 18px rgba(15, 25, 45, 0.09);
+      line-height: 0;
+    }
+
+    #qr-svg {
+      width: 120px;
+      height: 120px;
+      display: block;
+    }
+
+    .qr-dim-badge {
+      position: absolute;
+      top: 4px;
+      left: 5px;
+      z-index: 4;
+      height: 17px;
+      padding: 0 7px;
+      border-radius: 5px;
+      background: rgba(24, 24, 27, 0.78);
+      backdrop-filter: blur(8px);
+      -webkit-backdrop-filter: blur(8px);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      color: #FFFFFF;
+      font-family: var(--font-mono);
+      font-size: 9.2px;
+      font-weight: 560;
+      display: inline-flex;
+      align-items: center;
+      white-space: nowrap;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
+    }
+
+    /* Minimal macOS pointer hovering the QR corner */
+    .qr-cursor {
+      position: absolute;
+      right: -14px;
+      bottom: 8px;
+      width: 18px;
+      height: 22px;
+      z-index: 5;
+      filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.28));
+    }
+
+    /* 1:1 Scaled 38pt Light Liquid Glass Quick Action Pill (height 44px = 38 * 1.158) */
+    .qr-pill-shell {
+      position: relative;
+      margin-top: 12px;
+      z-index: 4;
+      height: 44px;
+      padding: 0 7px 0 12px;
+      border-radius: 12.5px;
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      white-space: nowrap;
+      /* Fixed light crystal recipe mirroring OverlayQRQuickActionView.swift */
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.76) 0%, rgba(247, 249, 253, 0.64) 100%);
+      backdrop-filter: blur(22px) saturate(188%);
+      -webkit-backdrop-filter: blur(22px) saturate(188%);
+      border: none;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.90),
+        inset 0 0 0 0.5px rgba(255, 255, 255, 0.55),
+        0 0.6px 2.8px rgba(0, 0, 0, 0.30),
+        0 4px 19px rgba(0, 0, 0, 0.17);
+    }
+
+    .qr-pill-icon {
+      width: 18px;
+      height: 18px;
+      display: block;
+      flex-shrink: 0;
+      margin-right: 7px;
+    }
+
+    .qr-pill-url {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 550;
+      color: #14161A;
+      letter-spacing: -0.015em;
+      line-height: 1;
+      white-space: nowrap;
+    }
+
+    .qr-pill-divider {
+      width: 1px;
+      height: 18px;
+      background: rgba(0, 0, 0, 0.11);
+      margin: 0 9.5px;
+      flex-shrink: 0;
+    }
+
+    .qr-btn {
+      height: 30px;
+      border-radius: 7.5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-family: var(--font-sans);
+      font-size: 12.2px;
+      line-height: 1;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .qr-btn svg {
+      width: 13px;
+      height: 13px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .qr-btn-copy {
+      padding: 0 11px;
+      background: rgba(0, 0, 0, 0.06);
+      border: 0.5px solid rgba(0, 0, 0, 0.07);
+      color: #14161A;
+      font-weight: 540;
+      margin-right: 7px;
+    }
+
+    .qr-btn-open {
+      padding: 0 12.5px;
+      background: #007AFF;
+      color: #FFFFFF;
+      font-weight: 580;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+
+    .qr-footer {
+      margin-top: 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.2px;
+      font-weight: 500;
+      color: rgba(16, 18, 24, 0.60);
+    }
+
+    .qr-footer-spec {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: rgba(16, 18, 24, 0.44);
+    }
+  </style>
+</head>
+<body>
+  <div class="canvas">
+    <svg class="canvas-silk-svg" viewBox="0 0 1680 960" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <filter id="silkBlurCool" x="-15%" y="-15%" width="130%" height="130%">
+          <feGaussianBlur stdDeviation="56" />
+        </filter>
+        <linearGradient id="coolBand1" x1="0%" y1="60%" x2="100%" y2="16%">
+          <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.08" />
+          <stop offset="44%" stop-color="#FFFFFF" stop-opacity="0.48" />
+          <stop offset="78%" stop-color="#F6E6D4" stop-opacity="0.34" />
+          <stop offset="100%" stop-color="#EAD8C4" stop-opacity="0.14" />
+        </linearGradient>
+        <linearGradient id="coolBand2" x1="0%" y1="15%" x2="95%" y2="88%">
+          <stop offset="0%" stop-color="#5B9EE8" stop-opacity="0.22" />
+          <stop offset="50%" stop-color="#BDD6F2" stop-opacity="0.16" />
+          <stop offset="100%" stop-color="#E7DDD2" stop-opacity="0.20" />
+        </linearGradient>
+      </defs>
+      <g filter="url(#silkBlurCool)">
+        <path d="M-120 460 C 280 260, 640 460, 1060 240 C 1320 105, 1540 90, 1800 175 L 1800 440 C 1460 350, 1200 450, 940 560 C 580 690, 220 620, -120 710 Z" fill="url(#coolBand1)" />
+        <path d="M-60 90 C 260 200, 520 50, 860 210 C 1180 360, 1420 590, 1780 520 L 1780 990 L -60 990 Z" fill="url(#coolBand2)" opacity="0.42" />
+      </g>
+    </svg>
+    <!-- Top Minimal Masthead -->
+    <header class="topbar">
+      <div class="brand-lockup">
+        <img class="app-icon" src="../../docs/assets/app-icon.png" alt="Snapcut" />
+        <div class="brand-text">
+          <div class="brand-title">
+            <span class="version-chip">v0.8.5</span>
+            <span>零污染多模态上下文</span>
+          </div>
+          <div class="brand-subtitle">
+            边录边说离线转写<span class="sep">·</span>Desktop Grab 语义上下文<span class="sep">·</span>120Hz 智能光圈
+          </div>
+        </div>
+      </div>
+
+      <div class="top-pill snapcut-glass-crystal">
+        <span class="status-dot-green"></span>
+        <span>SpeechTranscriber 端侧离线 · 零输入污染</span>
+      </div>
+    </header>
+
+    <!-- Main 54% / 46% Dual Panel Showcase -->
+    <main class="grid">
+      <!-- ==================== LEFT: Apple Pro Instruments Dark Liquid Glass HUD ==================== -->
+      <section class="hud-panel snapcut-glass-hud">
+        <div class="hud-header">
+          <div class="hud-header-left">
+            <div class="hud-eyebrow">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="2.5" y="5.5" width="13.5" height="13" rx="2.8" fill="#52AEFF" />
+                <path d="M16 10.1l4.4-2.8a1 1 0 0 1 1.54.84v7.72a1 1 0 0 1-1.54.84L16 13.9v-3.8z" fill="#52AEFF" />
+              </svg>
+              <span>「边录边说」声画卡顿对齐时间轴</span>
+            </div>
+            <div class="hud-code-title">
+              <span class="tok-fn">read_capture_text</span><span class="tok-punct">(</span><span class="tok-arg">file_path=</span><span class="tok-str">"Snapcut_2026-12-27.mp4"</span><span class="tok-punct">)</span>
+            </div>
+          </div>
+
+          <div class="hud-token-badge">
+            <span class="dot"></span>
+            <span>0 Vision Tokens · 离线转写</span>
+          </div>
+        </div>
+
+        <div class="timeline-shell">
+          <!-- Continuous Freeze Vertical Band aligned from 1.85s to 2.53s -->
+          <div class="freeze-curtain">
+            <div class="freeze-curtain-band"></div>
+          </div>
+
+          <!-- Precision Time Ruler -->
+          <div class="ruler-row">
+            <div class="ruler-gutter">Timeline · 8.4s</div>
+            <div class="ruler-track" id="ruler-track">
+              <span class="ruler-label start snapcut-tabular" style="left: 0%">0.0s</span>
+              <span class="ruler-label snapcut-tabular" style="left: 23.81%">2.0s</span>
+              <span class="ruler-label snapcut-tabular" style="left: 47.62%">4.0s</span>
+              <span class="ruler-label snapcut-tabular" style="left: 71.43%">6.0s</span>
+              <span class="ruler-label end snapcut-tabular" style="left: 100%">8.4s</span>
+            </div>
+          </div>
+
+          <!-- Track 1: Motion Energy & Freeze -->
+          <div class="track track-motion">
+            <div class="track-meta">
+              <div class="track-meta-top">
+                <div class="track-title">
+                  <span class="swatch" style="background: #30D158;"></span>
+                  <span>运动能量</span>
+                </div>
+                <div class="track-sub">帧差频谱 · 冻结检测</div>
+              </div>
+              <div class="track-stat snapcut-tabular">
+                avg 0.31<br />peak 0.90
+              </div>
+            </div>
+
+            <div class="track-stage">
+              <div class="vgrid" style="left: 23.81%"></div>
+              <div class="vgrid" style="left: 47.62%"></div>
+              <div class="vgrid" style="left: 71.43%"></div>
+              <div class="hgrid" style="top: 30%"></div>
+              <div class="hgrid" style="top: 60%"></div>
+              <span class="yaxis-lbl snapcut-tabular" style="top: 26%">1.0</span>
+              <span class="yaxis-lbl snapcut-tabular" style="top: 56%">0.5</span>
+              <span class="yaxis-lbl snapcut-tabular" style="bottom: 14px">0.0</span>
+
+              <div class="freeze-tag snapcut-tabular">
+                <span class="fdot"></span>
+                <span>冻结 680ms</span>
+              </div>
+              <div class="freeze-range-note snapcut-tabular">1.85s–2.53s</div>
+
+              <svg class="spectrum-svg" id="spectrum-svg" viewBox="0 0 694 158" preserveAspectRatio="none"></svg>
+            </div>
+          </div>
+
+          <!-- Track 2: Interaction Events -->
+          <div class="track track-events">
+            <div class="track-meta">
+              <div class="track-meta-top">
+                <div class="track-title">
+                  <span class="swatch" style="background: #0A84FF;"></span>
+                  <span>交互事件</span>
+                </div>
+                <div class="track-sub">CGEvent 语义轨</div>
+              </div>
+              <div class="track-stat snapcut-tabular">
+                3 events<br />1 drag stall
+              </div>
+            </div>
+
+            <div class="track-stage">
+              <div class="vgrid" style="left: 23.81%"></div>
+              <div class="vgrid" style="left: 47.62%"></div>
+              <div class="vgrid" style="left: 71.43%"></div>
+              <div class="event-spine"></div>
+
+              <!-- click @ 0.40s -->
+              <div class="ev-stem" style="left: 4.76%; height: 26px;"></div>
+              <div class="ev-marker ev-dot-click" style="left: 4.76%;"></div>
+              <div class="ev-label click-label">
+                <div class="ev-label-top">click <span class="ev-time snapcut-tabular">0.40s</span></div>
+                <div class="ev-label-sub snapcut-tabular">(286, 124)</div>
+              </div>
+
+              <!-- drag @ 1.70s - 2.34s -->
+              <div class="drag-connector"></div>
+              <div class="ev-drag-bar"></div>
+              <div class="ev-label drag-label">
+                <div class="ev-label-top">drag <span class="ev-time snapcut-tabular">1.70s–2.34s</span></div>
+                <div class="ev-label-sub snapcut-tabular">(412,188)→(780,192) · 640ms</div>
+              </div>
+              <div class="align-note">↕ 与上方冻结垂直对齐</div>
+
+              <!-- double_click @ 5.12s -->
+              <div class="ev-stem" style="left: 60.95%; height: 27px;"></div>
+              <div class="ev-marker ev-dot-dbl" style="left: 60.95%;"></div>
+              <div class="ev-label dbl-label">
+                <div class="ev-label-top">double_click <span class="ev-time snapcut-tabular">5.12s</span></div>
+                <div class="ev-label-sub snapcut-tabular">(540, 212) · 展开后弹回</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Track 3: Time-aligned Offline Transcript -->
+          <div class="track track-voice">
+            <div class="track-meta">
+              <div class="track-meta-top">
+                <div class="track-title">
+                  <span class="swatch" style="background: #5CE07E;"></span>
+                  <span>离线口述</span>
+                </div>
+                <div class="track-sub">时间对齐转写</div>
+              </div>
+              <div class="track-stat">
+                &lt;id&gt;.transcript<br />.json
+              </div>
+            </div>
+
+            <div class="track-stage">
+              <div class="vgrid" style="left: 23.81%"></div>
+              <div class="vgrid" style="left: 47.62%"></div>
+              <div class="vgrid" style="left: 71.43%"></div>
+
+              <!-- Exact timeline alignment bars -->
+              <div class="voice-spans-row">
+                <span class="voice-span-ts snapcut-tabular" style="left: 3.57%;">0.30s – 2.85s</span>
+                <div class="voice-span" style="left: 3.57%; width: 30.36%;">
+                  <div class="voice-span-waves" id="wave-1"></div>
+                </div>
+
+                <span class="voice-span-ts snapcut-tabular" style="left: 57.14%;">4.80s – 7.10s</span>
+                <div class="voice-span" style="left: 57.14%; width: 27.38%;">
+                  <div class="voice-span-waves" id="wave-2"></div>
+                </div>
+              </div>
+
+              <!-- Connector drops from spans to transcript cards -->
+              <div class="drop-line" style="left: 18.75%; top: 33px; height: 23px;"></div>
+              <div class="drop-line" style="left: 70.83%; top: 33px; height: 112px;"></div>
+
+              <!-- Utterance Card 1 -->
+              <div class="utterance-card u1">
+                <div class="utterance-head">
+                  <div class="utterance-ts snapcut-tabular">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="8.6" y="2.8" width="6.8" height="11.4" rx="3.4" fill="#5CE07E" />
+                      <path d="M5.6 11.4a6.4 6.4 0 0 0 12.8 0" stroke="#5CE07E" stroke-width="2" stroke-linecap="round" />
+                      <path d="M12 17.8v3.2M9 21h6" stroke="#5CE07E" stroke-width="2" stroke-linecap="round" />
+                    </svg>
+                    <span>[0.30s – 2.85s]</span>
+                  </div>
+                  <span class="utterance-link-chip red">对齐冻结 680ms</span>
+                </div>
+                <div class="utterance-quote">“我把顶栏往右拖到这里的时候，界面明显卡住了半秒多...”</div>
+              </div>
+
+              <!-- Utterance Card 2 -->
+              <div class="utterance-card u2">
+                <div class="utterance-head">
+                  <div class="utterance-ts snapcut-tabular">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="8.6" y="2.8" width="6.8" height="11.4" rx="3.4" fill="#5CE07E" />
+                      <path d="M5.6 11.4a6.4 6.4 0 0 0 12.8 0" stroke="#5CE07E" stroke-width="2" stroke-linecap="round" />
+                      <path d="M12 17.8v3.2M9 21h6" stroke="#5CE07E" stroke-width="2" stroke-linecap="round" />
+                    </svg>
+                    <span>[4.80s – 7.10s]</span>
+                  </div>
+                  <span class="utterance-link-chip blue">对齐 double_click</span>
+                </div>
+                <div class="utterance-quote">“双击展开之后又自动弹回原位了，帮我看看拖拽状态机”</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Compact Apple Instruments Spec Strip -->
+          <div class="inspector-strip">
+            <div class="ins-cell">
+              <div class="ins-k">输入协议</div>
+              <div class="ins-v">.mp4 + .json</div>
+            </div>
+            <div class="ins-cell">
+              <div class="ins-k">采样精度</div>
+              <div class="ins-v snapcut-tabular">60 fps 帧差包络</div>
+            </div>
+            <div class="ins-cell">
+              <div class="ins-k">语音引擎</div>
+              <div class="ins-v">SpeechTranscriber</div>
+            </div>
+            <div class="ins-cell">
+              <div class="ins-k">视觉 Token 消耗</div>
+              <div class="ins-v ok snapcut-tabular">0 Tokens</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Bottom Summary Footer -->
+        <footer class="hud-footer">
+          <div class="hud-chips">
+            <div class="inst-chip">
+              <span class="chip-dot" style="background: #0A84FF;"></span>
+              <span>活跃区间</span>
+              <strong class="snapcut-tabular">2 段</strong>
+            </div>
+            <div class="inst-chip">
+              <span class="chip-dot" style="background: #FF453A;"></span>
+              <span>冻结卡顿</span>
+              <strong class="snapcut-tabular">1 处 (680ms)</strong>
+            </div>
+            <div class="inst-chip roi">
+              <span class="chip-dot" style="background: #FF9F0A;"></span>
+              <span>suggested_crop_roi</span>
+              <strong class="snapcut-tabular">[0.16, 0.12, 0.52, 0.38]</strong>
+            </div>
+          </div>
+          <div class="hud-caption">
+            <span>仅发 .mp4 路径给 AI · 聊天输入框零文字污染</span>
+            <span class="snapcut-tabular">端侧离线处理 · 零音频上传</span>
+          </div>
+        </footer>
+      </section>
+
+      <!-- ==================== RIGHT: Desktop Grab + QR Quick Action ==================== -->
+      <div class="right-col">
+        <!-- Upper Card: Desktop Grab -->
+        <section class="light-card card-grab">
+          <div class="card-head">
+            <div class="card-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M6.8 3.2v1.8M3.2 6.8h1.8M10.4 6.8h1.8M4.3 4.3l1.25 1.25" stroke="#007AFF" stroke-width="2" stroke-linecap="round" />
+                <path d="M8.6 8.6l4.6 11.2c.25.6 1.12.57 1.33-.05l1.36-4 4-1.36c.62-.21.65-1.08.05-1.33L8.6 8.6z" fill="#007AFF" stroke="#007AFF" stroke-width="0.6" stroke-linejoin="round" />
+              </svg>
+              <span>Desktop Grab · 零污染截图语义上下文</span>
+            </div>
+            <span class="card-meta-pill snapcut-tabular">AXUIElement · ≤120ms</span>
+          </div>
+
+          <div class="grab-stage">
+            <!-- Authentic light macOS Browser snippet -->
+            <div class="browser-win">
+              <div class="browser-bar">
+                <div class="traffic-lights">
+                  <span class="tl tl-r"></span>
+                  <span class="tl tl-y"></span>
+                  <span class="tl tl-g"></span>
+                </div>
+                <div class="url-bar">
+                  <span>https://app.example.com/billing?token=<span class="url-secret">sk_live_4f9a…</span></span>
+                </div>
+              </div>
+
+              <div class="browser-body">
+                <div class="billing-left">
+                  <div class="plan-tabs">
+                    <span class="plan-tab">基础版</span>
+                    <span class="plan-tab active">专业版</span>
+                  </div>
+                  <div class="pw-mock">
+                    <div class="pw-box">
+                      <span>账户密码</span>
+                      <span class="pw-dots">••••••••</span>
+                    </div>
+                    <span class="pw-skip">绝不采集值</span>
+                  </div>
+                  <div class="billing-desc">按年订阅 · 自动附带页面控件树与脱敏 URL</div>
+                </div>
+
+                <div class="billing-right">
+                  <div class="price-line">
+                    <span class="price-amt snapcut-tabular">¥199</span>
+                    <span class="price-unit">/ 年</span>
+                  </div>
+
+                  <div class="selected-wrap">
+                    <div class="sel-badge">#checkout-submit</div>
+                    <div class="pay-btn">确认支付</div>
+                    <div class="sel-box">
+                      <span class="sel-handle h-tl"></span>
+                      <span class="sel-handle h-tc"></span>
+                      <span class="sel-handle h-tr"></span>
+                      <span class="sel-handle h-ml"></span>
+                      <span class="sel-handle h-mr"></span>
+                      <span class="sel-handle h-bl"></span>
+                      <span class="sel-handle h-bc"></span>
+                      <span class="sel-handle h-br"></span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Semantic link beam -->
+            <div class="grab-link-row">
+              <div class="grab-link-stem"></div>
+            </div>
+
+            <!-- Dark HUD Context JSON Card -->
+            <div class="json-hud">
+              <div class="json-hud-bar">
+                <div class="json-hud-file">
+                  <span>&lt;id&gt;.context.json</span>
+                  <span class="dim">· ≤120ms 后台异步</span>
+                </div>
+                <div class="json-hud-tag">
+                  <span class="gdot"></span>
+                  <span>敏感参数已脱敏</span>
+                </div>
+              </div>
+              <pre class="json-body">{
+  <span class="tok-key">"page_url"</span>: <span class="tok-str-json">"https://app.example.com/billing?token=<span class="tok-redacted">[REDACTED]</span>"</span>,
+  <span class="tok-key">"controls"</span>: [
+    { <span class="tok-key">"role"</span>: <span class="tok-str-json">"button"</span>, <span class="tok-key">"id"</span>: <span class="tok-str">"#checkout-submit"</span>, <span class="tok-key">"title"</span>: <span class="tok-str-json">"确认支付"</span> },
+    { <span class="tok-key">"role"</span>: <span class="tok-str-json">"tab"</span>,    <span class="tok-key">"id"</span>: <span class="tok-str">"#plan-pro"</span>,        <span class="tok-key">"title"</span>: <span class="tok-str-json">"专业版"</span> }
+  ]
+}</pre>
+            </div>
+          </div>
+
+          <div class="grab-footer">
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" fill="#1FB83A" />
+              <path d="M7.5 12.4l3 3 6-6.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span>绝不读取密码框 / 输入框值 · URL 敏感参数自动 [REDACTED]</span>
+          </div>
+        </section>
+
+        <!-- Lower Card: 120Hz Smart Aperture & 38pt QR Quick Action Pill -->
+        <section class="light-card card-qr">
+          <div class="card-head">
+            <div class="card-title">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="3" y="3" width="7.2" height="7.2" rx="1.4" stroke="#007AFF" stroke-width="2" />
+                <rect x="5.4" y="5.4" width="2.4" height="2.4" rx="0.4" fill="#007AFF" />
+                <rect x="13.8" y="3" width="7.2" height="7.2" rx="1.4" stroke="#007AFF" stroke-width="2" />
+                <rect x="16.2" y="5.4" width="2.4" height="2.4" rx="0.4" fill="#007AFF" />
+                <rect x="3" y="13.8" width="7.2" height="7.2" rx="1.4" stroke="#007AFF" stroke-width="2" />
+                <rect x="5.4" y="16.2" width="2.4" height="2.4" rx="0.4" fill="#007AFF" />
+                <rect x="13.2" y="13.2" width="3" height="3" rx="0.5" fill="#007AFF" />
+                <rect x="18" y="13.2" width="3" height="3" rx="0.5" fill="#007AFF" />
+                <rect x="13.2" y="18" width="3" height="3" rx="0.5" fill="#007AFF" />
+                <rect x="18" y="18" width="3" height="3" rx="0.5" fill="#007AFF" />
+              </svg>
+              <span>120Hz 智能光圈 · 二维码悬停液态玻璃浮条</span>
+            </div>
+            <span class="card-meta-pill">F1 悬停即出</span>
+          </div>
+
+          <div class="qr-stage">
+            <!-- Faint document texture behind glass so optical blur is tangible -->
+            <div class="qr-bg-doc">
+              <div class="qr-bg-lines">
+                <div class="qr-bg-line" style="width: 72%;"></div>
+                <div class="qr-bg-line" style="width: 96%;"></div>
+                <div class="qr-bg-line" style="width: 58%;"></div>
+                <div class="qr-bg-line" style="width: 82%; margin-top: 22px;"></div>
+                <div class="qr-bg-line" style="width: 48%;"></div>
+              </div>
+              <div class="qr-bg-lines" style="align-items: flex-end;">
+                <div class="qr-bg-line" style="width: 64%;"></div>
+                <div class="qr-bg-line" style="width: 88%;"></div>
+                <div class="qr-bg-line" style="width: 52%;"></div>
+                <div class="qr-bg-line" style="width: 92%; margin-top: 22px;"></div>
+                <div class="qr-bg-line" style="width: 60%;"></div>
+              </div>
+            </div>
+
+            <!-- Optical QR selection box -->
+            <div class="qr-anchor-wrap">
+              <div class="qr-dim-badge snapcut-tabular">二维码 · 240 × 240</div>
+              <div class="qr-paper">
+                <svg id="qr-svg" viewBox="0 0 29 29" shape-rendering="crispEdges" xmlns="http://www.w3.org/2000/svg"></svg>
+              </div>
+              <!-- Subtle native macOS arrow cursor -->
+              <svg class="qr-cursor" viewBox="0 0 18 22" xmlns="http://www.w3.org/2000/svg">
+                <path d="M1.5 1.2L1.5 17.8L5.6 14.1L8.6 20.1L11.2 18.8L8.3 12.9L14.1 12.9L1.5 1.2Z" fill="#111317" stroke="#FFFFFF" stroke-width="1.35" stroke-linejoin="round" />
+              </svg>
+            </div>
+
+            <!-- 1:1 38pt Single-Line Light Liquid Glass Quick Action Bar -->
+            <div class="qr-pill-shell">
+              <svg class="qr-pill-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <rect x="3" y="3" width="7.2" height="7.2" rx="1.4" stroke="#007AFF" stroke-width="2" />
+                <rect x="5.4" y="5.4" width="2.4" height="2.4" rx="0.4" fill="#007AFF" />
+                <rect x="13.8" y="3" width="7.2" height="7.2" rx="1.4" stroke="#007AFF" stroke-width="2" />
+                <rect x="16.2" y="5.4" width="2.4" height="2.4" rx="0.4" fill="#007AFF" />
+                <rect x="3" y="13.8" width="7.2" height="7.2" rx="1.4" stroke="#007AFF" stroke-width="2" />
+                <rect x="5.4" y="16.2" width="2.4" height="2.4" rx="0.4" fill="#007AFF" />
+                <rect x="13.2" y="13.2" width="3" height="3" rx="0.5" fill="#007AFF" />
+                <rect x="18" y="13.2" width="3" height="3" rx="0.5" fill="#007AFF" />
+                <rect x="13.2" y="18" width="3" height="3" rx="0.5" fill="#007AFF" />
+                <rect x="18" y="18" width="3" height="3" rx="0.5" fill="#007AFF" />
+              </svg>
+              <span class="qr-pill-url">https://github.com/cheney12138/snapcut</span>
+              <span class="qr-pill-divider"></span>
+              <span class="qr-btn qr-btn-copy">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <rect x="9" y="8" width="11" height="13" rx="2.4" stroke="#14161A" stroke-width="2" />
+                  <path d="M15.5 8V5.6A2.1 2.1 0 0 0 13.4 3.5H6.1A2.1 2.1 0 0 0 4 5.6v9.8a2.1 2.1 0 0 0 2.1 2.1H9" stroke="#14161A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>复制</span>
+              </span>
+              <span class="qr-btn qr-btn-open">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M18.2 13.5v4.3a2.4 2.4 0 0 1-2.4 2.4H6.2a2.4 2.4 0 0 1-2.4-2.4V8.2a2.4 2.4 0 0 1 2.4-2.4h4.3" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M14.2 3.8h6v6M20.2 3.8l-8.4 8.4" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>打开链接</span>
+              </span>
+            </div>
+          </div>
+
+          <div class="qr-footer">
+            <span>按 F1 悬停即出 · 单行不换行 · 静默无快门声</span>
+            <span class="qr-footer-spec">38pt · fixedLightCrystalBlur</span>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script>
+    // 1. Build minor & major ticks on timeline ruler (0.0s .. 8.4s)
+    (function buildRuler() {
+      const ruler = document.getElementById('ruler-track');
+      const total = 8.4;
+      for (let t = 0; t <= total + 0.001; t += 0.4) {
+        const tick = document.createElement('span');
+        const isMajor = Math.abs(Math.round(t / 2) * 2 - t) < 0.05 || Math.abs(t - 8.4) < 0.05;
+        tick.className = 'ruler-tick ' + (isMajor ? 'major' : 'minor');
+        tick.style.left = ((t / total) * 100).toFixed(2) + '%';
+        ruler.appendChild(tick);
+      }
+    })();
+
+    // 2. Build precision Apple Instruments motion spectrum bars (104 bars)
+    (function buildSpectrum() {
+      const svg = document.getElementById('spectrum-svg');
+      const NS = 'http://www.w3.org/2000/svg';
+      const W = 694;
+      const H = 158;
+      const baseY = 136;
+      const maxH = 104;
+      const count = 104;
+      const total = 8.4;
+
+      // Subtle vertical blue-teal gradient for active motion bars
+      const defs = document.createElementNS(NS, 'defs');
+      defs.innerHTML = `
+        <linearGradient id="barGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#5CE0C8" stop-opacity="0.96"/>
+          <stop offset="55%" stop-color="#1E96FF" stop-opacity="0.88"/>
+          <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.48"/>
+        </linearGradient>
+        <linearGradient id="barPeak" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#7EE8FA" stop-opacity="1"/>
+          <stop offset="100%" stop-color="#0A84FF" stop-opacity="0.65"/>
+        </linearGradient>
+      `;
+      svg.appendChild(defs);
+
+      function pseudo(i) {
+        return Math.abs(Math.sin(i * 12.9898 + 78.233) * 43758.5453) % 1;
+      }
+
+      for (let i = 0; i < count; i++) {
+        const t = (i / (count - 1)) * total;
+        const r = pseudo(i);
+        let amp = 0.08 + r * 0.08;
+        let isFreeze = false;
+
+        if (t >= 0.34 && t <= 0.72) {
+          // Click ripple
+          const d = 1 - Math.abs(t - 0.44) / 0.30;
+          amp = 0.22 + Math.max(0, d) * 0.42 + r * 0.12;
+        } else if (t >= 1.62 && t < 1.85) {
+          // Drag onset spike
+          const d = (t - 1.62) / 0.23;
+          amp = 0.50 + Math.sin(d * Math.PI * 0.7) * 0.36 + r * 0.08;
+        } else if (t >= 1.85 && t <= 2.53) {
+          // Exact 680ms freeze flatline
+          amp = 0.025 + r * 0.014;
+          isFreeze = true;
+        } else if (t > 2.53 && t <= 3.18) {
+          // Post-freeze catch-up burst
+          const d = 1 - (t - 2.53) / 0.65;
+          amp = 0.18 + Math.pow(d, 1.3) * 0.66 + r * 0.10;
+        } else if (t >= 4.96 && t <= 5.58) {
+          // Double-click expand
+          const d = 1 - Math.abs(t - 5.16) / 0.38;
+          amp = 0.20 + Math.max(0, d) * 0.58 + r * 0.11;
+        } else if (t > 5.58 && t <= 6.28) {
+          // Snap-back rebound
+          const d = 1 - (t - 5.58) / 0.70;
+          amp = 0.14 + Math.max(0, d) * 0.34 + r * 0.09;
+        } else if (t >= 7.0) {
+          amp = 0.05 + r * 0.07;
+        }
+
+        amp = Math.min(0.95, amp);
+        const x = (i / (count - 1)) * (W - 2) + 1;
+        const barH = Math.max(2.5, amp * maxH);
+        const rect = document.createElementNS(NS, 'rect');
+        rect.setAttribute('x', (x - 1.25).toFixed(2));
+        rect.setAttribute('y', (baseY - barH).toFixed(2));
+        rect.setAttribute('width', '2.5');
+        rect.setAttribute('height', barH.toFixed(2));
+        rect.setAttribute('rx', '1.25');
+        rect.setAttribute('fill', isFreeze ? 'rgba(255, 69, 58, 0.72)' : (amp > 0.70 ? 'url(#barPeak)' : 'url(#barGrad)'));
+        svg.appendChild(rect);
+      }
+
+      // Crisp 0.5px baseline
+      const base = document.createElementNS(NS, 'line');
+      base.setAttribute('x1', '0');
+      base.setAttribute('x2', String(W));
+      base.setAttribute('y1', String(baseY + 1));
+      base.setAttribute('y2', String(baseY + 1));
+      base.setAttribute('stroke', 'rgba(255,255,255,0.12)');
+      base.setAttribute('stroke-width', '0.75');
+      svg.appendChild(base);
+    })();
+
+    // 3. Tiny acoustic waveform ticks inside aligned voice spans
+    (function buildVoiceWaves() {
+      function fill(id, n, seed) {
+        const el = document.getElementById(id);
+        for (let i = 0; i < n; i++) {
+          const s = document.createElement('span');
+          const v = Math.abs(Math.sin((i + seed) * 1.93) * Math.cos((i + seed) * 0.67));
+          const h = Math.round(3 + v * 6.5);
+          s.style.height = h + 'px';
+          s.style.opacity = (0.45 + v * 0.5).toFixed(2);
+          el.appendChild(s);
+        }
+      }
+      fill('wave-1', 36, 1.4);
+      fill('wave-2', 32, 7.1);
+    })();
+
+    // 4. Deterministic real-looking 29x29 QR Code SVG (Version 3 structure)
+    (function buildQR() {
+      const svg = document.getElementById('qr-svg');
+      const NS = 'http://www.w3.org/2000/svg';
+      const N = 29;
+      const grid = Array.from({ length: N }, () => Array(N).fill(null));
+
+      function drawFinder(r0, c0) {
+        for (let r = -1; r <= 7; r++) {
+          for (let c = -1; c <= 7; c++) {
+            const rr = r0 + r, cc = c0 + c;
+            if (rr < 0 || rr >= N || cc < 0 || cc >= N) continue;
+            if (r === -1 || r === 7 || c === -1 || c === 7) {
+              grid[rr][cc] = 0;
+            } else if (r === 0 || r === 6 || c === 0 || c === 6) {
+              grid[rr][cc] = 1;
+            } else if (r >= 2 && r <= 4 && c >= 2 && c <= 4) {
+              grid[rr][cc] = 1;
+            } else {
+              grid[rr][cc] = 0;
+            }
+          }
+        }
+      }
+
+      drawFinder(0, 0);
+      drawFinder(0, N - 7);
+      drawFinder(N - 7, 0);
+
+      // Alignment pattern (Version 3 at 20,20)
+      for (let r = 18; r <= 22; r++) {
+        for (let c = 18; c <= 22; c++) {
+          const dr = Math.abs(r - 20), dc = Math.abs(c - 20);
+          grid[r][c] = (Math.max(dr, dc) === 2 || (dr === 0 && dc === 0)) ? 1 : 0;
+        }
+      }
+
+      // Timing patterns
+      for (let i = 8; i < N - 8; i++) {
+        grid[6][i] = i % 2 === 0 ? 1 : 0;
+        grid[i][6] = i % 2 === 0 ? 1 : 0;
+      }
+
+      // Dark module
+      grid[N - 8][8] = 1;
+
+      // Deterministic data fill matching crisp QR density
+      for (let r = 0; r < N; r++) {
+        for (let c = 0; c < N; c++) {
+          if (grid[r][c] !== null) continue;
+          const h = Math.sin(r * 127.1 + c * 311.7 + 19.4) * 43758.5453;
+          const v = h - Math.floor(h);
+          grid[r][c] = v > 0.46 ? 1 : 0;
+        }
+      }
+
+      for (let r = 0; r < N; r++) {
+        for (let c = 0; c < N; c++) {
+          if (grid[r][c] === 1) {
+            const rect = document.createElementNS(NS, 'rect');
+            rect.setAttribute('x', c);
+            rect.setAttribute('y', r);
+            rect.setAttribute('width', '1');
+            rect.setAttribute('height', '1');
+            rect.setAttribute('fill', '#111317');
+            svg.appendChild(rect);
+          }
+        }
+      }
+    })();
+  </script>
+</body>
+</html>

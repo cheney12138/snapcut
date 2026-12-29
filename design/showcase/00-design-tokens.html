@@ -1,0 +1,2291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=1680, initial-scale=1.0" />
+<title>Snapcut Design Tokens — Visual Specimen</title>
+<link rel="stylesheet" href="../tokens.css" />
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  html, body {
+    width: 1680px;
+    height: 1120px;
+    overflow: hidden;
+    background: #F5F5F7;
+    font-family: var(--font-sans);
+    color: var(--dt-label-1);
+  }
+
+  .canvas {
+    position: relative;
+    width: 1680px;
+    height: 1120px;
+    padding: 20px 32px 22px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    background:
+      radial-gradient(900px 320px at 50% -110px, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 70%),
+      radial-gradient(760px 360px at 14% 0%, rgba(0, 122, 255, 0.032) 0%, rgba(0, 122, 255, 0) 65%),
+      radial-gradient(760px 360px at 88% 4%, rgba(255, 160, 80, 0.035) 0%, rgba(255, 160, 80, 0) 65%),
+      #F5F5F7;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Header (~62px)
+   * -------------------------------------------------------------------------- */
+  .header {
+    height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 2px;
+    flex-shrink: 0;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .brand-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
+    display: block;
+    box-shadow:
+      0 0.5px 1.5px rgba(0, 0, 0, 0.16),
+      0 4px 12px rgba(0, 0, 0, 0.12);
+    border: 0.5px solid rgba(0, 0, 0, 0.08);
+    flex-shrink: 0;
+  }
+
+  .brand-titles {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .brand-title {
+    font-family: var(--font-display);
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.028em;
+    line-height: 1.1;
+    color: rgba(0, 0, 0, 0.90);
+  }
+
+  .brand-subtitle {
+    font-size: 12px;
+    font-weight: 450;
+    color: var(--dt-label-2);
+    letter-spacing: -0.006em;
+  }
+
+  .brand-subtitle .mono {
+    color: rgba(0, 0, 0, 0.68);
+    font-size: 11px;
+  }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .header-meta {
+    font-size: 11px;
+    color: var(--dt-label-3);
+    letter-spacing: 0.01em;
+  }
+
+  .version-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.86);
+    border: 0.5px solid rgba(0, 0, 0, 0.10);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.78);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .version-dot {
+    width: 6.5px;
+    height: 6.5px;
+    border-radius: 50%;
+    background: var(--dt-ok);
+    flex-shrink: 0;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Section Label Strip
+   * -------------------------------------------------------------------------- */
+  .section {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 3px;
+    height: 17px;
+  }
+
+  .section-title {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.005em;
+    color: rgba(0, 0, 0, 0.78);
+  }
+
+  .sec-idx {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 4.5px;
+    background: rgba(0, 0, 0, 0.07);
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(0, 0, 0, 0.72);
+  }
+
+  .section-note {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--dt-label-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Section A: 5-Tier Physical Liquid Glass Materials on Morning Wallpaper
+   * -------------------------------------------------------------------------- */
+  .glass-stage {
+    position: relative;
+    height: 238px;
+    border-radius: 18px;
+    overflow: hidden;
+    background:
+      radial-gradient(62% 135% at 15% 4%, rgba(16, 114, 232, 0.94) 0%, rgba(56, 148, 244, 0.62) 40%, rgba(120, 186, 248, 0) 76%),
+      radial-gradient(48% 120% at 88% 14%, rgba(255, 198, 142, 0.88) 0%, rgba(254, 222, 188, 0.56) 44%, rgba(255, 236, 214, 0) 78%),
+      radial-gradient(54% 110% at 48% 58%, rgba(246, 250, 255, 0.92) 0%, rgba(226, 239, 255, 0.58) 46%, rgba(210, 228, 248, 0) 78%),
+      radial-gradient(52% 100% at 12% 96%, rgba(82, 162, 246, 0.86) 0%, rgba(136, 196, 252, 0.42) 52%, rgba(180, 218, 254, 0) 82%),
+      radial-gradient(52% 98% at 92% 92%, rgba(232, 222, 212, 0.92) 0%, rgba(228, 228, 236, 0.50) 58%, rgba(220, 226, 238, 0) 88%),
+      linear-gradient(122deg, #4B9EF2 0%, #8AC2F6 34%, #DAE8F7 56%, #F6E5D4 82%, #EAE3DC 100%);
+    box-shadow:
+      inset 0 0 0 0.5px rgba(0, 0, 0, 0.08),
+      inset 0 1px 0 rgba(255, 255, 255, 0.45),
+      0 1px 3px rgba(0, 0, 0, 0.06),
+      0 10px 28px rgba(0, 0, 0, 0.06);
+    padding: 20px 22px;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 16px;
+    align-items: stretch;
+  }
+
+  /* Subtle background windows for real refraction contrast */
+  .mock-win {
+    position: absolute;
+    pointer-events: none;
+    border-radius: 12px;
+    filter: blur(3.8px);
+    opacity: 0.58;
+    overflow: hidden;
+  }
+
+  .mock-win-light {
+    left: 38px;
+    top: 26px;
+    width: 610px;
+    height: 196px;
+    background: linear-gradient(155deg, rgba(255, 255, 255, 0.78) 0%, rgba(238, 244, 252, 0.60) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    box-shadow: 0 10px 30px rgba(0, 20, 60, 0.14);
+  }
+
+  .mock-win-dark {
+    right: 42px;
+    top: 32px;
+    width: 620px;
+    height: 190px;
+    background: linear-gradient(155deg, rgba(22, 26, 36, 0.82) 0%, rgba(14, 17, 24, 0.76) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  }
+
+  .mock-bar {
+    height: 22px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 11px;
+    border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+  }
+
+  .mock-win-dark .mock-bar {
+    border-bottom-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .mock-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+  }
+
+  .mock-lines {
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  .mock-line {
+    height: 9px;
+    border-radius: 4.5px;
+    background: rgba(0, 0, 0, 0.12);
+  }
+
+  .mock-win-dark .mock-line {
+    background: rgba(255, 255, 255, 0.22);
+  }
+
+  .mock-accent-band {
+    height: 26px;
+    border-radius: 6px;
+    background: rgba(0, 122, 255, 0.34);
+    width: 68%;
+  }
+
+  .mock-warm-band {
+    height: 12px;
+    border-radius: 5px;
+    background: rgba(255, 149, 0, 0.48);
+    width: 44%;
+  }
+
+  .glass-card {
+    position: relative;
+    z-index: 2;
+    border-radius: var(--r-xl);
+    padding: 14px 15px 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    overflow: hidden;
+  }
+
+  /* Inset.installHighlight specular top edge */
+  .glass-card::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 1px;
+    background: linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.60) 12%, rgba(255,255,255,0.60) 88%, rgba(255,255,255,0) 100%);
+    pointer-events: none;
+  }
+
+  .glass-card.is-dark::before {
+    background: linear-gradient(90deg, rgba(255,255,255,0) 0%, rgba(255,255,255,0.22) 12%, rgba(255,255,255,0.22) 88%, rgba(255,255,255,0) 100%);
+  }
+
+  /* Tier 2: mat.card (adaptive following system appearance) */
+  .mat-card-adaptive {
+    background: linear-gradient(180deg, rgba(247, 248, 252, 0.50) 0%, rgba(236, 239, 246, 0.44) 100%);
+    backdrop-filter: blur(22px) saturate(172%);
+    -webkit-backdrop-filter: blur(22px) saturate(172%);
+    border: 0.5px solid rgba(0, 0, 0, 0.14);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.58),
+      var(--shadow-pill);
+    color: var(--dt-label-1);
+  }
+
+  /* Tier 3: mat.window (.sidebar window frosting) */
+  .mat-window-sidebar {
+    background: linear-gradient(180deg, rgba(242, 243, 247, 0.68) 0%, rgba(234, 236, 242, 0.62) 100%);
+    backdrop-filter: blur(34px) saturate(152%);
+    -webkit-backdrop-filter: blur(34px) saturate(152%);
+    border: none;
+    box-shadow:
+      inset 0 0 0 0.5px rgba(255, 255, 255, 0.50),
+      0 1px 3px rgba(0, 0, 0, 0.12),
+      0 8px 24px rgba(0, 0, 0, 0.15);
+    color: var(--dt-label-1);
+  }
+
+  /* Override crystal/frosted border guarantee explicitly */
+  .glass-card.snapcut-glass-crystal {
+    border: none;
+    color: var(--dt-label-1);
+  }
+
+  .glass-card.snapcut-glass-frosted {
+    color: var(--dt-label-1);
+  }
+
+  .gc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .gc-tier {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 7px;
+    border-radius: 5px;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    background: rgba(0, 0, 0, 0.075);
+    color: rgba(0, 0, 0, 0.68);
+  }
+
+  .is-dark .gc-tier {
+    background: rgba(255, 255, 255, 0.13);
+    color: rgba(255, 255, 255, 0.86);
+  }
+
+  .gc-tag {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.56);
+    background: rgba(255, 255, 255, 0.58);
+    border: 0.5px solid rgba(0, 0, 0, 0.07);
+    padding: 2px 6px;
+    border-radius: 4.5px;
+  }
+
+  .is-dark .gc-tag {
+    color: rgba(255, 255, 255, 0.72);
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .gc-mid {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin: 6px 0 4px;
+  }
+
+  .gc-name {
+    font-family: var(--font-mono);
+    font-size: 13px;
+    font-weight: 650;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+    color: rgba(0, 0, 0, 0.90);
+    white-space: nowrap;
+  }
+
+  .gc-name.compact {
+    font-size: 12.2px;
+  }
+
+  .is-dark .gc-name {
+    color: var(--dt-dark-label-1);
+  }
+
+  .gc-desc {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(0, 0, 0, 0.64);
+    line-height: 1.32;
+  }
+
+  .is-dark .gc-desc {
+    color: var(--dt-dark-label-2);
+  }
+
+  .gc-foot {
+    border-top: 0.5px solid rgba(0, 0, 0, 0.10);
+    padding-top: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .is-dark .gc-foot {
+    border-top-color: rgba(255, 255, 255, 0.13);
+  }
+
+  .gc-spec {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: rgba(0, 0, 0, 0.58);
+    line-height: 1.25;
+  }
+
+  .is-dark .gc-spec {
+    color: rgba(255, 255, 255, 0.60);
+  }
+
+  .gc-use {
+    font-size: 10.5px;
+    color: rgba(0, 0, 0, 0.72);
+    font-weight: 500;
+    line-height: 1.25;
+  }
+
+  .is-dark .gc-use {
+    color: rgba(255, 255, 255, 0.80);
+  }
+
+  /* --------------------------------------------------------------------------
+   * Middle Grid (Section B 55% + Section C 45%)
+   * -------------------------------------------------------------------------- */
+  .middle-grid {
+    display: grid;
+    grid-template-columns: 1.22fr 1fr;
+    gap: 16px;
+    height: 454px;
+    flex-shrink: 0;
+  }
+
+  .panel-col {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .white-card {
+    background: var(--sc-surface);
+    border: 0.5px solid var(--dt-settings-card-stroke);
+    border-radius: var(--r-xxl);
+    box-shadow:
+      0 1px 2px rgba(0, 0, 0, 0.035),
+      0 6px 20px rgba(0, 0, 0, 0.035);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .card-fill {
+    flex: 1;
+    justify-content: space-between;
+  }
+
+  .sub-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 9px;
+  }
+
+  .sub-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: rgba(0, 0, 0, 0.72);
+    letter-spacing: -0.005em;
+  }
+
+  .sub-label-hint {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--dt-label-3);
+  }
+
+  .h-divider {
+    height: 0.5px;
+    background: var(--dt-hair);
+    margin: 12px 0;
+    flex-shrink: 0;
+  }
+
+  /* Section B: Accent */
+  .accent-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 1.15fr 0.85fr 0.85fr 0.85fr 0.85fr;
+    gap: 9px;
+  }
+
+  .swatch-tile {
+    border-radius: var(--r-lg);
+    overflow: hidden;
+    border: 0.5px solid rgba(0, 0, 0, 0.08);
+    background: #FFFFFF;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .swatch-color {
+    height: 46px;
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    padding: 6px 8px;
+  }
+
+  .swatch-badge {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.92);
+    letter-spacing: 0.03em;
+  }
+
+  .swatch-badge.dark-ink {
+    color: var(--dt-accent);
+  }
+
+  .swatch-meta {
+    padding: 6px 8px 7px;
+    display: flex;
+    flex-direction: column;
+    gap: 1.5px;
+    background: #FFFFFF;
+  }
+
+  .swatch-name {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--dt-label-1);
+    white-space: nowrap;
+  }
+
+  .swatch-hex {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--dt-label-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* Section B: Semantic Status */
+  .status-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+
+  .status-card {
+    border-radius: var(--r-lg);
+    border: 0.5px solid rgba(0, 0, 0, 0.08);
+    background: var(--sc-surface-muted);
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .status-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+
+  .status-token {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--dt-label-1);
+  }
+
+  .status-bars {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+
+  .status-pair {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .status-chip {
+    height: 18px;
+    border-radius: 4.5px;
+    display: flex;
+    align-items: center;
+    padding: 0 6px;
+    font-family: var(--font-mono);
+    font-size: 8.5px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.96);
+    letter-spacing: 0.02em;
+  }
+
+  .status-val {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--dt-label-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Section B Bottom Row: Labels + Annotation 5 Colors */
+  .b-bottom-grid {
+    display: grid;
+    grid-template-columns: 1.18fr 1fr;
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  .label-split {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .label-box {
+    border-radius: var(--r-lg);
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    border: 0.5px solid rgba(0, 0, 0, 0.09);
+  }
+
+  .label-box.light {
+    background: #FFFFFF;
+  }
+
+  .label-box.dark {
+    background: var(--sc-surface-dark);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+
+  .label-box-head {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--dt-label-3);
+  }
+
+  .label-box.dark .label-box-head {
+    color: var(--dt-dark-label-3);
+  }
+
+  .label-item {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .label-aa {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.1;
+  }
+
+  .label-spec {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .anno-box {
+    border-radius: var(--r-lg);
+    border: 0.5px solid rgba(0, 0, 0, 0.08);
+    background: var(--sc-surface-muted);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .anno-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .anno-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    flex: 1;
+  }
+
+  .anno-dot {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+  }
+
+  .anno-hex {
+    font-family: var(--font-mono);
+    font-size: 9.2px;
+    color: var(--dt-label-2);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .surface-chips {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 5px;
+    border-top: 0.5px solid var(--dt-hair);
+    padding-top: 8px;
+  }
+
+  .surf-chip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 9.2px;
+    color: var(--dt-label-2);
+  }
+
+  .surf-swatch {
+    width: 12px;
+    height: 12px;
+    border-radius: 3.5px;
+    border: 0.5px solid rgba(0, 0, 0, 0.14);
+    flex-shrink: 0;
+  }
+
+  /* Section C: Stacked Bento Cards */
+  .c-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .c-top {
+    height: 186px;
+    padding: 15px 18px;
+    flex-shrink: 0;
+    justify-content: space-between;
+  }
+
+  .c-bottom {
+    flex: 1;
+    padding: 15px 18px;
+    min-height: 0;
+    justify-content: space-between;
+  }
+
+  .radii-row {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 8px;
+    align-items: end;
+  }
+
+  .radius-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .radius-shape {
+    width: 100%;
+    height: 38px;
+    background: linear-gradient(180deg, rgba(0, 122, 255, 0.08) 0%, rgba(0, 122, 255, 0.13) 100%);
+    border: 1.25px solid rgba(0, 122, 255, 0.52);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 650;
+    color: var(--dt-accent);
+  }
+
+  .radius-name {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    color: var(--dt-label-2);
+    white-space: nowrap;
+  }
+
+  .radius-sub-line {
+    font-family: var(--font-mono);
+    font-size: 9.2px;
+    color: var(--dt-label-3);
+    margin-top: 2px;
+  }
+
+  .spacing-row {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+    align-items: center;
+  }
+
+  .space-item {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .space-track {
+    height: 14px;
+    background: rgba(0, 0, 0, 0.035);
+    border-radius: 3px;
+    display: flex;
+    align-items: center;
+    padding: 0 3px;
+  }
+
+  .space-bar {
+    height: 6px;
+    background: var(--dt-accent);
+    border-radius: 2px;
+    opacity: 0.88;
+  }
+
+  .space-meta {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 9.2px;
+    color: var(--dt-label-2);
+  }
+
+  .space-meta strong {
+    color: var(--dt-label-1);
+    font-weight: 600;
+  }
+
+  /* Section C Bottom: Motion SVG + Shadows */
+  .c-bottom-grid {
+    display: grid;
+    grid-template-columns: 1.08fr 1fr;
+    gap: 14px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .motion-pane {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+    border-right: 0.5px solid var(--dt-hair);
+    padding-right: 14px;
+  }
+
+  .motion-svg-wrap {
+    border-radius: var(--r-lg);
+    background: #F7F8FA;
+    border: 0.5px solid rgba(0, 0, 0, 0.06);
+    padding: 6px 8px 4px;
+  }
+
+  .motion-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    color: var(--dt-label-2);
+  }
+
+  .leg-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .leg-line {
+    width: 11px;
+    height: 2px;
+    border-radius: 1px;
+  }
+
+  .leg-line.dash {
+    background: repeating-linear-gradient(90deg, #0F6B3E 0 4px, transparent 4px 6px);
+  }
+
+  .leg-line.dash-red {
+    background: repeating-linear-gradient(90deg, rgba(255, 59, 48, 0.65) 0 3px, transparent 3px 5.5px);
+  }
+
+  .dur-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .dur-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 19px;
+    padding: 0 6.5px;
+    border-radius: 5px;
+    background: var(--dt-fill-kbd);
+    font-family: var(--font-mono);
+    font-size: 9.2px;
+    color: var(--dt-label-1);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dur-chip.warn {
+    background: var(--dt-error-soft);
+    color: var(--dt-error-ink);
+    font-weight: 600;
+  }
+
+  .shadow-pane {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .shadow-tray {
+    flex: 1;
+    border-radius: var(--r-lg);
+    background: #F1F2F6;
+    border: 0.5px solid rgba(0, 0, 0, 0.055);
+    padding: 12px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 13px 12px;
+    align-content: center;
+  }
+
+  .shadow-tile {
+    height: 54px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.96);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    padding: 0 11px;
+    gap: 3px;
+  }
+
+  .shadow-tile.s-toolbar { box-shadow: var(--shadow-toolbar); }
+  .shadow-tile.s-pill { box-shadow: var(--shadow-pill); }
+  .shadow-tile.s-spotlight { box-shadow: var(--shadow-spotlight); }
+  .shadow-tile.s-popover { box-shadow: var(--shadow-popover); }
+
+  .shadow-name {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 650;
+    color: var(--dt-label-1);
+  }
+
+  .shadow-spec {
+    font-family: var(--font-mono);
+    font-size: 8.8px;
+    color: var(--dt-label-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* --------------------------------------------------------------------------
+   * Section D: 1:1 Real Component Specimens on Morning Wallpaper Strip
+   * -------------------------------------------------------------------------- */
+  .comp-stage {
+    position: relative;
+    height: 232px;
+    border-radius: 18px;
+    overflow: hidden;
+    background:
+      radial-gradient(58% 150% at 12% 8%, rgba(22, 120, 236, 0.88) 0%, rgba(76, 160, 246, 0.54) 44%, rgba(130, 192, 248, 0) 78%),
+      radial-gradient(46% 130% at 88% 18%, rgba(255, 200, 146, 0.86) 0%, rgba(252, 226, 196, 0.52) 48%, rgba(255, 240, 222, 0) 82%),
+      radial-gradient(50% 110% at 46% 52%, rgba(248, 252, 255, 0.90) 0%, rgba(224, 238, 254, 0.54) 50%, rgba(206, 226, 248, 0) 80%),
+      radial-gradient(54% 115% at 18% 96%, rgba(88, 166, 246, 0.82) 0%, rgba(142, 200, 252, 0.40) 56%, rgba(182, 218, 254, 0) 84%),
+      radial-gradient(54% 110% at 88% 95%, rgba(226, 218, 212, 0.88) 0%, rgba(220, 224, 236, 0.48) 60%, rgba(216, 224, 236, 0) 88%),
+      linear-gradient(128deg, #5BA8F4 0%, #98CCF8 32%, #DCE9F8 56%, #F5E5D6 80%, #E7E0DA 100%);
+    box-shadow:
+      inset 0 0 0 0.5px rgba(0, 0, 0, 0.08),
+      inset 0 1px 0 rgba(255, 255, 255, 0.45),
+      0 1px 3px rgba(0, 0, 0, 0.06),
+      0 10px 28px rgba(0, 0, 0, 0.06);
+    padding: 20px 28px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  /* Soft atmospheric light/dark horizon gradients for clean refraction (no harsh boxes) */
+  .comp-backdrop-card {
+    position: absolute;
+    pointer-events: none;
+    border-radius: 999px;
+    filter: blur(28px);
+  }
+
+  .comp-backdrop-a {
+    left: 60px;
+    top: 10px;
+    width: 680px;
+    height: 120px;
+    background: radial-gradient(ellipse at center, rgba(255, 255, 255, 0.45) 0%, rgba(160, 200, 250, 0.20) 55%, rgba(255, 255, 255, 0) 100%);
+  }
+
+  .comp-backdrop-b {
+    right: 60px;
+    top: 14px;
+    width: 480px;
+    height: 110px;
+    background: radial-gradient(ellipse at center, rgba(28, 44, 72, 0.34) 0%, rgba(255, 196, 146, 0.22) 55%, rgba(28, 44, 72, 0) 100%);
+  }
+
+  .comp-row-top {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 28px;
+    padding-top: 28px;
+  }
+
+  .specimen-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    position: relative;
+  }
+
+  .specimen-caption {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    align-self: flex-start;
+    font-family: var(--font-mono);
+    font-size: 9.8px;
+    font-weight: 550;
+    color: rgba(255, 255, 255, 0.94);
+    background: rgba(20, 22, 28, 0.52);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    padding: 3px 8px;
+    border-radius: 5px;
+    border: 0.5px solid rgba(255, 255, 255, 0.16);
+    white-space: nowrap;
+  }
+
+  /* 1:1 Main Annotation Toolbar (regular 50pt, r=14pt, 0px border) */
+  .tb-anchor {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .tb-tooltip {
+    position: absolute;
+    top: -36px;
+    left: 176px;
+    transform: translateX(-50%);
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--r-md);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    z-index: 5;
+  }
+
+  .tb-tooltip::after {
+    content: "";
+    position: absolute;
+    bottom: -4.5px;
+    left: 50%;
+    transform: translateX(-50%) rotate(45deg);
+    width: 8px;
+    height: 8px;
+    background: rgba(22, 24, 30, 0.88);
+    border-right: 0.5px solid var(--dt-dark-stroke);
+    border-bottom: 0.5px solid var(--dt-dark-stroke);
+  }
+
+  .tb-tooltip-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 16px;
+    padding: 0 4.5px;
+    border-radius: 3.5px;
+    background: rgba(255, 255, 255, 0.14);
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.86);
+  }
+
+  .toolbar-1x1 {
+    height: 50px;
+    padding: 0 11px;
+    border-radius: var(--r-xl);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border: none;
+    position: relative;
+    white-space: nowrap;
+  }
+
+  .tb-btn {
+    width: 34px;
+    height: 36px;
+    border-radius: 8.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tb-btn.active {
+    background: var(--dt-accent);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+
+
+  /* Self-contained macOS Tahoe morning silk ribbons (SVG layer) */
+  .tahoe-silk-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  .mock-win {
+    z-index: 1;
+  }
+
+  .comp-backdrop-card {
+    z-index: 1;
+  }
+
+  .tb-btn {
+    color: rgba(0, 0, 0, 0.82);
+  }
+
+  .tb-btn.active {
+    color: #FFFFFF;
+  }
+
+  .tb-btn svg {
+    width: 18px;
+    height: 18px;
+    display: block;
+    flex-shrink: 0;
+  }
+
+  .tb-pill-btn svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+    flex-shrink: 0;
+  }
+
+  .qr-icon {
+    color: var(--dt-accent);
+  }
+
+  .tb-btn img {
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+    display: block;
+  }
+
+  .tb-sep {
+    width: 0.5px;
+    height: 22px;
+    background: rgba(0, 0, 0, 0.14);
+    margin: 0 5px;
+    flex-shrink: 0;
+  }
+
+  .tb-pill-btn {
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 8.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5.5px;
+    font-size: 12.5px;
+    font-weight: 560;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tb-pill-btn img {
+    width: 15px;
+    height: 15px;
+    object-fit: contain;
+    display: block;
+  }
+
+  .tb-pill-ai {
+    background: rgba(0, 0, 0, 0.055);
+    color: rgba(0, 0, 0, 0.84);
+    margin-right: 3px;
+  }
+
+  .tb-pill-copy {
+    background: var(--dt-accent-soft);
+    color: var(--dt-accent);
+    box-shadow: inset 0 0 0 0.5px rgba(0, 122, 255, 0.24);
+    margin-right: 2px;
+  }
+
+  /* 1:1 38pt Single-Line QR Quick Action Pill (r=11pt, 0px border) */
+  .qr-pill-1x1 {
+    height: var(--qr-pill-h);
+    padding: 0 7px 0 12px;
+    border-radius: var(--r-badge);
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    border: none;
+    white-space: nowrap;
+    flex-shrink: 0;
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.72) 0%, rgba(248, 250, 254, 0.62) 100%);
+  }
+
+  .qr-icon {
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+    display: block;
+    flex-shrink: 0;
+  }
+
+  .qr-url {
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    font-weight: 520;
+    color: rgba(0, 0, 0, 0.86);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    line-height: 1;
+  }
+
+  .qr-sep {
+    width: 0.5px;
+    height: 18px;
+    background: rgba(0, 0, 0, 0.14);
+    flex-shrink: 0;
+  }
+
+  .qr-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .qr-btn {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 6.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11.5px;
+    font-weight: 560;
+    white-space: nowrap;
+    line-height: 1;
+  }
+
+  .qr-btn-copy {
+    background: rgba(0, 0, 0, 0.065);
+    color: rgba(0, 0, 0, 0.82);
+  }
+
+  .qr-btn-open {
+    background: var(--dt-accent);
+    color: var(--dt-label-on-accent);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+
+  /* Section D Bottom Row: HUD Dimension Badge + Selection Corner + Keycaps + Type Scale */
+  .comp-row-bottom {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 18px;
+    border-top: 0.5px solid rgba(255, 255, 255, 0.28);
+    padding-top: 16px;
+  }
+
+  .hud-specimen-cluster {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .sel-corner-preview {
+    width: 44px;
+    height: 36px;
+    border-left: 1.5px solid var(--dt-accent);
+    border-top: 1.5px solid var(--dt-accent);
+    border-right: 1px dashed rgba(0, 122, 255, 0.45);
+    border-bottom: 1px dashed rgba(0, 122, 255, 0.45);
+    border-top-left-radius: 2px;
+    position: relative;
+    background: linear-gradient(135deg, rgba(0, 122, 255, 0.16) 0%, rgba(0, 122, 255, 0.04) 75%);
+    flex-shrink: 0;
+  }
+
+  .sel-handle {
+    position: absolute;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #FFFFFF;
+    border: 1.25px solid var(--dt-accent);
+    box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.28);
+  }
+
+  .sel-handle.tl { left: -5px; top: -5px; }
+  .sel-handle.tr { right: -5px; top: -5px; }
+  .sel-handle.bl { left: -5px; bottom: -5px; }
+
+  .hud-size-badge {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--dt-dark-label-1);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .hud-size-sub {
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.62);
+    border-left: 0.5px solid rgba(255, 255, 255, 0.18);
+    padding-left: 8px;
+  }
+
+  .kbd-cluster {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    height: 44px;
+    padding: 0 14px;
+    border-radius: var(--r-badge);
+    border: 0.5px solid rgba(255, 255, 255, 0.66);
+  }
+
+  .kbd-pair {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 520;
+    color: rgba(0, 0, 0, 0.72);
+    white-space: nowrap;
+  }
+
+  .kbd-cap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    min-width: 28px;
+    padding: 0 6.5px;
+    border-radius: var(--r-kbd);
+    background: rgba(255, 255, 255, 0.84);
+    border: 0.5px solid rgba(0, 0, 0, 0.14);
+    box-shadow: 0 1px 0 rgba(0, 0, 0, 0.08);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: rgba(0, 0, 0, 0.86);
+  }
+
+  .type-strip {
+    display: inline-flex;
+    align-items: center;
+    gap: 18px;
+    height: 44px;
+    padding: 0 18px;
+    border-radius: var(--r-badge);
+    white-space: nowrap;
+  }
+
+  .type-sample {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+  }
+
+  .ts-title { font-size: 15px; font-weight: 600; color: var(--dt-label-1); letter-spacing: -0.015em; }
+  .ts-head  { font-size: 13px; font-weight: 600; color: var(--dt-label-1); }
+  .ts-note  { font-size: 11px; font-weight: 450; color: rgba(0, 0, 0, 0.74); }
+  .ts-cap   { font-size: 10.5px; font-weight: 550; color: rgba(0, 0, 0, 0.64); }
+
+  .ts-meta {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: rgba(0, 0, 0, 0.48);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .type-div {
+    width: 0.5px;
+    height: 18px;
+    background: rgba(0, 0, 0, 0.12);
+  }
+</style>
+</head>
+<body>
+<main class="canvas">
+
+  <!-- ========================================================================
+       HEADER
+       ======================================================================== -->
+  <header class="header">
+    <div class="brand">
+      <img class="brand-icon" src="../../docs/assets/app-icon.png" alt="Snapcut Icon" />
+      <div class="brand-titles">
+        <h1 class="brand-title">Snapcut Design Tokens</h1>
+        <p class="brand-subtitle">macOS 15+ / 26 Liquid Glass · 单一真源 <span class="mono">Sources/UI/DesignTokens.swift</span></p>
+      </div>
+    </div>
+    <div class="header-right">
+      <span class="header-meta mono">Visual Specimen · 1680×1120 · Self-Contained</span>
+      <div class="version-pill">
+        <span class="version-dot"></span>
+        <span>v0.8.5.1 · design/tokens.css</span>
+      </div>
+    </div>
+  </header>
+
+  <!-- ========================================================================
+       SECTION A: FIVE-TIER LIQUID GLASS MATERIALS
+       ======================================================================== -->
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title">
+        <span class="sec-idx">A</span>
+        <span>五档物理液态玻璃材质实景对照（DesignTokens.Mat）</span>
+      </div>
+      <span class="section-note">backdrop-filter 真实折射晨光壁纸与微虚化窗口 · 恒定浅色条零 tracksLuma 闪跳</span>
+    </div>
+
+    <div class="glass-stage">
+      <svg class="tahoe-silk-svg" viewBox="0 0 1616 238" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="silkA1" x1="0%" y1="100%" x2="100%" y2="0%">
+            <stop offset="0%" stop-color="#2286EE" stop-opacity="0.46" />
+            <stop offset="46%" stop-color="#FFFFFF" stop-opacity="0.72" />
+            <stop offset="100%" stop-color="#FFC78E" stop-opacity="0.54" />
+          </linearGradient>
+          <linearGradient id="silkA2" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#0B6CE0" stop-opacity="0.34" />
+            <stop offset="55%" stop-color="#A6D4FF" stop-opacity="0.36" />
+            <stop offset="100%" stop-color="#FFE0BE" stop-opacity="0.42" />
+          </linearGradient>
+          <linearGradient id="silkA3" x1="15%" y1="80%" x2="88%" y2="12%">
+            <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0" />
+            <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.62" />
+            <stop offset="100%" stop-color="#FFE8D0" stop-opacity="0.18" />
+          </linearGradient>
+          <filter id="silkBlurA" x="-12%" y="-30%" width="124%" height="160%">
+            <feGaussianBlur stdDeviation="20" />
+          </filter>
+        </defs>
+        <g filter="url(#silkBlurA)">
+          <path d="M-60,210 C260,120 520,175 880,98 C1180,34 1390,12 1680,46 L1680,260 L-60,260 Z" fill="url(#silkA1)" />
+          <path d="M-40,18 C280,-20 540,120 900,82 C1190,52 1410,92 1680,10 L1680,-40 L-40,-40 Z" fill="url(#silkA2)" />
+          <path d="M120,255 C440,165 690,120 1020,76 C1280,42 1460,55 1660,118" fill="none" stroke="url(#silkA3)" stroke-width="58" stroke-linecap="round" />
+        </g>
+      </svg>
+      <!-- Subtle out-of-focus background window silhouettes -->
+      <div class="mock-win mock-win-light">
+        <div class="mock-bar">
+          <span class="mock-dot" style="background:#FF5F57"></span>
+          <span class="mock-dot" style="background:#FEBC2E"></span>
+          <span class="mock-dot" style="background:#28C840"></span>
+        </div>
+        <div class="mock-lines">
+          <div class="mock-accent-band"></div>
+          <div class="mock-line" style="width:88%"></div>
+          <div class="mock-line" style="width:62%"></div>
+          <div class="mock-warm-band"></div>
+          <div class="mock-line" style="width:76%"></div>
+        </div>
+      </div>
+
+      <div class="mock-win mock-win-dark">
+        <div class="mock-bar">
+          <span class="mock-dot" style="background:#FF5F57"></span>
+          <span class="mock-dot" style="background:#FEBC2E"></span>
+          <span class="mock-dot" style="background:#28C840"></span>
+        </div>
+        <div class="mock-lines">
+          <div class="mock-line" style="width:72%; background:rgba(10,132,255,0.52); height:14px"></div>
+          <div class="mock-line" style="width:84%"></div>
+          <div class="mock-line" style="width:54%; background:rgba(255,159,10,0.46)"></div>
+          <div class="mock-line" style="width:79%"></div>
+          <div class="mock-line" style="width:48%; background:rgba(48,209,88,0.40)"></div>
+        </div>
+      </div>
+
+      <!-- 1. mat.hud -->
+      <article class="glass-card is-dark snapcut-glass-hud">
+        <div class="gc-top">
+          <span class="gc-tier">01 · DARK</span>
+          <span class="gc-tag">0.5pt 描边</span>
+        </div>
+        <div class="gc-mid">
+          <div class="gc-name">mat.hud</div>
+          <div class="gc-desc">暗 HUD 玻璃 · 钉 darkAqua</div>
+        </div>
+        <div class="gc-foot">
+          <div class="gc-spec">.hudWindow · 顶缘 hi α .14</div>
+          <div class="gc-use">Toast · Tooltip · 采集 HUD</div>
+        </div>
+      </article>
+
+      <!-- 2. mat.card -->
+      <article class="glass-card mat-card-adaptive">
+        <div class="gc-top">
+          <span class="gc-tier">02 · ADAPT</span>
+          <span class="gc-tag">跟随明暗</span>
+        </div>
+        <div class="gc-mid">
+          <div class="gc-name">mat.card</div>
+          <div class="gc-desc">跟随卡片 · 随系统明暗</div>
+        </div>
+        <div class="gc-foot">
+          <div class="gc-spec">.hudWindow · 顶缘 .14/.55</div>
+          <div class="gc-use">首次引导卡 · 独立卡片窗</div>
+        </div>
+      </article>
+
+      <!-- 3. mat.window -->
+      <article class="glass-card mat-window-sidebar">
+        <div class="gc-top">
+          <span class="gc-tier">03 · WINDOW</span>
+          <span class="gc-tag">无硬外框</span>
+        </div>
+        <div class="gc-mid">
+          <div class="gc-name">mat.window</div>
+          <div class="gc-desc">.sidebar 窗体磨砂</div>
+        </div>
+        <div class="gc-foot">
+          <div class="gc-spec">避免透明窗穿透 · blur(34)</div>
+          <div class="gc-use">设置窗全窗衬底</div>
+        </div>
+      </article>
+
+      <!-- 4. fixedLightCrystalBlur -->
+      <article class="glass-card snapcut-glass-crystal">
+        <div class="gc-top">
+          <span class="gc-tier">04 · CRYSTAL</span>
+          <span class="gc-tag">0px 边框</span>
+        </div>
+        <div class="gc-mid">
+          <div class="gc-name compact">fixedLightCrystalBlur</div>
+          <div class="gc-desc">浅色高晶 · 零 tracksLuma 闪跳</div>
+        </div>
+        <div class="gc-foot">
+          <div class="gc-spec">.aqua + .menu · 白纱 0.08/0.16</div>
+          <div class="gc-use">主工具栏 · 录屏条 · QR 浮条</div>
+        </div>
+      </article>
+
+      <!-- 5. frostedContentGlass -->
+      <article class="glass-card snapcut-glass-frosted">
+        <div class="gc-top">
+          <span class="gc-tier">05 · FROST</span>
+          <span class="gc-tag">0.75pt 白边</span>
+        </div>
+        <div class="gc-mid">
+          <div class="gc-name compact">frostedContentGlass</div>
+          <div class="gc-desc">.aqua 均衡磨砂内容窗</div>
+        </div>
+        <div class="gc-foot">
+          <div class="gc-spec">白 .76 描边 · 冷白纱 0.36</div>
+          <div class="gc-use">Spotlight · OCR · 滚动预览</div>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ========================================================================
+       MIDDLE GRID: SECTION B (COLORS) & SECTION C (RADII / GRID / MOTION / SHADOW)
+       ======================================================================== -->
+  <div class="middle-grid">
+
+    <!-- SECTION B -->
+    <section class="panel-col">
+      <div class="section-head">
+        <div class="section-title">
+          <span class="sec-idx">B</span>
+          <span>色彩系统 · 语义色 · 文字层级 · 标注 5 色板</span>
+        </div>
+        <span class="section-note">单一品牌色 · 禁止蓝色外发光</span>
+      </div>
+
+      <div class="white-card card-fill">
+        <!-- Accent System -->
+        <div>
+          <div class="sub-label-row">
+            <span class="sub-label">Accent 唯一强调色（System Blue · Light / Dark）</span>
+            <span class="sub-label-hint">Dark pair: #2A94FF / #0060DF / α.16</span>
+          </div>
+          <div class="accent-grid">
+            <div class="swatch-tile">
+              <div class="swatch-color" style="background: var(--dt-accent)">
+                <span class="swatch-badge">LIGHT</span>
+              </div>
+              <div class="swatch-meta">
+                <span class="swatch-name">accent</span>
+                <span class="swatch-hex">#007AFF</span>
+              </div>
+            </div>
+            <div class="swatch-tile">
+              <div class="swatch-color" style="background: var(--dt-accent-dark)">
+                <span class="swatch-badge">DARK</span>
+              </div>
+              <div class="swatch-meta">
+                <span class="swatch-name">accent.dark</span>
+                <span class="swatch-hex">#0A84FF</span>
+              </div>
+            </div>
+            <div class="swatch-tile">
+              <div class="swatch-color" style="background: var(--dt-accent-hover)">
+                <span class="swatch-badge">+0.12</span>
+              </div>
+              <div class="swatch-meta">
+                <span class="swatch-name">hover</span>
+                <span class="swatch-hex">#1F82FF</span>
+              </div>
+            </div>
+            <div class="swatch-tile">
+              <div class="swatch-color" style="background: var(--dt-accent-press)">
+                <span class="swatch-badge">PRESS</span>
+              </div>
+              <div class="swatch-meta">
+                <span class="swatch-name">press</span>
+                <span class="swatch-hex">#0062CC</span>
+              </div>
+            </div>
+            <div class="swatch-tile">
+              <div class="swatch-color" style="background: var(--dt-accent-soft)">
+                <span class="swatch-badge dark-ink">α .12</span>
+              </div>
+              <div class="swatch-meta">
+                <span class="swatch-name">soft</span>
+                <span class="swatch-hex">0,122,255</span>
+              </div>
+            </div>
+            <div class="swatch-tile">
+              <div class="swatch-color" style="background: #FFFFFF; box-shadow: inset 0 0 0 3px var(--dt-accent-ring);">
+                <span class="swatch-badge dark-ink">1.5pt</span>
+              </div>
+              <div class="swatch-meta">
+                <span class="swatch-name">ring</span>
+                <span class="swatch-hex">α 0.55</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="h-divider"></div>
+
+        <!-- Semantic Status Colors -->
+        <div>
+          <div class="sub-label-row">
+            <span class="sub-label">Status 语义状态色（仅表达状态，不做装饰）</span>
+            <span class="sub-label-hint">Light Aqua / DarkAqua</span>
+          </div>
+          <div class="status-grid">
+            <div class="status-card">
+              <div class="status-top">
+                <span class="status-token">status.ok</span>
+                <span class="status-pill" style="background: var(--dt-ok-soft); color: var(--dt-ok-ink);">
+                  <span class="status-dot" style="background: var(--dt-ok)"></span>已授权
+                </span>
+              </div>
+              <div class="status-bars">
+                <div class="status-pair">
+                  <div class="status-chip" style="background: var(--dt-ok)">L</div>
+                  <span class="status-val">#28CD41</span>
+                </div>
+                <div class="status-pair">
+                  <div class="status-chip" style="background: var(--dt-ok-dark)">D</div>
+                  <span class="status-val">#30D158</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="status-card">
+              <div class="status-top">
+                <span class="status-token">status.warn</span>
+                <span class="status-pill" style="background: var(--dt-warn-soft); color: var(--dt-warn-ink);">
+                  <span class="status-dot" style="background: var(--dt-warn)"></span>降级态
+                </span>
+              </div>
+              <div class="status-bars">
+                <div class="status-pair">
+                  <div class="status-chip" style="background: var(--dt-warn)">L</div>
+                  <span class="status-val">#FF9500</span>
+                </div>
+                <div class="status-pair">
+                  <div class="status-chip" style="background: var(--dt-warn-dark)">D</div>
+                  <span class="status-val">#FF9F0A</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="status-card">
+              <div class="status-top">
+                <span class="status-token">status.error</span>
+                <span class="status-pill" style="background: var(--dt-error-soft); color: var(--dt-error-ink);">
+                  <span class="status-dot" style="background: var(--dt-error)"></span>录制中
+                </span>
+              </div>
+              <div class="status-bars">
+                <div class="status-pair">
+                  <div class="status-chip" style="background: var(--dt-error)">L</div>
+                  <span class="status-val">#FF3B30</span>
+                </div>
+                <div class="status-pair">
+                  <div class="status-chip" style="background: var(--dt-error-dark)">D</div>
+                  <span class="status-val">#FF453A</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="h-divider"></div>
+
+        <!-- Bottom: Labels + Annotation 5-Color Swatch -->
+        <div class="b-bottom-grid">
+          <div>
+            <div class="sub-label-row" style="margin-bottom:7px">
+              <span class="sub-label">Label 文字层级（1 / 2 / 3）</span>
+              <span class="sub-label-hint">onAccent #FFF</span>
+            </div>
+            <div class="label-split">
+              <div class="label-box light">
+                <div class="label-box-head">Aqua · Light</div>
+                <div class="label-item">
+                  <span class="label-aa" style="color: var(--dt-label-1)">Aa 主标题</span>
+                  <span class="label-spec" style="color: var(--dt-label-2)">1 · .88</span>
+                </div>
+                <div class="label-item">
+                  <span class="label-aa" style="color: var(--dt-label-2); font-weight:500">Aa 辅助说明</span>
+                  <span class="label-spec" style="color: var(--dt-label-2)">2 · .56</span>
+                </div>
+                <div class="label-item">
+                  <span class="label-aa" style="color: var(--dt-label-3); font-weight:500">Aa 占位提示</span>
+                  <span class="label-spec" style="color: var(--dt-label-3)">3 · .36</span>
+                </div>
+              </div>
+              <div class="label-box dark">
+                <div class="label-box-head">DarkAqua · Dark</div>
+                <div class="label-item">
+                  <span class="label-aa" style="color: var(--dt-dark-label-1)">Aa 主标题</span>
+                  <span class="label-spec" style="color: var(--dt-dark-label-2)">1 · .94</span>
+                </div>
+                <div class="label-item">
+                  <span class="label-aa" style="color: var(--dt-dark-label-2); font-weight:500">Aa 辅助说明</span>
+                  <span class="label-spec" style="color: var(--dt-dark-label-2)">2 · .64</span>
+                </div>
+                <div class="label-item">
+                  <span class="label-aa" style="color: var(--dt-dark-label-3); font-weight:500">Aa 占位提示</span>
+                  <span class="label-spec" style="color: var(--dt-dark-label-3)">3 · .40</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="sub-label-row" style="margin-bottom:7px">
+              <span class="sub-label">标注 5 色板 & 特殊表面</span>
+              <span class="sub-label-hint">Editor</span>
+            </div>
+            <div class="anno-box">
+              <div class="anno-row">
+                <div class="anno-item">
+                  <span class="anno-dot" style="background: var(--dt-anno-red)"></span>
+                  <span class="anno-hex">#FF3B30</span>
+                </div>
+                <div class="anno-item">
+                  <span class="anno-dot" style="background: var(--dt-anno-blue)"></span>
+                  <span class="anno-hex">#007AFF</span>
+                </div>
+                <div class="anno-item">
+                  <span class="anno-dot" style="background: var(--dt-anno-yellow)"></span>
+                  <span class="anno-hex">#FFCC00</span>
+                </div>
+                <div class="anno-item">
+                  <span class="anno-dot" style="background: var(--dt-anno-black)"></span>
+                  <span class="anno-hex">#1C1C1E</span>
+                </div>
+                <div class="anno-item">
+                  <span class="anno-dot" style="background: var(--dt-anno-white); border: 0.75px solid rgba(0,0,0,0.16)"></span>
+                  <span class="anno-hex">#FFFFFF</span>
+                </div>
+              </div>
+              <div class="surface-chips">
+                <div class="surf-chip">
+                  <span class="surf-swatch" style="background: var(--dt-capsule-dark)"></span>
+                  <span>capsuleDark .62</span>
+                </div>
+                <div class="surf-chip">
+                  <span class="surf-swatch" style="background: var(--dt-scrim)"></span>
+                  <span>scrim .32</span>
+                </div>
+                <div class="surf-chip">
+                  <span class="surf-swatch" style="background: var(--dt-fill-kbd)"></span>
+                  <span>fillKbd .06</span>
+                </div>
+                <div class="surf-chip">
+                  <span class="surf-swatch" style="background: var(--dt-hair)"></span>
+                  <span>hair .10 / 0.5pt</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION C -->
+    <section class="panel-col">
+      <div class="section-head">
+        <div class="section-title">
+          <span class="sec-idx">C</span>
+          <span>连续圆角阶 · 8pt 栅格 · 动效曲线 · 双层光学投影</span>
+        </div>
+        <span class="section-note">.continuous · OuterShadowView</span>
+      </div>
+
+      <div class="c-stack">
+        <!-- C Top: Radii + 8pt Grid -->
+        <div class="white-card c-top">
+          <div>
+            <div class="sub-label-row" style="margin-bottom:8px">
+              <span class="sub-label">圆角阶（DesignTokens.Radius）</span>
+              <span class="sub-label-hint">r.kbd 5 · r.md 7 · hud 9 · badge 11</span>
+            </div>
+            <div class="radii-row">
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-xs)">4</div>
+                <span class="radius-name">r.xs</span>
+              </div>
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-sm)">6</div>
+                <span class="radius-name">r.sm</span>
+              </div>
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-primary-btn)">8</div>
+                <span class="radius-name">primary</span>
+              </div>
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-lg)">10</div>
+                <span class="radius-name">r.lg</span>
+              </div>
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-collage)">12</div>
+                <span class="radius-name">collage</span>
+              </div>
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-xl)">14</div>
+                <span class="radius-name">r.xl</span>
+              </div>
+              <div class="radius-item">
+                <div class="radius-shape" style="border-radius: var(--r-xxl)">16</div>
+                <span class="radius-name">r.xxl</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="h-divider" style="margin: 8px 0;"></div>
+
+          <div>
+            <div class="sub-label-row" style="margin-bottom:6px">
+              <span class="sub-label">8pt 空间栅格（DesignTokens.Spacing）</span>
+              <span class="sub-label-hint">4 / 8 / 12 / 16 / 20 / 24pt</span>
+            </div>
+            <div class="spacing-row">
+              <div class="space-item">
+                <div class="space-track"><div class="space-bar" style="width: 14%"></div></div>
+                <div class="space-meta"><strong>s1</strong><span>4pt</span></div>
+              </div>
+              <div class="space-item">
+                <div class="space-track"><div class="space-bar" style="width: 28%"></div></div>
+                <div class="space-meta"><strong>s2</strong><span>8pt</span></div>
+              </div>
+              <div class="space-item">
+                <div class="space-track"><div class="space-bar" style="width: 44%"></div></div>
+                <div class="space-meta"><strong>s3</strong><span>12pt</span></div>
+              </div>
+              <div class="space-item">
+                <div class="space-track"><div class="space-bar" style="width: 60%"></div></div>
+                <div class="space-meta"><strong>s4</strong><span>16pt</span></div>
+              </div>
+              <div class="space-item">
+                <div class="space-track"><div class="space-bar" style="width: 78%"></div></div>
+                <div class="space-meta"><strong>s5</strong><span>20pt</span></div>
+              </div>
+              <div class="space-item">
+                <div class="space-track"><div class="space-bar" style="width: 96%"></div></div>
+                <div class="space-meta"><strong>s6</strong><span>24pt</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- C Bottom: Motion Curves SVG + Double Optical Shadows -->
+        <div class="white-card c-bottom">
+          <div class="c-bottom-grid">
+            <!-- Motion Curves -->
+            <div class="motion-pane">
+              <div class="sub-label-row" style="margin-bottom:0">
+                <span class="sub-label">动效曲线（Motion）</span>
+                <span class="sub-label-hint">t → progress</span>
+              </div>
+
+              <div class="motion-svg-wrap">
+                <svg viewBox="0 0 240 118" width="100%" height="100" xmlns="http://www.w3.org/2000/svg">
+                  <!-- Subtle grid -->
+                  <line x1="22" y1="12" x2="226" y2="12" stroke="rgba(0,0,0,0.06)" stroke-width="0.75" />
+                  <line x1="22" y1="36" x2="226" y2="36" stroke="rgba(0,0,0,0.05)" stroke-width="0.75" />
+                  <line x1="22" y1="60" x2="226" y2="60" stroke="rgba(0,0,0,0.05)" stroke-width="0.75" />
+                  <line x1="22" y1="84" x2="226" y2="84" stroke="rgba(0,0,0,0.05)" stroke-width="0.75" />
+                  <line x1="22" y1="104" x2="226" y2="104" stroke="rgba(0,0,0,0.16)" stroke-width="0.9" />
+                  <line x1="22" y1="12" x2="22" y2="104" stroke="rgba(0,0,0,0.16)" stroke-width="0.9" />
+
+                  <line x1="73" y1="12" x2="73" y2="104" stroke="rgba(0,0,0,0.045)" stroke-width="0.75" />
+                  <line x1="124" y1="12" x2="124" y2="104" stroke="rgba(0,0,0,0.045)" stroke-width="0.75" />
+                  <line x1="175" y1="12" x2="175" y2="104" stroke="rgba(0,0,0,0.045)" stroke-width="0.75" />
+                  <line x1="226" y1="12" x2="226" y2="104" stroke="rgba(0,0,0,0.07)" stroke-width="0.75" />
+
+                  <!-- Linear faint reference -->
+                  <line x1="22" y1="104" x2="226" y2="12" stroke="rgba(0,0,0,0.09)" stroke-width="0.9" stroke-dasharray="2 3" />
+
+                  <!-- Forbidden ease-in (0.42, 0, 1, 1) -->
+                  <path d="M 22 104 C 107.7 104, 226 12, 226 12" fill="none" stroke="rgba(255, 59, 48, 0.56)" stroke-width="1.4" stroke-dasharray="3.5 3" stroke-linecap="round" />
+
+                  <!-- spring (0.22, 1, 0.36, 1) -->
+                  <path d="M 22 104 C 66.9 12, 95.4 12, 226 12" fill="none" stroke="#0F6B3E" stroke-width="1.8" stroke-dasharray="5 3" stroke-linecap="round" />
+
+                  <!-- easeOutStrong (0.23, 1, 0.32, 1) -->
+                  <path d="M 22 104 C 68.9 12, 87.3 12, 226 12" fill="none" stroke="#007AFF" stroke-width="2.4" stroke-linecap="round" />
+
+                  <!-- Control point handle hint for easeOutStrong -->
+                  <line x1="22" y1="104" x2="68.9" y2="12" stroke="rgba(0,122,255,0.28)" stroke-width="0.9" />
+                  <circle cx="68.9" cy="12" r="2.6" fill="#FFFFFF" stroke="#007AFF" stroke-width="1.3" />
+                  <circle cx="22" cy="104" r="2.8" fill="#007AFF" />
+                  <circle cx="226" cy="12" r="2.8" fill="#007AFF" />
+
+                  <!-- Axis labels -->
+                  <text x="6" y="16" font-family="SF Mono, Menlo, monospace" font-size="7.8" fill="rgba(0,0,0,0.44)">1.0</text>
+                  <text x="6" y="106" font-family="SF Mono, Menlo, monospace" font-size="7.8" fill="rgba(0,0,0,0.44)">0.0</text>
+                  <text x="122" y="115" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="7.8" fill="rgba(0,0,0,0.42)">0.5</text>
+                  <text x="220" y="115" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="7.8" fill="rgba(0,0,0,0.42)">1.0</text>
+                  <text x="174" y="74" font-family="SF Mono, Menlo, monospace" font-size="7.8" font-weight="600" fill="rgba(198,40,40,0.82)">禁 ease-in</text>
+                </svg>
+              </div>
+
+              <div class="motion-legend">
+                <span class="leg-item"><span class="leg-line" style="background:#007AFF"></span>easeOutStrong (0.23,1,0.32,1)</span>
+                <span class="leg-item"><span class="leg-line dash"></span>spring (0.22,1,0.36,1)</span>
+              </div>
+
+              <div class="dur-row">
+                <span class="dur-chip">press 120ms</span>
+                <span class="dur-chip">exit 140ms</span>
+                <span class="dur-chip">enter 220ms</span>
+                <span class="dur-chip warn">禁 ease-in</span>
+              </div>
+            </div>
+
+            <!-- 4-Tier Double Optical Shadows -->
+            <div class="shadow-pane">
+              <div class="sub-label-row" style="margin-bottom:0">
+                <span class="sub-label">双层光学投影（4 档）</span>
+                <span class="sub-label-hint">接触影 + 环境影</span>
+              </div>
+
+              <div class="shadow-tray">
+                <div class="shadow-tile s-toolbar">
+                  <span class="shadow-name">.toolbar</span>
+                  <span class="shadow-spec">r1.2 α.34 · r8.5 α.18</span>
+                </div>
+                <div class="shadow-tile s-pill">
+                  <span class="shadow-name">.pill</span>
+                  <span class="shadow-spec">r1.1 α.32 · r6.5 α.17</span>
+                </div>
+                <div class="shadow-tile s-spotlight">
+                  <span class="shadow-name">.spotlight</span>
+                  <span class="shadow-spec">r1.3 α.32 · r12 α.20</span>
+                </div>
+                <div class="shadow-tile s-popover">
+                  <span class="shadow-name">.popover</span>
+                  <span class="shadow-spec">r1.1 α.20 · r11.5 α.17</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+  <!-- ========================================================================
+       SECTION D: 1:1 REAL COMPONENT SPECIMENS
+       ======================================================================== -->
+  <section class="section">
+    <div class="section-head">
+      <div class="section-title">
+        <span class="sec-idx">D</span>
+        <span>1:1 真实组件实物标本（铺设于晨光壁纸窄画框）</span>
+      </div>
+      <span class="section-note">SF Symbols 原生图标 · 0px 边框浅色高晶 · 38pt 单行二维码悬停胶囊</span>
+    </div>
+
+    <div class="comp-stage">
+      <svg class="tahoe-silk-svg" viewBox="0 0 1616 232" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="silkD1" x1="0%" y1="90%" x2="100%" y2="8%">
+            <stop offset="0%" stop-color="#3894F2" stop-opacity="0.40" />
+            <stop offset="48%" stop-color="#FFFFFF" stop-opacity="0.68" />
+            <stop offset="100%" stop-color="#FFCBA0" stop-opacity="0.48" />
+          </linearGradient>
+          <linearGradient id="silkD2" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="#1E7AE8" stop-opacity="0.28" />
+            <stop offset="52%" stop-color="#B6DCFF" stop-opacity="0.34" />
+            <stop offset="100%" stop-color="#FFDAB8" stop-opacity="0.36" />
+          </linearGradient>
+          <filter id="silkBlurD" x="-12%" y="-30%" width="124%" height="160%">
+            <feGaussianBlur stdDeviation="22" />
+          </filter>
+        </defs>
+        <g filter="url(#silkBlurD)">
+          <path d="M-40,196 C290,108 590,176 920,96 C1210,26 1420,24 1680,58 L1680,256 L-40,256 Z" fill="url(#silkD1)" />
+          <path d="M-40,12 C310,-16 560,118 890,74 C1170,38 1390,84 1680,12 L1680,-40 L-40,-40 Z" fill="url(#silkD2)" />
+        </g>
+      </svg>
+      <!-- Subtle backdrop shapes to make blur refraction tangible behind toolbar & QR pill -->
+      <div class="comp-backdrop-card comp-backdrop-a"></div>
+      <div class="comp-backdrop-card comp-backdrop-b"></div>
+
+      <!-- Top Row: 1:1 Main Annotation Toolbar + 1:1 38pt QR Quick Action Pill -->
+      <div class="comp-row-top">
+
+        <!-- Left: 1:1 Light Crystal Toolbar with dark tooltip above mosaic -->
+        <div class="specimen-group">
+          <div class="tb-anchor">
+            <!-- Dark Tooltip -->
+            <div class="tb-tooltip snapcut-glass-hud">
+              <span>智能脱敏</span>
+              <span class="tb-tooltip-kbd">⇧M</span>
+            </div>
+
+            <div class="toolbar-1x1 snapcut-glass-crystal">
+              <!-- Group 1: Annotation tools -->
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17L17 7"/><path d="M8.5 7H17V15.5"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="12" rx="8.5" ry="6.2"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke-opacity="0.52"/><path d="M8.5 16L12 8L15.5 16"/><path d="M9.6 13.5H14.4"/></svg></span>
+              <span class="tb-btn active"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="2.6"/><rect x="5.5" y="7" width="3.25" height="3.33" fill="currentColor" stroke="none" opacity="0.95"/><rect x="12" y="7" width="3.25" height="3.33" fill="currentColor" stroke="none" opacity="0.95"/><rect x="8.75" y="10.33" width="3.25" height="3.34" fill="currentColor" stroke="none" opacity="0.58"/><rect x="15.25" y="10.33" width="3.25" height="3.34" fill="currentColor" stroke="none" opacity="0.58"/><rect x="5.5" y="13.67" width="3.25" height="3.33" fill="currentColor" stroke="none" opacity="0.95"/><rect x="12" y="13.67" width="3.25" height="3.33" fill="currentColor" stroke="none" opacity="0.95"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M10.4 9.6L12.3 8.2V15.8"/><path d="M10.4 15.8H14.1"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.8 4.4L19.6 9.2L11.2 17.6L6.4 12.8L14.8 4.4Z"/><path d="M6.4 12.8L4.2 17.4L7.2 19.6L11.2 17.6"/><path d="M4.5 19.8H12.5" stroke-opacity="0.55"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 19.5H17.5"/><path d="M10.5 19.5L7.6 13.2L12.0 7.6"/><path d="M11.6 6.2L18.4 10.6L15.3 13.1L10.3 9.2L11.6 6.2Z"/><path d="M17.0 12.2L18.8 14.0" stroke-opacity="0.42"/></svg></span>
+
+              <span class="tb-sep"></span>
+
+              <!-- Group 2: Undo / Redo -->
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8.5 7L4.5 11L8.5 15"/><path d="M4.5 11H14C17 11 19 13 19 15.6C19 17.9 17.2 19.5 14.8 19.5H12.5"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15.5 7L19.5 11L15.5 15"/><path d="M19.5 11H10C7 11 5 13 5 15.6C5 17.9 6.8 19.5 9.2 19.5H11.5"/></svg></span>
+
+              <span class="tb-sep"></span>
+
+              <!-- Group 3: Scroll / Record / Pin / More -->
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="7.5" width="14" height="9" rx="2" stroke-opacity="0.58"/><path d="M12 3.2V9.8"/><path d="M9.6 5.4L12 3.2L14.4 5.4"/><path d="M12 20.8V14.2"/><path d="M9.6 18.6L12 20.8L14.4 18.6"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.2" y="6.8" width="12.2" height="10.4" rx="2.4"/><path d="M15.4 10.3L20.4 7.5V16.5L15.4 13.7V10.3Z"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.6 4.4L19.6 10.4L17.7 12.3L15.3 11.5L11.9 14.9L12.2 17.0L10.6 18.6L5.4 13.4L7.0 11.8L9.1 12.1L12.5 8.7L11.7 6.3L13.6 4.4Z"/><path d="M8.0 16.0L4.3 19.7"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.2" cy="12" r="1.45" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.45" fill="currentColor" stroke="none"/><circle cx="17.8" cy="12" r="1.45" fill="currentColor" stroke="none"/></svg></span>
+
+              <span class="tb-sep"></span>
+
+              <!-- Group 4: Primary & Utility Actions -->
+              <span class="tb-pill-btn tb-pill-ai">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.2 4.6L10.6 14.2"/><path d="M20.2 4.6L14.3 20.1L10.6 14.2L4.7 10.5L20.2 4.6Z"/><path d="M5.6 2.2C5.6 4.1 6.3 4.8 8.2 4.8C6.3 4.8 5.6 5.5 5.6 7.4C5.6 5.5 4.9 4.8 3.0 4.8C4.9 4.8 5.6 4.1 5.6 2.2Z" fill="currentColor" stroke="none"/></svg>
+                <span>发给 AI</span>
+              </span>
+              <span class="tb-pill-btn tb-pill-copy">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.8" y="8.2" width="10.7" height="12.2" rx="2.1"/><path d="M15.2 8.2V6.1C15.2 4.9 14.3 4 13.1 4H6.6C5.4 4 4.5 4.9 4.5 6.1V13.7C4.5 14.9 5.4 15.8 6.6 15.8H8.8"/></svg>
+                <span>复制</span>
+              </span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.8V14.2"/><path d="M8.5 10.8L12 14.3L15.5 10.8"/><path d="M7.2 8.8H6C4.9 8.8 4 9.7 4 10.8V17.6C4 18.7 4.9 19.6 6 19.6H18C19.1 19.6 20 18.7 20 17.6V10.8C20 9.7 19.1 8.8 18 8.8H16.8"/></svg></span>
+              <span class="tb-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.8 6.8L17.2 17.2"/><path d="M17.2 6.8L6.8 17.2"/></svg></span>
+            </div>
+          </div>
+          <span class="specimen-caption">ToolbarPanel · 50pt regular · r=14pt · 0px border · OuterShadowView(.toolbar)</span>
+        </div>
+
+        <!-- Right: 1:1 38pt Single-Line QR Quick Action Glass Pill -->
+        <div class="specimen-group" style="align-items: flex-end;">
+          <div class="qr-pill-1x1 snapcut-glass-crystal">
+            <svg class="qr-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="5.8" y="5.8" width="1.9" height="1.9" rx="0.3" fill="currentColor" stroke="none"/><rect x="14" y="3.5" width="6.5" height="6.5" rx="1.2"/><rect x="16.3" y="5.8" width="1.9" height="1.9" rx="0.3" fill="currentColor" stroke="none"/><rect x="3.5" y="14" width="6.5" height="6.5" rx="1.2"/><rect x="5.8" y="16.3" width="1.9" height="1.9" rx="0.3" fill="currentColor" stroke="none"/><rect x="13.8" y="13.8" width="2.2" height="2.2" rx="0.4" fill="currentColor" stroke="none"/><rect x="18.3" y="13.8" width="2.2" height="2.2" rx="0.4" fill="currentColor" stroke="none"/><rect x="16.05" y="16.05" width="2.2" height="2.2" rx="0.4" fill="currentColor" stroke="none"/><rect x="13.8" y="18.3" width="2.2" height="2.2" rx="0.4" fill="currentColor" stroke="none"/><rect x="18.3" y="18.3" width="2.2" height="2.2" rx="0.4" fill="currentColor" stroke="none"/></svg>
+            <span class="qr-url">https://github.com/cheney12138/snapcut</span>
+            <span class="qr-sep"></span>
+            <div class="qr-actions">
+              <span class="qr-btn qr-btn-copy">复制</span>
+              <span class="qr-btn qr-btn-open">打开链接</span>
+            </div>
+          </div>
+          <span class="specimen-caption">OverlayQRQuickActionView · 38pt 单行 · r=11pt · 0px border</span>
+        </div>
+
+      </div>
+
+      <!-- Bottom Row: Dark HUD Dimension Badge + Keycaps + Type Scale Strip -->
+      <div class="comp-row-bottom">
+
+        <div class="hud-specimen-cluster">
+          <div class="sel-corner-preview">
+            <span class="sel-handle tl"></span>
+            <span class="sel-handle tr"></span>
+            <span class="sel-handle bl"></span>
+          </div>
+          <div class="hud-size-badge snapcut-glass-hud">
+            <span class="tabular">1040 × 520</span>
+            <span class="hud-size-sub">2.0× · 选区</span>
+          </div>
+        </div>
+
+        <div class="kbd-cluster snapcut-glass-frosted">
+          <div class="kbd-pair">
+            <span class="kbd-cap">⌘↩</span>
+            <span>发给 AI</span>
+          </div>
+          <span class="type-div"></span>
+          <div class="kbd-pair">
+            <span class="kbd-cap">⌥⌘V</span>
+            <span>视觉记忆</span>
+          </div>
+          <span class="type-div"></span>
+          <div class="kbd-pair">
+            <span class="kbd-cap">⇧M</span>
+            <span>智能脱敏</span>
+          </div>
+          <span class="type-div"></span>
+          <div class="kbd-pair">
+            <span class="kbd-cap">⌘L</span>
+            <span>离线翻译</span>
+          </div>
+        </div>
+
+        <div class="type-strip snapcut-glass-frosted">
+          <div class="type-sample">
+            <span class="ts-title">Title</span>
+            <span class="ts-meta">15/Semi</span>
+          </div>
+          <span class="type-div"></span>
+          <div class="type-sample">
+            <span class="ts-head">Head</span>
+            <span class="ts-meta">13/Semi</span>
+          </div>
+          <span class="type-div"></span>
+          <div class="type-sample">
+            <span class="ts-note">Note</span>
+            <span class="ts-meta">11/Reg</span>
+          </div>
+          <span class="type-div"></span>
+          <div class="type-sample">
+            <span class="ts-cap">Caption</span>
+            <span class="ts-meta">10.5/Med</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  </section>
+
+</main>
+</body>
+</html>

@@ -1,8 +1,13 @@
 # Snapcut 设计 Token 规范与组件视觉契约
 
 > **代码单一真源**：[`Sources/UI/DesignTokens.swift`](../Sources/UI/DesignTokens.swift)  
-> **Web / 视频复刻样式表**：[`design/tokens.css`](tokens.css)  
+> **Web / 展示页样式表**：[`design/tokens.css`](tokens.css)  
+> **HTML 展示页源码 & 渲染**：[`design/showcase/`](showcase/)（[`render.sh`](showcase/render.sh) 一键同步重渲全部配图）  
 > **适用基线**：macOS 15.0+（含 macOS 26 Liquid Glass 原生适配），同步覆盖至 `v0.8.5.1`
+
+<p align="center">
+  <img src="design-tokens-specimen.png" width="900" alt="Snapcut Design Tokens 视觉标本总览" />
+</p>
 
 ---
 

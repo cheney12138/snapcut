@@ -1,0 +1,2080 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>Snapcut AI 视觉工作台 &amp; snapcut-mcp 三层零浪费漏斗</title>
+  <link rel="stylesheet" href="../tokens.css" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 1680px;
+      height: 960px;
+      overflow: hidden;
+      background: #dce9f5;
+      font-family: var(--font-sans);
+      color: var(--dt-label-1);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    /* Full-bleed macOS Tahoe morning desktop stage */
+    .stage {
+      position: relative;
+      width: 1680px;
+      height: 960px;
+      overflow: hidden;
+      padding: 24px 36px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .stage-bg {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(ellipse 46% 52% at 13% 14%, rgba(36, 128, 234, 0.74) 0%, rgba(74, 152, 238, 0.28) 46%, rgba(120, 180, 244, 0) 76%),
+        radial-gradient(ellipse 44% 58% at 6% 62%, rgba(92, 166, 242, 0.62) 0%, rgba(140, 194, 248, 0.22) 48%, rgba(180, 214, 250, 0) 78%),
+        radial-gradient(ellipse 56% 54% at 46% 36%, rgba(246, 250, 255, 0.86) 0%, rgba(235, 244, 255, 0.34) 52%, rgba(235, 244, 255, 0) 78%),
+        radial-gradient(ellipse 48% 54% at 93% 14%, rgba(255, 206, 160, 0.76) 0%, rgba(252, 224, 196, 0.32) 48%, rgba(252, 224, 196, 0) 76%),
+        radial-gradient(ellipse 52% 48% at 88% 84%, rgba(242, 224, 206, 0.64) 0%, rgba(232, 222, 214, 0.24) 52%, rgba(232, 222, 214, 0) 80%),
+        radial-gradient(ellipse 48% 42% at 52% 94%, rgba(176, 210, 244, 0.50) 0%, rgba(176, 210, 244, 0) 72%),
+        linear-gradient(130deg, #64A6EE 0%, #B2D3F5 34%, #EAF1FA 57%, #F5E0CB 83%, #E5E1DC 100%);
+      z-index: 0;
+    }
+
+    .stage-silk-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* Ultra-subtle specular silk sheen across desktop */
+    .stage-silk {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(circle at 52% 0%, rgba(255, 255, 255, 0.28) 0%, rgba(255, 255, 255, 0) 42%),
+        linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, rgba(255, 255, 255, 0) 35%, rgba(16, 28, 44, 0.06) 100%);
+      pointer-events: none;
+      z-index: 0;
+    }
+
+    /* Content shell */
+    .header, .workspace {
+      position: relative;
+      z-index: 1;
+    }
+
+    /* Top Minimal Header (~60px) */
+    .header {
+      height: 60px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .app-icon-wrap {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      box-shadow:
+        0 1px 3px rgba(0, 0, 0, 0.22),
+        0 6px 14px rgba(0, 40, 96, 0.16);
+      overflow: hidden;
+      flex-shrink: 0;
+      background: rgba(255, 255, 255, 0.8);
+    }
+
+    .app-icon-wrap img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: cover;
+    }
+
+    .title-line {
+      font-family: var(--font-display);
+      font-size: 30px;
+      font-weight: 600;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      color: #14161A;
+      text-shadow: 0 1px 0 rgba(255, 255, 255, 0.52);
+      white-space: nowrap;
+    }
+
+    .title-line .mono-brand {
+      font-family: var(--font-mono);
+      font-size: 27px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+    }
+
+    .title-sep {
+      color: rgba(20, 22, 26, 0.34);
+      font-weight: 400;
+      margin: 0 10px;
+    }
+
+    .header-pills {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .header-pill {
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 500;
+      color: rgba(20, 22, 26, 0.86);
+      white-space: nowrap;
+      position: relative;
+    }
+
+    .header-pill svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .header-pill.mono {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      letter-spacing: -0.01em;
+      color: rgba(20, 22, 26, 0.78);
+    }
+
+    .pill-dot-term {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dt-accent);
+      flex-shrink: 0;
+    }
+
+    /* Main Golden Split: 56% / 44% */
+    .workspace {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 888px 696px;
+      gap: 24px;
+      align-items: stretch;
+    }
+
+    /* Shared physical inset top highlight (Inset.installHighlight) */
+    .glass-specular {
+      position: relative;
+      overflow: hidden;
+    }
+
+    .glass-specular::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 1px;
+      background: linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.78) 12%,
+        rgba(255, 255, 255, 0.78) 88%,
+        rgba(255, 255, 255, 0) 100%
+      );
+      pointer-events: none;
+      z-index: 3;
+    }
+
+    .snapcut-glass-hud.glass-specular::before {
+      background: linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.30) 12%,
+        rgba(255, 255, 255, 0.30) 88%,
+        rgba(255, 255, 255, 0) 100%
+      );
+    }
+
+    /* Subtle elevated crystal override for L1 card so it stays bright yet readable */
+    .funnel-card.snapcut-glass-crystal {
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(246, 250, 255, 0.62) 100%);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.88),
+        0 0.5px 2.4px rgba(0, 0, 0, 0.16),
+        0 6px 20px rgba(0, 32, 80, 0.12);
+    }
+
+    /* =====================================================================
+     * LEFT COLUMN: 3-Tier Zero-Waste Funnel
+     * ===================================================================== */
+    .funnel-col {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+    }
+
+    .funnel-card {
+      border-radius: var(--r-xxl);
+      padding: 15px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .funnel-l1 {
+      flex: 0 0 202px;
+    }
+
+    .funnel-l2 {
+      flex: 0 0 278px;
+      padding: 16px 22px 16px;
+    }
+
+    .funnel-l3 {
+      flex: 1;
+      min-height: 0;
+      padding: 16px 22px 15px;
+      gap: 10px;
+    }
+
+    /* Directional connectors between tiers */
+    .funnel-connector {
+      height: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 36px;
+      flex-shrink: 0;
+    }
+
+    .connector-line-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .connector-stem {
+      width: 16px;
+      height: 22px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .connector-label {
+      font-size: 10.8px;
+      font-weight: 500;
+      color: rgba(16, 22, 34, 0.78);
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      padding: 1.5px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.46);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.76);
+    }
+
+    .connector-stat {
+      font-family: var(--font-mono);
+      font-size: 10.2px;
+      font-weight: 600;
+      color: rgba(16, 22, 34, 0.68);
+      padding: 1.5px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.50);
+      box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.78);
+      white-space: nowrap;
+    }
+
+    /* Tier Card Header */
+    .tier-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .tier-title-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .tier-index {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: var(--r-sm);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      letter-spacing: 0.02em;
+    }
+
+    .tier-index.l1 {
+      background: rgba(0, 122, 255, 0.12);
+      color: #0058CC;
+    }
+
+    .tier-index.l2 {
+      background: rgba(20, 22, 26, 0.08);
+      color: rgba(20, 22, 26, 0.80);
+    }
+
+    .tier-index.l3 {
+      background: rgba(10, 132, 255, 0.22);
+      color: #6DB7FF;
+      border: 0.5px solid rgba(10, 132, 255, 0.36);
+    }
+
+    .tier-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: var(--r-sm);
+      background: rgba(255, 255, 255, 0.68);
+      border: 0.5px solid rgba(0, 0, 0, 0.07);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .tier-icon > svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .tier-icon.dark {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: rgba(255, 255, 255, 0.12);
+    }
+
+    .tier-title {
+      font-family: var(--font-display);
+      font-size: 16.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--dt-label-1);
+      white-space: nowrap;
+    }
+
+    .tier-title.dark {
+      color: var(--dt-dark-label-1);
+    }
+
+    .tier-sub {
+      font-size: 12px;
+      color: var(--dt-label-2);
+      white-space: nowrap;
+    }
+
+    .tier-sub.dark {
+      color: var(--dt-dark-label-2);
+    }
+
+    /* Status Badges */
+    .badge {
+      height: 23px;
+      padding: 0 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      letter-spacing: 0.005em;
+    }
+
+    .badge-ok {
+      background: rgba(40, 205, 65, 0.15);
+      color: var(--dt-ok-ink);
+      border: 0.5px solid rgba(15, 107, 62, 0.22);
+    }
+
+    .badge-ok .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #1FB83A;
+    }
+
+    .badge-blue-dark {
+      background: rgba(10, 132, 255, 0.28);
+      color: #AED7FF;
+      border: 0.75px solid rgba(100, 180, 255, 0.54);
+    }
+
+    .badge-blue-dark .dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #63B5FF;
+    }
+
+    /* Tool Chips Row */
+    .chips-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: 7px;
+    }
+
+    .tool-chip {
+      height: 25px;
+      padding: 0 10px;
+      border-radius: var(--r-sm);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      background: rgba(255, 255, 255, 0.72);
+      border: 0.5px solid rgba(0, 0, 0, 0.10);
+      color: #1A1D24;
+      box-shadow: 0 0.5px 1.5px rgba(0, 0, 0, 0.06);
+    }
+
+    .tool-chip .chip-fn {
+      color: var(--dt-accent);
+      font-weight: 600;
+      font-size: 10.5px;
+    }
+
+    .tool-chip.dark {
+      background: rgba(255, 255, 255, 0.08);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      color: rgba(255, 255, 255, 0.92);
+      box-shadow: none;
+    }
+
+    .tool-chip.dark .chip-fn {
+      color: #54ADFF;
+    }
+
+    .tool-chip.dark.highlight {
+      background: rgba(10, 132, 255, 0.18);
+      border-color: rgba(10, 132, 255, 0.42);
+      color: #FFFFFF;
+    }
+
+    .chips-meta {
+      margin-left: auto;
+      font-size: 11px;
+      color: var(--dt-label-3);
+      white-space: nowrap;
+    }
+
+    .chips-meta.dark {
+      color: var(--dt-dark-label-3);
+    }
+
+    /* L1 Structured Preview */
+    .l1-summary {
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: rgba(0, 0, 0, 0.74);
+    }
+
+    .l1-summary code {
+      font-family: var(--font-mono);
+      font-size: 11.2px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.055);
+      color: #1A1D24;
+    }
+
+    .l1-summary strong {
+      color: #0F6B3E;
+      font-weight: 600;
+    }
+
+    .l1-meta-table {
+      border-radius: var(--r-lg);
+      background: rgba(255, 255, 255, 0.58);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      overflow: hidden;
+      margin-top: auto;
+    }
+
+    .l1-row {
+      display: grid;
+      grid-template-columns: 78px 94px 1fr 196px 94px;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 12px;
+      font-size: 11.2px;
+      font-variant-numeric: tabular-nums;
+      color: rgba(0, 0, 0, 0.78);
+    }
+
+    .l1-row + .l1-row {
+      border-top: 0.5px solid rgba(0, 0, 0, 0.07);
+    }
+
+    .l1-row.head {
+      padding: 5px 12px;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--dt-label-3);
+      background: rgba(0, 0, 0, 0.025);
+      letter-spacing: 0.02em;
+    }
+
+    .mono-cell {
+      font-family: var(--font-mono);
+      font-size: 10.8px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .url-cell {
+      font-family: var(--font-mono);
+      font-size: 10.4px;
+      color: var(--dt-label-2);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .title-cell {
+      font-weight: 500;
+      color: var(--dt-label-1);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .app-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: rgba(0, 0, 0, 0.80);
+      white-space: nowrap;
+    }
+
+    .app-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .zero-px-tag {
+      justify-self: end;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--dt-ok-ink);
+      background: rgba(40, 205, 65, 0.14);
+      padding: 1.5px 6px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
+
+    /* L2 Output Slots */
+    .l2-slots {
+      display: flex;
+      flex-direction: column;
+      gap: 7.5px;
+      margin-top: 2px;
+    }
+
+    .l2-slot {
+      display: grid;
+      grid-template-columns: 30px 1fr auto;
+      align-items: center;
+      gap: 12px;
+      padding: 9px 13px;
+      border-radius: var(--r-lg);
+      background: rgba(255, 255, 255, 0.66);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+    }
+
+    .slot-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 7px;
+      background: rgba(242, 244, 248, 0.90);
+      border: 0.5px solid rgba(0, 0, 0, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .slot-icon.blue {
+      background: rgba(0, 122, 255, 0.09);
+      border-color: rgba(0, 122, 255, 0.18);
+    }
+
+    .slot-icon svg {
+      width: 17px;
+      height: 17px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .slot-body {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .slot-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--dt-label-1);
+      line-height: 1.25;
+      white-space: nowrap;
+    }
+
+    .slot-desc {
+      font-size: 11.5px;
+      color: var(--dt-label-2);
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .slot-desc code {
+      font-family: var(--font-mono);
+      font-size: 10.6px;
+      padding: 0.5px 4px;
+      border-radius: 3.5px;
+      background: rgba(0, 0, 0, 0.055);
+      color: rgba(0, 0, 0, 0.78);
+    }
+
+    .slot-pill {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      color: rgba(0, 0, 0, 0.60);
+      padding: 3px 8px;
+      border-radius: var(--r-kbd);
+      background: rgba(0, 0, 0, 0.045);
+      white-space: nowrap;
+    }
+
+    /* L3 Storyboard Mini Preview (1:1 VideoStoryboardGenerator styling) */
+    .storyboard-shell {
+      margin-top: auto;
+      background: #181A1F;
+      border: 0.5px solid rgba(255, 255, 255, 0.12);
+      border-radius: var(--r-lg);
+      padding: 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+    }
+
+    .sb-banner {
+      height: 26px;
+      border-radius: 6px;
+      background: #34220C;
+      border: 0.75px solid rgba(255, 179, 64, 0.52);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 500;
+      color: #F8FAFC;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sb-banner-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+
+    .sb-banner-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sb-badge-roi {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      color: #B4DAFF;
+      background: rgba(10, 132, 255, 0.22);
+      border: 0.5px solid rgba(94, 174, 255, 0.48);
+      padding: 1.5px 7px;
+      border-radius: 4px;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+    }
+
+    .sb-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .sb-cell {
+      border-radius: 5px;
+      overflow: hidden;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: #121419;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .sb-cell.hitch {
+      border-color: rgba(255, 179, 64, 0.62);
+    }
+
+    .sb-cell-head {
+      height: 22px;
+      background: #101216;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+      padding: 0 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 500;
+      color: #F4F6FA;
+      white-space: nowrap;
+    }
+
+    .sb-cell-head .hitch-ms {
+      color: #FFB340;
+      font-weight: 600;
+    }
+
+    .sb-cell-head .ok-tag {
+      color: rgba(244, 246, 250, 0.56);
+    }
+
+    .sb-frame {
+      position: relative;
+      height: 118px;
+      background: linear-gradient(180deg, #1E222B 0%, #161920 100%);
+      overflow: hidden;
+    }
+
+    /* Frame 1: Click UI Mockup */
+    .mock-bar {
+      height: 14px;
+      background: rgba(255, 255, 255, 0.05);
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.08);
+      padding: 0 6px;
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .mock-dot {
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.22);
+    }
+
+    .mock-body {
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .mock-card {
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.09);
+      border-radius: 4px;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .mock-line {
+      height: 4px;
+      border-radius: 2px;
+      background: rgba(255, 255, 255, 0.20);
+    }
+
+    .mock-line.dim {
+      background: rgba(255, 255, 255, 0.11);
+    }
+
+    .mock-btn-row {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .mock-btn {
+      height: 20px;
+      padding: 0 11px;
+      border-radius: 4px;
+      background: #0A84FF;
+      font-size: 9.5px;
+      font-weight: 600;
+      color: #FFFFFF;
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .mock-btn.primary-submit {
+      padding: 0 22px 0 10px;
+    }
+
+    .mock-btn.ghost {
+      background: rgba(255, 255, 255, 0.10);
+      color: rgba(255, 255, 255, 0.72);
+    }
+
+    /* Concentric Click Crosshair (outer white, inner red) */
+    .click-ring {
+      position: absolute;
+      width: 26px;
+      height: 26px;
+      border-radius: 50%;
+      border: 2px solid #FFFFFF;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+
+    .click-ring::before {
+      content: "";
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 2.2px solid #FF3B30;
+      box-sizing: border-box;
+    }
+
+    .click-ring::after {
+      content: "";
+      position: absolute;
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: #FF3B30;
+    }
+
+    /* Frame 2: Freeze / Auto-crop ROI */
+    .crop-roi-box {
+      position: absolute;
+      inset: 14px 18px 14px 18px;
+      border: 1px dashed rgba(10, 132, 255, 0.85);
+      border-radius: 5px;
+      background: rgba(10, 132, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .freeze-badge-inline {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 7px;
+      border-radius: 4px;
+      background: rgba(52, 34, 12, 0.92);
+      border: 0.75px solid rgba(255, 179, 64, 0.64);
+      color: #FFD08A;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 600;
+    }
+
+    .frame-corner-pill {
+      position: absolute;
+      right: 7px;
+      top: 7px;
+      font-family: var(--font-mono);
+      font-size: 9.2px;
+      font-weight: 600;
+      color: #FFFFFF;
+      background: rgba(10, 132, 255, 0.90);
+      padding: 1.5px 6px;
+      border-radius: 3.5px;
+      letter-spacing: 0.01em;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+    }
+
+    /* Frame 3: Drag Vector */
+    .drag-board {
+      position: absolute;
+      inset: 18px 10px 8px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .drag-col {
+      background: rgba(255, 255, 255, 0.04);
+      border: 0.5px solid rgba(255, 255, 255, 0.08);
+      border-radius: 4px;
+      padding: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .drag-item {
+      height: 18px;
+      border-radius: 3px;
+      background: rgba(255, 255, 255, 0.08);
+      border: 0.5px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .drag-item.active {
+      background: rgba(10, 132, 255, 0.24);
+      border-color: rgba(10, 132, 255, 0.58);
+      transform: rotate(-2deg);
+    }
+
+    .drag-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    /* =====================================================================
+     * RIGHT COLUMN: 1:1 Snapcut UI Replicas
+     * ===================================================================== */
+    .right-col {
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+      height: 100%;
+    }
+
+    .right-card {
+      border-radius: var(--r-xxl);
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .card-send {
+      flex: 0 0 404px;
+      gap: 14px;
+    }
+
+    .card-audit {
+      flex: 1;
+      min-height: 0;
+      gap: 16px;
+    }
+
+    .rc-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .rc-title-group {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .rc-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: rgba(0, 122, 255, 0.10);
+      border: 0.5px solid rgba(0, 122, 255, 0.18);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .rc-icon svg {
+      width: 15px;
+      height: 15px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .rc-title {
+      font-family: var(--font-display);
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--dt-label-1);
+      white-space: nowrap;
+    }
+
+    .rc-subtitle {
+      font-size: 12px;
+      color: var(--dt-label-2);
+      white-space: nowrap;
+    }
+
+    .kbd-cap {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: var(--r-kbd);
+      background: var(--dt-fill-kbd);
+      border: 0.5px solid rgba(0, 0, 0, 0.12);
+      box-shadow: 0 1px 0 rgba(255, 255, 255, 0.72) inset, 0 1px 0 rgba(0, 0, 0, 0.05);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: rgba(0, 0, 0, 0.76);
+      display: inline-flex;
+      align-items: center;
+      letter-spacing: 0.02em;
+      flex-shrink: 0;
+    }
+
+    .hairline {
+      height: 0.5px;
+      background: var(--dt-hair);
+      width: 100%;
+      flex-shrink: 0;
+    }
+
+    /* Routing Comparison Rows */
+    .routes-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .route-row {
+      border-radius: var(--r-lg);
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .route-row.ai {
+      background: rgba(0, 122, 255, 0.08);
+      border: 0.75px solid rgba(0, 122, 255, 0.24);
+    }
+
+    .route-row.raw {
+      background: rgba(255, 255, 255, 0.56);
+      border: 0.5px solid rgba(0, 0, 0, 0.09);
+    }
+
+    .route-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .route-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--dt-label-1);
+      white-space: nowrap;
+    }
+
+    .route-label svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .route-hosts {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--dt-label-2);
+      white-space: nowrap;
+    }
+
+    .route-row.ai .route-hosts {
+      color: #0058CC;
+    }
+
+    .route-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: var(--r-sm);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .route-bar.blue {
+      background: var(--dt-accent);
+      color: #FFFFFF;
+    }
+
+    .route-bar.neutral {
+      background: rgba(120, 120, 128, 0.14);
+      color: rgba(0, 0, 0, 0.78);
+    }
+
+    .route-bar .mosaic-chip {
+      margin-left: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      font-weight: 500;
+      background: rgba(255, 255, 255, 0.20);
+      padding: 1.5px 6px;
+      border-radius: 4px;
+    }
+
+    .route-bar .mosaic-chip svg {
+      width: 11px;
+      height: 11px;
+      display: block;
+      flex-shrink: 0;
+    }
+
+    .route-bar .raw-badge {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      color: rgba(0, 0, 0, 0.56);
+    }
+
+    /* 6 MCP Clients 3x2 Status Grid */
+    .clients-section {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: auto;
+    }
+
+    .clients-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+    }
+
+    .clients-head-title {
+      font-weight: 600;
+      color: rgba(0, 0, 0, 0.74);
+    }
+
+    .clients-head-note {
+      font-size: 11px;
+      color: var(--dt-label-3);
+    }
+
+    .clients-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+    }
+
+    .client-tile {
+      height: 44px;
+      border-radius: var(--r-md);
+      background: rgba(255, 255, 255, 0.64);
+      border: 0.5px solid rgba(0, 0, 0, 0.08);
+      padding: 0 11px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .client-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .client-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--dt-ok);
+      box-shadow: 0 0 0 2px rgba(40, 205, 65, 0.16);
+      flex-shrink: 0;
+    }
+
+    .client-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--dt-label-1);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .client-state {
+      font-size: 10px;
+      font-weight: 500;
+      color: var(--dt-ok-ink);
+      white-space: nowrap;
+    }
+
+    .clients-footer {
+      font-size: 10.8px;
+      color: var(--dt-label-3);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .clients-footer code {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--dt-label-2);
+      background: rgba(0, 0, 0, 0.045);
+      padding: 1px 5px;
+      border-radius: 3.5px;
+    }
+
+    /* =====================================================================
+     * Bottom Right: 1:1 AISavingsAuditCardView
+     * ===================================================================== */
+    .audit-segments-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    /* GlassSegmentedControl 1:1 */
+    .glass-seg {
+      height: 28px;
+      padding: 2.5px;
+      border-radius: 8px;
+      background: rgba(120, 120, 128, 0.13);
+      box-shadow: inset 0 0.5px 1px rgba(0, 0, 0, 0.07);
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+    }
+
+    .glass-seg span {
+      height: 23px;
+      padding: 0 11px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: rgba(0, 0, 0, 0.60);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+    }
+
+    .glass-seg span.active {
+      background: rgba(255, 255, 255, 0.94);
+      color: var(--dt-label-1);
+      font-weight: 600;
+      box-shadow:
+        0 0.5px 1.5px rgba(0, 0, 0, 0.14),
+        0 1.5px 4px rgba(0, 0, 0, 0.07);
+    }
+
+    .audit-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-variant-numeric: tabular-nums;
+      gap: 8px;
+    }
+
+    .audit-delivery-count {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--dt-label-2);
+    }
+
+    .audit-channels {
+      font-size: 11px;
+      color: var(--dt-label-3);
+      white-space: nowrap;
+    }
+
+    /* Dual Instrument Metrics */
+    .audit-metrics-grid {
+      display: grid;
+      grid-template-columns: 1fr 0.5px 1fr;
+      align-items: center;
+      gap: 20px;
+      padding: 10px 0 6px;
+    }
+
+    .audit-vdiv {
+      width: 0.5px;
+      height: 68px;
+      background: var(--dt-hair);
+    }
+
+    .metric-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .metric-eyebrow {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--dt-label-3);
+    }
+
+    .metric-hero-row {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.05;
+    }
+
+    .metric-figure {
+      font-family: var(--font-display);
+      font-size: 42px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      color: var(--dt-label-1);
+    }
+
+    .metric-unit {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--dt-label-2);
+    }
+
+    .metric-delta-blue {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--dt-accent);
+      background: var(--dt-accent-soft);
+      padding: 2px 7px;
+      border-radius: 5px;
+      margin-left: 2px;
+      align-self: center;
+    }
+
+    .metric-baseline {
+      font-size: 11px;
+      color: var(--dt-label-2);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    /* 7px Dual-Segment Comparison Track */
+    .track-block {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .comparison-track {
+      width: 100%;
+      height: 7px;
+      display: flex;
+      align-items: stretch;
+      gap: 2.5px;
+    }
+
+    .seg-delivered {
+      width: 14%;
+      border-radius: 3.5px;
+      background: #007AFF;
+    }
+
+    .seg-saved {
+      flex: 1;
+      border-radius: 3.5px;
+      background: #28CD41;
+    }
+
+    .track-legend {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--dt-label-2);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .legend-group {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 500;
+    }
+
+    .legend-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+    }
+
+    .legend-dot.blue {
+      background: #007AFF;
+    }
+
+    .legend-dot.green {
+      background: #28CD41;
+    }
+
+    .legend-pct {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--dt-label-1);
+      font-weight: 600;
+    }
+
+    .audit-footnote {
+      margin-top: auto;
+      padding-top: 10px;
+      border-top: 0.5px solid var(--dt-hair);
+      font-size: 11px;
+      color: var(--dt-label-3);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      white-space: nowrap;
+    }
+
+    .audit-footnote-pill {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--dt-label-2);
+      background: rgba(0, 0, 0, 0.04);
+      padding: 2px 7px;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="stage-bg"></div>
+    <svg class="stage-silk-svg" viewBox="0 0 1680 960" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <filter id="silkBlurMorning" x="-15%" y="-15%" width="130%" height="130%">
+          <feGaussianBlur stdDeviation="52" />
+        </filter>
+        <linearGradient id="silkBand1" x1="0%" y1="65%" x2="100%" y2="18%">
+          <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.06" />
+          <stop offset="42%" stop-color="#FFFFFF" stop-opacity="0.46" />
+          <stop offset="76%" stop-color="#FFE6CC" stop-opacity="0.44" />
+          <stop offset="100%" stop-color="#FFD4A8" stop-opacity="0.16" />
+        </linearGradient>
+        <linearGradient id="silkBand2" x1="0%" y1="20%" x2="90%" y2="85%">
+          <stop offset="0%" stop-color="#3B8CEE" stop-opacity="0.28" />
+          <stop offset="48%" stop-color="#A8CEFA" stop-opacity="0.18" />
+          <stop offset="100%" stop-color="#F7DEC4" stop-opacity="0.22" />
+        </linearGradient>
+      </defs>
+      <g filter="url(#silkBlurMorning)">
+        <path d="M-120 430 C 260 280, 620 480, 1020 260 C 1300 105, 1520 70, 1800 150 L 1800 410 C 1480 340, 1240 420, 960 520 C 600 645, 240 580, -120 670 Z" fill="url(#silkBand1)" />
+        <path d="M-80 120 C 280 220, 480 40, 820 190 C 1140 330, 1380 610, 1780 540 L 1780 990 L -80 990 Z" fill="url(#silkBand2)" opacity="0.46" />
+      </g>
+    </svg>
+    <div class="stage-silk"></div>
+
+    <!-- Top Minimal Header -->
+    <header class="header">
+      <div class="brand-group">
+        <div class="app-icon-wrap">
+          <img src="../../docs/assets/app-icon.png" alt="Snapcut App Icon" />
+        </div>
+        <h1 class="title-line">
+          <span class="mono-brand">snapcut-mcp</span><span class="title-sep">·</span>本地只读 AI 视觉工作台
+        </h1>
+      </div>
+
+      <div class="header-pills">
+        <div class="header-pill snapcut-glass-crystal glass-specular">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="10" fill="#1FB83A" />
+            <path d="M7.5 12.4l3 3 6-6.5" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>100% 离线 · 零 API Key</span>
+        </div>
+        <div class="header-pill mono snapcut-glass-crystal glass-specular">
+          <span class="pill-dot-term"></span>
+          <span>~/.local/bin/snapcut-mcp</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main 56% / 44% Golden Workspace -->
+    <main class="workspace">
+      <!-- LEFT 56%: 3-Tier Physical Liquid Glass Zero-Waste Funnel -->
+      <section class="funnel-col">
+        <!-- L1: Crystal Light Glass -->
+        <article class="funnel-card funnel-l1 snapcut-glass-crystal glass-specular">
+          <div class="tier-header">
+            <div class="tier-title-row">
+              <span class="tier-index l1">L1</span>
+              <span class="tier-icon">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M3.5 12a8.5 8.5 0 1 0 2.5-6L3.5 8.5" stroke="#1A1D24" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M3.5 4.2v4.3h4.3" stroke="#1A1D24" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M12 7.5V12l3 1.9" stroke="#1A1D24" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+              </span>
+              <span class="tier-title">过滤检索</span>
+              <span class="tier-sub">· 秒筛 200+ 条本地视觉记忆</span>
+            </div>
+            <span class="badge badge-ok">
+              <span class="dot"></span>
+              0 Vision Tokens
+            </span>
+          </div>
+
+          <div class="chips-row">
+            <span class="tool-chip"><span class="chip-fn">MCP</span>list_captures</span>
+            <span class="tool-chip"><span class="chip-fn">MCP</span>search_visual_memory</span>
+            <span class="chips-meta">游标分页 · 纯元数据返回</span>
+          </div>
+
+          <p class="l1-summary">
+            按时间窗 / 来源 App / 标注 / 口述秒级检索，仅返回 <code>window_title</code>、<code>page_url</code> 与 <code>cursor</code>，<strong>不发任何像素</strong>。
+          </p>
+
+          <div class="l1-meta-table">
+            <div class="l1-row head">
+              <span>capture_id</span>
+              <span>source_app</span>
+              <span>window_title</span>
+              <span>page_url</span>
+              <span style="text-align:right">vision_px</span>
+            </div>
+            <div class="l1-row">
+              <span class="mono-cell" style="color:var(--dt-label-2)">cap_9f41</span>
+              <span class="app-tag"><span class="app-dot" style="background:#007AFF"></span>Chrome</span>
+              <span class="title-cell">Checkout · 502 Bad Gateway</span>
+              <span class="url-cell">localhost:5173/checkout</span>
+              <span class="zero-px-tag">0 px · 12KB</span>
+            </div>
+            <div class="l1-row">
+              <span class="mono-cell" style="color:var(--dt-label-2)">cap_9f38</span>
+              <span class="app-tag"><span class="app-dot" style="background:#34C759"></span>Cursor</span>
+              <span class="title-cell">AISavingsAuditCardView.swift</span>
+              <span class="url-cell">file:///Sources/UI/Settings/</span>
+              <span class="zero-px-tag">0 px · 8KB</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Connector L1 -> L2 -->
+        <div class="funnel-connector">
+          <div class="connector-line-wrap">
+            <div class="connector-stem">
+              <svg width="14" height="22" viewBox="0 0 14 22" fill="none">
+                <line x1="7" y1="0" x2="7" y2="17" stroke="rgba(16,22,34,0.42)" stroke-width="1.25" stroke-dasharray="2.5 2.5" />
+                <path d="M3.5 14.5L7 19L10.5 14.5" stroke="rgba(16,22,34,0.58)" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <span class="connector-label">锁定目标 capture_id 后按需读文</span>
+          </div>
+          <span class="connector-stat">≈ 92% 问题在 L1–L2 直接闭合</span>
+        </div>
+
+        <!-- L2: Frosted Balanced Glass -->
+        <article class="funnel-card funnel-l2 snapcut-glass-frosted glass-specular">
+          <div class="tier-header">
+            <div class="tier-title-row">
+              <span class="tier-index l2">L2</span>
+              <span class="tier-icon blue">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M4 8.5V6a2 2 0 0 1 2-2h2.5M15.5 4H18a2 2 0 0 1 2 2v2.5M20 15.5V18a2 2 0 0 1-2 2h-2.5M8.5 20H6a2 2 0 0 1-2-2v-2.5" stroke="#007AFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M8 9.2h8M8 12.3h8M8 15.4h5.2" stroke="#007AFF" stroke-width="2" stroke-linecap="round" />
+                </svg>
+              </span>
+              <span class="tier-title">读文与录屏诊断</span>
+              <span class="tier-sub">· 离线 OCR + 语义线索 + 运动体检</span>
+            </div>
+            <span class="badge badge-ok">
+              <span class="dot"></span>
+              0 Vision Tokens
+            </span>
+          </div>
+
+          <div class="chips-row">
+            <span class="tool-chip"><span class="chip-fn">MCP</span>read_capture_text</span>
+            <span class="chips-meta">错误栈 / DOM / 录屏诊断直出文本</span>
+          </div>
+
+          <div class="l2-slots">
+            <div class="l2-slot">
+              <div class="slot-icon blue">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M4 8.5V6a2 2 0 0 1 2-2h2.5M15.5 4H18a2 2 0 0 1 2 2v2.5M20 15.5V18a2 2 0 0 1-2 2h-2.5M8.5 20H6a2 2 0 0 1-2-2v-2.5" stroke="#007AFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M8 9.2h8M8 12.3h8M8 15.4h5.2" stroke="#007AFF" stroke-width="2" stroke-linecap="round" />
+                </svg>
+              </div>
+              <div class="slot-body">
+                <span class="slot-title">OCR 全文 + 标注框内文字</span>
+                <span class="slot-desc">错误栈 / 终端日志 / 红框标注文本直接可读，无需发送原图</span>
+              </div>
+              <span class="slot-pill">text · json</span>
+            </div>
+
+            <div class="l2-slot">
+              <div class="slot-icon">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M4 8.5V6a2 2 0 0 1 2-2h2.5M15.5 4H18a2 2 0 0 1 2 2v2.5M20 15.5V18a2 2 0 0 1-2 2h-2.5M8.5 20H6a2 2 0 0 1-2-2v-2.5" stroke="#1A1D24" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+                  <circle cx="12" cy="12" r="2.2" fill="#1A1D24" />
+                </svg>
+              </div>
+              <div class="slot-body">
+                <span class="slot-title">Desktop Grab 语义线索</span>
+                <span class="slot-desc">自动提取脱敏 URL 与 <code>DOM / AX</code> 控件 ID、层级边界与窗口语义</span>
+              </div>
+              <span class="slot-pill">AX · DOM</span>
+            </div>
+
+            <div class="l2-slot">
+              <div class="slot-icon">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M6.8 4.2h10.4M5.2 6.8h13.6" stroke="#1A1D24" stroke-width="1.8" stroke-linecap="round" />
+                  <rect x="3.5" y="9.2" width="17" height="11" rx="2.4" stroke="#1A1D24" stroke-width="2" />
+                  <path d="M7.6 9.6v10.2M16.4 9.6v10.2M3.8 14.7h3.8M16.4 14.7h3.8" stroke="#1A1D24" stroke-width="1.7" />
+                </svg>
+              </div>
+              <div class="slot-body">
+                <span class="slot-title">录屏运动卡顿诊断 + 离线口述转写</span>
+                <span class="slot-desc">输出 <code>file_path</code> 直读 <code>.mp4</code> 与时间戳转写，零抽帧开销</span>
+              </div>
+              <span class="slot-pill">0 frames</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Connector L2 -> L3 -->
+        <div class="funnel-connector">
+          <div class="connector-line-wrap">
+            <div class="connector-stem">
+              <svg width="14" height="22" viewBox="0 0 14 22" fill="none">
+                <line x1="7" y1="0" x2="7" y2="17" stroke="rgba(16,22,34,0.42)" stroke-width="1.25" stroke-dasharray="2.5 2.5" />
+                <path d="M3.5 14.5L7 19L10.5 14.5" stroke="rgba(16,22,34,0.58)" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+            <span class="connector-label">仅需确认像素 / 排版 / 动效时进入 L3</span>
+          </div>
+          <span class="connector-stat" style="color:#0058CC; background:rgba(255,255,255,0.58)">按需裁剪 · 省 84%+ 视觉预算</span>
+        </div>
+
+        <!-- L3: Dark Physical Liquid Glass HUD -->
+        <article class="funnel-card funnel-l3 snapcut-glass-hud glass-specular">
+          <div class="tier-header">
+            <div class="tier-title-row">
+              <span class="tier-index l3">L3</span>
+              <span class="tier-icon dark">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#6DB7FF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <circle cx="8.5" cy="8.5" r="1.5" />
+                  <path d="m21 15-5-5L5 21" />
+                </svg>
+              </span>
+              <span class="tier-title dark">按需像素钻取与关键帧分镜</span>
+            </div>
+            <span class="badge badge-blue-dark">
+              <span class="dot"></span>
+              仅视觉排障调用
+            </span>
+          </div>
+
+          <div class="chips-row">
+            <span class="tool-chip dark"><span class="chip-fn">MCP</span>get_capture_image</span>
+            <span class="tool-chip dark"><span class="chip-fn">MCP</span>crop_capture</span>
+            <span class="tool-chip dark highlight"><span class="chip-fn">MCP</span>get_recording_storyboard</span>
+            <span class="tool-chip dark"><span class="chip-fn">MCP</span>request_user_capture</span>
+          </div>
+
+          <!-- Embedded 1:1 VideoStoryboardGenerator Mini Strip -->
+          <div class="storyboard-shell">
+            <div class="sb-banner">
+              <div class="sb-banner-left">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#FFB340" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z" />
+                  <line x1="12" y1="9" x2="12" y2="13" />
+                  <line x1="12" y1="17" x2="12.01" y2="17" />
+                </svg>
+                <span>60fps · 3.8s · 2 活跃段 · 1 处冻结 680ms · 3 次交互</span>
+              </div>
+              <div class="sb-banner-right">
+                <span class="sb-badge-roi">ROI 局部放大</span>
+              </div>
+            </div>
+
+            <div class="sb-grid">
+              <!-- Frame 1: Click -->
+              <div class="sb-cell">
+                <div class="sb-cell-head">
+                  <span>#1 0.40s 点击</span>
+                  <span class="ok-tag">1x</span>
+                </div>
+                <div class="sb-frame">
+                  <div class="mock-bar">
+                    <span class="mock-dot"></span>
+                    <span class="mock-dot"></span>
+                    <span class="mock-dot"></span>
+                  </div>
+                  <div class="mock-body">
+                    <div class="mock-card">
+                      <div class="mock-line" style="width:68%"></div>
+                      <div class="mock-line dim" style="width:92%"></div>
+                      <div class="mock-line dim" style="width:52%"></div>
+                    </div>
+                    <div class="mock-btn-row">
+                      <span class="mock-btn ghost">取消</span>
+                      <span class="mock-btn primary-submit">提交</span>
+                    </div>
+                  </div>
+                  <div class="click-ring" style="right:7px; bottom:17px;"></div>
+                </div>
+              </div>
+
+              <!-- Frame 2: Freeze 680ms + auto_crop ROI -->
+              <div class="sb-cell hitch">
+                <div class="sb-cell-head">
+                  <span>#2 1.85s 冻结</span>
+                  <span class="hitch-ms">680ms</span>
+                </div>
+                <div class="sb-frame">
+                  <div class="mock-bar">
+                    <span class="mock-dot"></span>
+                    <span class="mock-dot"></span>
+                    <span class="mock-dot"></span>
+                  </div>
+                  <div class="crop-roi-box">
+                    <span class="frame-corner-pill">auto_crop</span>
+                    <div class="freeze-badge-inline">
+                      <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#FFB340" stroke-width="2.4" stroke-linecap="round">
+                        <rect x="6" y="4" width="4" height="16" rx="1" />
+                        <rect x="14" y="4" width="4" height="16" rx="1" />
+                      </svg>
+                      <span>主线程阻塞</span>
+                    </div>
+                    <div class="mock-line dim" style="width:64%"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Frame 3: Drag Vector -->
+              <div class="sb-cell">
+                <div class="sb-cell-head">
+                  <span>#3 3.12s 拖拽</span>
+                  <span class="ok-tag">drag</span>
+                </div>
+                <div class="sb-frame">
+                  <div class="mock-bar">
+                    <span class="mock-dot"></span>
+                    <span class="mock-dot"></span>
+                    <span class="mock-dot"></span>
+                  </div>
+                  <div class="drag-board">
+                    <div class="drag-col">
+                      <div class="drag-item"></div>
+                      <div class="drag-item" style="opacity:0.45"></div>
+                      <div class="drag-item"></div>
+                    </div>
+                    <div class="drag-col">
+                      <div class="drag-item active"></div>
+                      <div class="drag-item"></div>
+                    </div>
+                  </div>
+                  <svg class="drag-svg" viewBox="0 0 264 112" fill="none">
+                    <defs>
+                      <marker id="dragArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                        <path d="M 0 1 L 8 5 L 0 9 z" fill="#FF3B30" />
+                      </marker>
+                    </defs>
+                    <path d="M 74 68 C 118 42, 148 34, 188 42" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" opacity="0.92" />
+                    <path d="M 74 68 C 118 42, 148 34, 188 42" stroke="#FF3B30" stroke-width="2.2" stroke-linecap="round" marker-end="url(#dragArrow)" />
+                    <circle cx="74" cy="68" r="5" fill="#FFFFFF" stroke="#FF3B30" stroke-width="2" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+      </section>
+
+      <!-- RIGHT 44%: Top & Bottom 1:1 Authentic Snapcut UI Replicas -->
+      <section class="right-col">
+        <!-- Top Right: AI Direct Send + 6 MCP Clients -->
+        <article class="right-card card-send snapcut-glass-frosted glass-specular">
+          <div class="rc-header">
+            <div class="rc-title-group">
+              <span class="rc-icon">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M20.9 3.1a.9.9 0 0 0-1.15-.55L3.35 9.45a.9.9 0 0 0 .06 1.68l6.3 2.08a.9.9 0 0 1 .57.57l2.08 6.3a.9.9 0 0 0 1.68.06l6.9-16.4a.9.9 0 0 0-.04-.64z" fill="#007AFF" />
+                </svg>
+              </span>
+              <span class="rc-title">一键直发 AI</span>
+              <span class="kbd-cap">⌘↩</span>
+            </div>
+            <span class="rc-subtitle">按目标宿主智能瘦身</span>
+          </div>
+
+          <div class="hairline"></div>
+
+          <!-- Dual Routing Rows -->
+          <div class="routes-stack">
+            <div class="route-row ai">
+              <div class="route-top">
+                <span class="route-label">
+                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <path d="M20.9 3.1a.9.9 0 0 0-1.15-.55L3.35 9.45a.9.9 0 0 0 .06 1.68l6.3 2.08a.9.9 0 0 1 .57.57l2.08 6.3a.9.9 0 0 0 1.68.06l6.9-16.4a.9.9 0 0 0-.04-.64z" fill="#007AFF" />
+                </svg>
+                  发往 AI 宿主
+                </span>
+                <span class="route-hosts">Claude Code / Cursor / Antigravity / Codex</span>
+              </div>
+              <div class="route-bar blue">
+                <span>标准 1568px 瘦身 · 省 84% 体积 · 不污染剪贴板</span>
+                <span class="mosaic-chip">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <rect x="2.5" y="2.5" width="19" height="19" rx="3.5" stroke="#FFFFFF" stroke-width="2.1" />
+                    <rect x="5.2" y="5.2" width="4.5" height="4.5" rx="0.6" fill="#FFFFFF" />
+                    <rect x="14.3" y="5.2" width="4.5" height="4.5" rx="0.6" fill="#FFFFFF" />
+                    <rect x="9.75" y="9.75" width="4.5" height="4.5" rx="0.6" fill="#FFFFFF" />
+                    <rect x="5.2" y="14.3" width="4.5" height="4.5" rx="0.6" fill="#FFFFFF" />
+                    <rect x="14.3" y="14.3" width="4.5" height="4.5" rx="0.6" fill="#FFFFFF" />
+                  </svg>
+                  自动脱敏
+                </span>
+              </div>
+            </div>
+
+            <div class="route-row raw">
+              <div class="route-top">
+                <span class="route-label">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <rect x="9" y="8" width="11" height="13" rx="2.4" stroke="#007AFF" stroke-width="2" />
+                    <path d="M15.5 8V5.6A2.1 2.1 0 0 0 13.4 3.5H6.1A2.1 2.1 0 0 0 4 5.6v9.8a2.1 2.1 0 0 0 2.1 2.1H9" stroke="#007AFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  发往沟通 / 设计工具
+                </span>
+                <span class="route-hosts">微信 / 飞书 / Figma</span>
+              </div>
+              <div class="route-bar neutral">
+                <span>100% 无损原图直出</span>
+                <span class="raw-badge">LOSSLESS PNG · ORIGINAL</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 6 MCP Clients 3x2 Status Grid -->
+          <div class="clients-section">
+            <div class="clients-head">
+              <span class="clients-head-title">一键接入 6 大 MCP 客户端</span>
+              <span class="clients-head-note">全本地 stdio 只读通道</span>
+            </div>
+
+            <div class="clients-grid">
+              <div class="client-tile">
+                <div class="client-left">
+                  <span class="client-dot"></span>
+                  <span class="client-name">Claude Code</span>
+                </div>
+                <span class="client-state">已接入</span>
+              </div>
+              <div class="client-tile">
+                <div class="client-left">
+                  <span class="client-dot"></span>
+                  <span class="client-name">Cursor</span>
+                </div>
+                <span class="client-state">已接入</span>
+              </div>
+              <div class="client-tile">
+                <div class="client-left">
+                  <span class="client-dot"></span>
+                  <span class="client-name">Antigravity</span>
+                </div>
+                <span class="client-state">已接入</span>
+              </div>
+              <div class="client-tile">
+                <div class="client-left">
+                  <span class="client-dot"></span>
+                  <span class="client-name">Codex</span>
+                </div>
+                <span class="client-state">已接入</span>
+              </div>
+              <div class="client-tile">
+                <div class="client-left">
+                  <span class="client-dot"></span>
+                  <span class="client-name">Pi Agent</span>
+                </div>
+                <span class="client-state">已接入</span>
+              </div>
+              <div class="client-tile">
+                <div class="client-left">
+                  <span class="client-dot"></span>
+                  <span class="client-name">Windsurf</span>
+                </div>
+                <span class="client-state">已接入</span>
+              </div>
+            </div>
+
+            <div class="clients-footer">
+              <span>伴生 Skill 同步写入</span>
+              <code>SKILL.md</code>
+              <span>· 引导 Agent 默认先走 L1–L2 零浪费检索</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Bottom Right: 1:1 AISavingsAuditCardView -->
+        <article class="right-card card-audit snapcut-glass-frosted glass-specular">
+          <div class="rc-header">
+            <div class="rc-title-group">
+              <span class="rc-icon">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <rect x="3.5" y="12.5" width="4.2" height="8" rx="1.2" fill="#007AFF" />
+                  <rect x="9.9" y="8" width="4.2" height="12.5" rx="1.2" fill="#007AFF" />
+                  <rect x="16.3" y="3.5" width="4.2" height="17" rx="1.2" fill="#007AFF" />
+                </svg>
+              </span>
+              <span class="rc-title">AI 省流审计</span>
+            </div>
+            <span class="rc-subtitle snapcut-tabular">离线实时统计 · 仅存本机</span>
+          </div>
+
+          <div class="audit-segments-bar">
+            <div class="glass-seg">
+              <span class="active">全部</span>
+              <span>图片</span>
+              <span>录屏</span>
+            </div>
+            <div class="glass-seg">
+              <span>今日</span>
+              <span class="active">近 7 天</span>
+              <span>累计</span>
+            </div>
+          </div>
+
+          <div class="hairline"></div>
+
+          <div class="audit-meta-row">
+            <span class="audit-delivery-count">共 64 次投递</span>
+            <span class="audit-channels">直发 28 · 粘贴 14 · 拖拽 8 · 分镜 6 · MCP 8</span>
+          </div>
+
+          <div class="audit-metrics-grid">
+            <div class="metric-col">
+              <span class="metric-eyebrow">已省视觉 Token</span>
+              <div class="metric-hero-row">
+                <span class="metric-figure snapcut-tabular">148.6K</span>
+                <span class="metric-delta-blue">-86%</span>
+              </div>
+              <span class="metric-baseline">基线 172.8K → 实发 24.2K tok</span>
+            </div>
+
+            <div class="audit-vdiv"></div>
+
+            <div class="metric-col">
+              <span class="metric-eyebrow">已省传输体积</span>
+              <div class="metric-hero-row">
+                <span class="metric-figure snapcut-tabular">92.4</span>
+                <span class="metric-unit">MB</span>
+              </div>
+              <span class="metric-baseline">基线 109.8 MB → 实发 17.4 MB</span>
+            </div>
+          </div>
+
+          <div class="track-block">
+            <div class="comparison-track">
+              <div class="seg-delivered"></div>
+              <div class="seg-saved"></div>
+            </div>
+            <div class="track-legend">
+              <div class="legend-group">
+                <span class="legend-item">
+                  <span class="legend-dot blue"></span>
+                  <span>实发</span>
+                  <span class="legend-pct">14%</span>
+                </span>
+                <span class="legend-item">
+                  <span class="legend-dot green"></span>
+                  <span>截省</span>
+                  <span class="legend-pct">86%</span>
+                </span>
+              </div>
+              <span style="color:var(--dt-label-3); font-size:10.5px;">Claude Vision 像素 ÷ 750 / 1fps 基线</span>
+            </div>
+          </div>
+
+          <div class="audit-footnote">
+            <span>覆盖直发 / 粘贴 / 拖拽 / 分镜 / MCP 全通道 · 100% 本机离线统计</span>
+            <span class="audit-footnote-pill">LOCAL ONLY</span>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

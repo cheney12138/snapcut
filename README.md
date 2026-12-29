@@ -16,7 +16,7 @@
 
 <br />
 
-<img src="docs/assets/demo-hero.gif" width="840" alt="Snapcut 全流程功能速览" />
+<img src="docs/assets/showcase-hero.png" width="880" alt="Snapcut 全流程功能与液态玻璃工作台速览" />
 
 </div>
 
@@ -46,6 +46,10 @@ Snapcut 不内置聊天套壳、不要求填写 API Key、不上传任何画面�
 | `crop_capture` | 按需 | 按归一化坐标只切取局部高分辨率区域，避免重复传输整张屏幕 |
 | `request_user_capture` | 按需 | 由 Agent 发起捕获请求，经用户手动框选或录屏确认后再返回结果 |
 
+<p align="center">
+  <img src="docs/assets/showcase-ai-mcp.png" width="860" alt="Snapcut AI 视觉工作台与 snapcut-mcp 三层零浪费漏斗" />
+</p>
+
 ### 3. 「边录边说」端侧离线语音转写
 - **口述复现 Bug，零打字、零聊天框污染**：录屏开启麦克风时通过独立隔离音轨收录人声，结束录制后自动调用 macOS 原生端侧 `SpeechTranscriber` 全离线转写为带精确秒级时间戳的 `<id>.transcript.json`（无需额外下载模型）。
 - **只丢路径，AI 自动对齐声画**：把录屏 `.mp4` 路径发给 AI 后，Agent 通过 `read_capture_text(file_path=...)` 一次拿到「画面卡顿/冻结定位 + 交互事件时间轴 + 对应秒数口述内容」，视觉记忆库也支持直接按口述关键词反查录屏。
@@ -54,55 +58,39 @@ Snapcut 不内置聊天套壳、不要求填写 API Key、不上传任何画面�
 - **帮 Coding Agent 快速定位路由与组件**：截图确认瞬间在后台队列（≤120ms 预算，零主线程阻塞、零 120Hz 悬停影响）异步抓取来源页面 URL 与选区内高信号 UI 控件角色/标识（支持 Web `AXDOMIdentifier` 与原生 `AXIdentifier`），随记录保存并在 MCP 中自动透出。
 - **严格隐私红线**：绝不读取任何密码框（`AXSecureTextField`）或普通输入框内容；自动剥离 URL 凭据并将 query/fragment 中的 `token` / `key` / `secret` / `auth` / `session` 等敏感参数脱敏为 `[REDACTED]`。
 
+<p align="center">
+  <img src="docs/assets/showcase-voice-grab.png" width="860" alt="边录边说离线转写、Desktop Grab 语义上下文与二维码悬停液态玻璃快捷浮条" />
+</p>
+
 ---
 
 ## 核心截图、标注与录屏能力
+
+<p align="center">
+  <img src="docs/assets/showcase-workbench.png" width="860" alt="Snapcut 核心原生工作台：120Hz 智能框选、贴图划词、磁吸拼贴、滚动长图、双屏录屏与视觉记忆" />
+</p>
 
 ### 1. 120Hz 智能框选、二维码快捷浮条、像素测距与可编辑标注
 - **WindowServer 120Hz 硬件级丝滑框选**：自动识别窗口、表格、控件与光学二维码边界，悬停形变全交 Core Animation 渲染服务端硬件插值；像素级放大镜一键取色。
 - **二维码悬停液态玻璃快捷浮条**：悬停识别到二维码时，在选区正下方即时浮现单行 38pt 浅色液态玻璃胶囊，一键静默「复制」或「打开链接」，无需落框导出。
 - **像素测距与隐私脱敏**：编辑态按住 `⌃` 开启双轴像素测距标尺（单击可落标）；支持马赛克/模糊打码、敏感信息一键脱敏 `⇧M`（支持自定义敏感词与白名单胶囊标签）、箭头、矩形、椭圆、文字、序号、聚光灯、`⌘D` 复刻标注与 `⌘Z` 步步可撤。
 
-<p align="center">
-  <img src="docs/assets/demo-annotate.gif" width="780" alt="智能选区取色与快速标注" />
-</p>
-
 ### 2. 桌面贴图、Vision 逐字划词与端侧离线翻译（`⌘L`）
 悬浮贴图支持缩放、半透明对照（`⌥+滚轮` / `D` 50% 对比）与原地无损再标注（`E`）；按 `T` 开启 Vision 逐字划词（代码与日志双击精准选纯数字与标识符，不带引号）；按 `⌘L` 调用 macOS 原生端侧翻译引擎原地对照翻译并一键复制译文。
-
-<p align="center">
-  <img src="docs/assets/demo-pin.gif" width="780" alt="桌面贴图逐字划词与半透明对照" />
-</p>
 
 ### 3. 多图磁吸拼贴 & 跨图连线标注
 多张桌面贴图靠近自动磁吸成组，一键合并拼图并在同一画布中完成序号标号与跨图箭头连线；拼贴组同样支持 `⌘↩` 直接整组发给 AI，设计稿对比与评审反馈一步到位。
 
-<p align="center">
-  <img src="docs/assets/demo-collage.gif" width="780" alt="多图磁吸拼贴与跨图标注" />
-</p>
-
 ### 4. 滚动长图预览浮卡 & 结构化表格 OCR
 60fps 流式拼接长文档，触底自动弹出浅色磨砂预览浮卡并支持一键复制/贴图/标注/发给 AI（超长竖图发 AI 自动按可读比例分段）；框选任意数据表格按 `O` 离线识别，一键切换并复制真表格排版（粘贴到飞书/Notion 还原表格）、TSV（`⌘T`）或标准 Markdown。
 
-<p align="center">
-  <img src="docs/assets/demo-scroll-ocr.gif" width="780" alt="滚动长图拼接与结构化表格 OCR" />
-</p>
-
 ### 5. 右下角通知与贴图「即拖即插」
 截图复制与录屏结束后可直接从右下角悬浮通知或桌面贴图左上角拖入文档/聊天框，内置 `CoreDrag` 双层自愈防卡死；拖入已启用 AI 宿主时自动瘦身，拖入聊天/文档工具保持原图无损。
-
-<p align="center">
-  <img src="docs/assets/demo-drag.gif" width="780" alt="右下角通知与桌面贴图直接拖出" />
-</p>
 
 ### 6. 原生级双屏录屏、实时激光笔画板与 120Hz 视觉记忆库（`⌥⌘V`）
 - **追平系统原生帧率的录屏引擎**：WindowServer 零排除硬件快路径消除指针延迟与掉帧，支持**双屏同时录制拼接单 MP4**、5 秒分片防断电损毁、点击涟漪、按键浮标、系统声与麦克风混音（同步驱动边录边说转写）、0ms 后台异步导出及纯 Swift 差分高压缩 GIF89a 编码。
 - **MP4 录屏实时画板与本地视频后处理**：录制中按 `⌥D` 呼出实时画板（无留痕彗星激光笔 + 画笔/箭头/矩形，控制条与边框 100% 不入镜）；预览窗支持无损裁剪、三档压缩、`0.5×–2×` 变速不变调导出、抽帧与转 GIF，也可从菜单栏打开任意本地 `.mp4/.mov` 裁剪转 GIF。
 - **120Hz 虚拟化视觉记忆库**：可视化网格支持按关键词、来源 App、星标、录屏分类与口述内容秒搜即用，拖拽入框后自动收起；空闲常驻内存压至 **~19 MB**（0% CPU），并内置空闲零开销脱敏黑匣子日志供问题排查一键导出。
-
-<p align="center">
-  <img src="docs/assets/demo-record-history.gif" width="780" alt="区域录屏与视觉记忆秒搜" />
-</p>
 
 ---
 
@@ -155,7 +143,7 @@ mcak dev                  # 或 make dev && open build/Snapcut.app
 bash scripts/test-all.sh  # 运行架构守卫与全量 35 套自动化测试
 ```
 
-- **设计体系与 Token**：[`design/DESIGN_TOKENS.md`](design/DESIGN_TOKENS.md) · [`design/tokens.css`](design/tokens.css) · [`Sources/UI/DesignTokens.swift`](Sources/UI/DesignTokens.swift)
+- **设计体系与 HTML 展示页**：[`design/DESIGN_TOKENS.md`](design/DESIGN_TOKENS.md) · [`design/tokens.css`](design/tokens.css) · [`design/showcase/`](design/showcase/)（`bash design/showcase/render.sh` 一键同步重渲全部配图） · [`Sources/UI/DesignTokens.swift`](Sources/UI/DesignTokens.swift)
 - **六边形架构规范**：[`docs/05-architecture-hexagonal.md`](docs/05-architecture-hexagonal.md) · [`AGENTS.md`](AGENTS.md)
 
 </details>

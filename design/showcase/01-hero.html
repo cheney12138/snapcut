@@ -1,0 +1,1682 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=1680, height=900, initial-scale=1.0" />
+  <title>Snapcut — Hero Showcase</title>
+  <link rel="stylesheet" href="../tokens.css" />
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 1680px;
+      height: 900px;
+      overflow: hidden;
+      font-family: var(--font-sans);
+      color: var(--dt-label-1);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      background: #C9DEF2;
+    }
+
+    .stage {
+      position: relative;
+      width: 1680px;
+      height: 900px;
+      overflow: hidden;
+      /* macOS Tahoe morning light: crisp sky blue sweeping into warm cream & apricot */
+      background:
+        radial-gradient(ellipse 980px 680px at 14% 12%, rgba(255, 252, 245, 0.92) 0%, rgba(255, 252, 245, 0) 62%),
+        radial-gradient(ellipse 920px 640px at 88% 18%, rgba(126, 184, 240, 0.85) 0%, rgba(126, 184, 240, 0) 60%),
+        radial-gradient(ellipse 840px 600px at 78% 82%, rgba(247, 198, 152, 0.78) 0%, rgba(247, 198, 152, 0) 64%),
+        radial-gradient(ellipse 860px 620px at 24% 88%, rgba(154, 198, 238, 0.86) 0%, rgba(154, 198, 238, 0) 62%),
+        linear-gradient(132deg, #D5E8F9 0%, #EAF0F6 32%, #F5EEE3 64%, #BCD7F2 100%);
+    }
+
+    .wallpaper-silk {
+      position: absolute;
+      inset: 0;
+      width: 1680px;
+      height: 900px;
+      pointer-events: none;
+      z-index: 1;
+    }
+
+    /* Background desktop windows for authentic glass refraction */
+    .bg-win {
+      position: absolute;
+      border-radius: 14px;
+      overflow: hidden;
+      z-index: 2;
+      box-shadow: 0 24px 60px rgba(24, 39, 64, 0.16), 0 0 0 0.5px rgba(255, 255, 255, 0.55);
+    }
+
+    .bg-win-code {
+      left: 1030px;
+      top: 56px;
+      width: 690px;
+      height: 760px;
+      background: rgba(24, 28, 36, 0.90);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .bg-win-bar {
+      height: 36px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 14px;
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.08);
+      background: rgba(34, 38, 46, 0.92);
+    }
+
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+    }
+    .dot-r { background: #FF5F57; opacity: 0.85; }
+    .dot-y { background: #FEBC2E; opacity: 0.85; }
+    .dot-g { background: #28C840; opacity: 0.85; }
+
+    .bg-code-lines {
+      padding: 20px 24px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 2.05;
+      color: rgba(218, 228, 244, 0.28);
+      user-select: none;
+      -webkit-mask-image: linear-gradient(180deg, transparent 0%, transparent 190px, rgba(0, 0, 0, 0.9) 270px, rgba(0, 0, 0, 1) 100%);
+      mask-image: linear-gradient(180deg, transparent 0%, transparent 190px, rgba(0, 0, 0, 0.9) 270px, rgba(0, 0, 0, 1) 100%);
+    }
+    .bg-code-lines .kw { color: rgba(122, 180, 255, 0.45); }
+    .bg-code-lines .fn { color: rgba(145, 224, 182, 0.38); }
+    .bg-code-lines .st { color: rgba(245, 198, 138, 0.40); }
+    .bg-code-lines .cm { color: rgba(160, 174, 196, 0.25); }
+
+    .bg-win-notes {
+      left: -40px;
+      top: 112px;
+      width: 440px;
+      height: 580px;
+      background: rgba(255, 255, 255, 0.78);
+      border: 0.5px solid rgba(255, 255, 255, 0.82);
+    }
+
+    .bg-notes-bar {
+      height: 36px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 14px;
+      background: rgba(246, 247, 250, 0.88);
+      border-bottom: 0.5px solid rgba(0, 0, 0, 0.06);
+    }
+
+    .bg-notes-body {
+      padding: 24px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .sk-line {
+      height: 10px;
+      border-radius: 5px;
+      background: rgba(28, 42, 66, 0.08);
+    }
+    .sk-block {
+      height: 92px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, rgba(0, 122, 255, 0.12), rgba(247, 198, 152, 0.18));
+      margin-top: 8px;
+    }
+
+    /* Dim scrim covering desktop outside bright capture selection */
+    .scrim {
+      position: absolute;
+      inset: 34px 0 0 0;
+      background: rgba(10, 14, 22, 0.28);
+      z-index: 5;
+      pointer-events: none;
+    }
+
+    /* Top macOS Menu Bar (34px) */
+    .menubar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 34px;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 18px;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.62) 0%, rgba(246, 248, 252, 0.46) 100%);
+      backdrop-filter: blur(26px) saturate(190%);
+      -webkit-backdrop-filter: blur(26px) saturate(190%);
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.52);
+      box-shadow: 0 1px 6px rgba(0, 0, 0, 0.06);
+      font-size: 13px;
+      color: rgba(0, 0, 0, 0.86);
+    }
+
+    .mb-left, .mb-right {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .mb-brand {
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .mb-item {
+      font-weight: 500;
+      opacity: 0.84;
+    }
+    .mb-status-pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 28px;
+      height: 22px;
+      border-radius: 6px;
+      background: rgba(0, 122, 255, 0.14);
+      color: var(--dt-accent);
+    }
+    .mb-right {
+      gap: 14px;
+      font-weight: 500;
+      font-size: 12.5px;
+    }
+
+    /* ============================================================
+     * Main Capture Selection Stage (Left-Center Focal Point)
+     * Exact 2:1 aspect ratio matching 1040 x 520 readout
+     * ============================================================ */
+    .selection-badge {
+      position: absolute;
+      left: 76px;
+      top: 132px;
+      height: 24px;
+      padding: 0 10px;
+      border-radius: var(--r-sm);
+      background: var(--dt-capsule-dark);
+      backdrop-filter: blur(18px) saturate(160%);
+      -webkit-backdrop-filter: blur(18px) saturate(160%);
+      border: 0.5px solid rgba(255, 255, 255, 0.16);
+      color: var(--dt-dark-label-1);
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11px;
+      font-weight: 500;
+      z-index: 22;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.24);
+    }
+    .badge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dt-accent-dark);
+    }
+    .badge-sep {
+      width: 1px;
+      height: 10px;
+      background: rgba(255, 255, 255, 0.24);
+    }
+
+    .selection-frame {
+      position: absolute;
+      left: 76px;
+      top: 164px;
+      width: 960px;
+      height: 480px;
+      z-index: 20;
+      background: #FFFFFF;
+      box-shadow:
+        0 28px 68px rgba(14, 24, 42, 0.30),
+        0 0 0 1.5px var(--dt-accent);
+      overflow: visible;
+    }
+
+    /* 8 White Circular Handles (10px) */
+    .handle {
+      position: absolute;
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: #FFFFFF;
+      border: 1.5px solid var(--dt-accent);
+      box-shadow: var(--shadow-knob);
+      z-index: 26;
+    }
+    .h-tl { left: -5px; top: -5px; }
+    .h-tc { left: calc(50% - 5px); top: -5px; }
+    .h-tr { right: -5px; top: -5px; }
+    .h-ml { left: -5px; top: calc(50% - 5px); }
+    .h-mr { right: -5px; top: calc(50% - 5px); }
+    .h-bl { left: -5px; bottom: -5px; }
+    .h-bc { left: calc(50% - 5px); bottom: -5px; }
+    .h-br { right: -5px; bottom: -5px; }
+
+    /* Crisp Real UI Card inside the bright capture selection */
+    .capture-content {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background:
+        radial-gradient(ellipse 560px 300px at 88% 12%, rgba(0, 122, 255, 0.05) 0%, rgba(0, 122, 255, 0) 70%),
+        linear-gradient(180deg, #FFFFFF 0%, #F9FAFC 100%);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .app-chrome {
+      height: 44px;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid rgba(0, 0, 0, 0.06);
+      background: rgba(252, 252, 254, 0.92);
+    }
+    .chrome-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .chrome-dots {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .chrome-path {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--dt-label-2);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .chrome-path strong {
+      color: var(--dt-label-1);
+      font-weight: 600;
+    }
+    .chrome-badge {
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 11px;
+      background: var(--dt-ok-soft);
+      color: var(--dt-ok-ink);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .chrome-badge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dt-ok);
+    }
+
+    .capture-body {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 296px;
+      gap: 32px;
+      padding: 34px 36px 28px;
+      position: relative;
+    }
+
+    .card-left {
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-start;
+      gap: 22px;
+    }
+
+    .product-head {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .app-icon-box {
+      width: 68px;
+      height: 68px;
+      border-radius: 16px;
+      overflow: hidden;
+      flex-shrink: 0;
+      box-shadow: 0 8px 22px rgba(0, 0, 0, 0.14), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+    }
+    .app-icon-box img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .product-title {
+      font-family: var(--font-display);
+      font-size: 27px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: rgba(0, 0, 0, 0.90);
+      line-height: 1.15;
+    }
+    .product-sub {
+      margin-top: 6px;
+      font-size: 14px;
+      color: var(--dt-label-2);
+      font-weight: 450;
+    }
+
+    /* Key Specs Strip */
+    .spec-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+    .spec-cell {
+      padding: 13px 15px;
+      border-radius: 12px;
+      background: rgba(0, 0, 0, 0.03);
+      border: 1px solid rgba(0, 0, 0, 0.055);
+    }
+    .spec-val {
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--dt-label-1);
+    }
+    .spec-lbl {
+      margin-top: 3px;
+      font-size: 11.5px;
+      color: var(--dt-label-2);
+      font-weight: 500;
+    }
+
+    /* Mosaic Redacted Credential Row */
+    .secret-card {
+      position: relative;
+      padding: 15px 18px;
+      border-radius: 12px;
+      background: #F4F6FA;
+      border: 1px solid rgba(0, 0, 0, 0.07);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .secret-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .secret-key {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      color: rgba(0, 0, 0, 0.72);
+    }
+    .mosaic-strip {
+      display: grid;
+      grid-template-columns: repeat(18, 9px);
+      grid-template-rows: repeat(3, 8px);
+      border-radius: 5px;
+      overflow: hidden;
+      box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+    }
+    .redacted-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 6px;
+      background: var(--dt-accent-soft);
+      color: var(--dt-accent);
+      font-size: 11.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .capture-footnote {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--dt-label-2);
+      font-weight: 500;
+    }
+    .fn-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .fn-item svg {
+      color: var(--dt-accent);
+    }
+
+    /* Right column inside capture selection: QR Code Card */
+    .qr-panel {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      padding: 20px 20px 18px;
+      border-radius: 16px;
+      background: #FFFFFF;
+      border: 1px solid rgba(0, 0, 0, 0.075);
+      box-shadow: 0 6px 24px rgba(15, 25, 45, 0.06);
+      height: 298px;
+    }
+    .qr-top-label {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--dt-label-2);
+      margin-bottom: 14px;
+    }
+    .qr-top-label .qr-live {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--dt-accent);
+      font-size: 11px;
+    }
+    .qr-svg-wrap {
+      width: 188px;
+      height: 188px;
+      padding: 12px;
+      border-radius: 14px;
+      background: #FFFFFF;
+      border: 1.5px solid rgba(0, 122, 255, 0.42);
+      box-shadow: 0 4px 16px rgba(0, 122, 255, 0.09);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .qr-caption {
+      margin-top: 14px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--dt-label-3);
+    }
+
+    /* Crisp Red Annotation Arrow inside Selection */
+    .anno-arrow-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 23;
+    }
+
+    /* 38pt QR Hover Liquid Glass Quick Action Pill */
+    .qr-quick-pill {
+      position: absolute;
+      right: 16px;
+      bottom: 24px;
+      height: 38px;
+      padding: 0 8px 0 12px;
+      border-radius: 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 28;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.80) 0%, rgba(246, 249, 255, 0.68) 100%);
+      backdrop-filter: blur(22px) saturate(190%);
+      -webkit-backdrop-filter: blur(22px) saturate(190%);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.92),
+        var(--shadow-pill);
+      white-space: nowrap;
+    }
+    .qr-pill-icon {
+      color: var(--dt-accent);
+      display: inline-flex;
+      align-items: center;
+    }
+    .qr-pill-url {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--dt-label-1);
+      letter-spacing: -0.01em;
+    }
+    .qr-pill-sep {
+      width: 1px;
+      height: 16px;
+      background: rgba(0, 0, 0, 0.12);
+    }
+    .qr-pill-btn {
+      height: 26px;
+      padding: 0 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .qr-pill-copy {
+      background: rgba(0, 0, 0, 0.06);
+      color: var(--dt-label-1);
+    }
+    .qr-pill-open {
+      background: var(--dt-accent);
+      color: #FFFFFF;
+    }
+
+    /* Dark Tooltip anchored mathematically centered 14px above active Mosaic button */
+    .tb-btn.active {
+      position: relative;
+      background: var(--dt-accent);
+      color: #FFFFFF;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+    }
+    .toolbar-tooltip {
+      position: absolute;
+      left: 50%;
+      bottom: calc(100% + 14px);
+      transform: translateX(-50%);
+      height: 29px;
+      padding: 0 11px;
+      border-radius: 8px;
+      background: rgba(24, 26, 32, 0.90);
+      backdrop-filter: blur(18px) saturate(170%);
+      -webkit-backdrop-filter: blur(18px) saturate(170%);
+      border: 0.5px solid rgba(255, 255, 255, 0.18);
+      color: rgba(255, 255, 255, 0.96);
+      font-size: 11.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      z-index: 34;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .toolbar-tooltip kbd {
+      font-family: var(--font-sans);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1.5px 5px;
+      border-radius: 4px;
+      background: rgba(255, 255, 255, 0.14);
+      color: rgba(255, 255, 255, 0.86);
+    }
+    .toolbar-tooltip::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      bottom: -5px;
+      width: 9px;
+      height: 9px;
+      background: rgba(24, 26, 32, 0.88);
+      border-right: 0.5px solid rgba(255, 255, 255, 0.18);
+      border-bottom: 0.5px solid rgba(255, 255, 255, 0.18);
+      transform: translateX(-50%) rotate(45deg);
+    }
+
+    /* Main Light Crystal Annotation Toolbar (12px below selection) */
+    .main-toolbar {
+      position: absolute;
+      left: 76px;
+      top: 656px;
+      width: 960px;
+      height: 52px;
+      padding: 0 12px;
+      border-radius: var(--r-xl);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      z-index: 30;
+    }
+
+    .tb-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .tb-sep {
+      width: 1px;
+      height: 22px;
+      background: rgba(0, 0, 0, 0.12);
+      margin: 0 4px;
+    }
+    .tb-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 8.5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: rgba(0, 0, 0, 0.80);
+      flex-shrink: 0;
+    }
+    .tb-btn.muted {
+      color: rgba(0, 0, 0, 0.34);
+    }
+    .tb-btn.danger {
+      color: rgba(0, 0, 0, 0.62);
+    }
+
+    .tb-ai-btn {
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8.5px;
+      background: var(--dt-accent-soft);
+      color: var(--dt-accent);
+      font-size: 13px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .tb-ai-btn kbd {
+      font-family: var(--font-sans);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 1.5px 5px;
+      border-radius: 4px;
+      background: rgba(0, 122, 255, 0.14);
+      color: var(--dt-accent);
+    }
+
+    .tb-copy-btn {
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 8.5px;
+      background: var(--dt-accent);
+      color: #FFFFFF;
+      font-size: 13px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      white-space: nowrap;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    }
+
+    /* ============================================================
+     * Right Floating Glass Column (Brand Eyebrow + 2 AI Glass Cards)
+     * ============================================================ */
+    .right-column {
+      position: absolute;
+      left: 1084px;
+      top: 164px;
+      width: 520px;
+      height: 544px;
+      z-index: 25;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 18px;
+    }
+
+    .brand-header {
+      padding: 6px 4px 2px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-icon {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      overflow: hidden;
+      box-shadow: 0 6px 16px rgba(0, 0, 0, 0.24), 0 0 0 0.5px rgba(255, 255, 255, 0.6);
+    }
+    .brand-icon img {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .brand-name {
+      font-family: var(--font-display);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      color: #FFFFFF;
+      text-shadow: 0 1px 12px rgba(0, 0, 0, 0.24);
+    }
+    .brand-ver {
+      height: 22px;
+      padding: 0 9px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.22);
+      border: 0.5px solid rgba(255, 255, 255, 0.36);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      color: #FFFFFF;
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+    }
+    .brand-tagline {
+      font-size: 15px;
+      font-weight: 500;
+      color: rgba(255, 255, 255, 0.90);
+      letter-spacing: -0.005em;
+      text-shadow: 0 1px 10px rgba(0, 0, 0, 0.24);
+    }
+
+    /* Card 1: Dark HUD Glass MCP Live Preview */
+    .hud-card {
+      border-radius: var(--r-xxl);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .hud-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .hud-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--dt-dark-label-1);
+    }
+    .hud-live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--dt-ok-dark);
+    }
+    .hud-zero-pill {
+      height: 23px;
+      padding: 0 10px;
+      border-radius: 11.5px;
+      background: rgba(10, 132, 255, 0.20);
+      border: 0.5px solid rgba(10, 132, 255, 0.42);
+      color: #7AC0FF;
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .hud-rows {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .hud-row {
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--font-mono);
+    }
+    .hud-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+    }
+    .hud-fn {
+      color: #7AC0FF;
+      font-weight: 600;
+    }
+    .hud-meta {
+      color: rgba(255, 255, 255, 0.48);
+      font-size: 10.5px;
+    }
+    .hud-val {
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.90);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .hud-foot {
+      padding-top: 10px;
+      border-top: 0.5px solid rgba(255, 255, 255, 0.12);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: rgba(255, 255, 255, 0.62);
+    }
+    .hud-foot kbd {
+      font-family: var(--font-sans);
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.10);
+      color: rgba(255, 255, 255, 0.86);
+    }
+
+    /* Card 2: Light Frosted Token Savings Mini Audit */
+    .audit-card {
+      border-radius: var(--r-xxl);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 13px;
+    }
+    .audit-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .audit-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--dt-label-1);
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .audit-seg {
+      display: inline-flex;
+      padding: 2px;
+      border-radius: 7px;
+      background: rgba(0, 0, 0, 0.06);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--dt-label-2);
+    }
+    .audit-seg span {
+      padding: 2.5px 9px;
+      border-radius: 5px;
+    }
+    .audit-seg span.on {
+      background: #FFFFFF;
+      color: var(--dt-label-1);
+      font-weight: 600;
+      box-shadow: 0 1px 2.5px rgba(0, 0, 0, 0.12);
+    }
+
+    .audit-metric-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+    .audit-big {
+      font-family: var(--font-display);
+      font-size: 32px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      color: var(--dt-label-1);
+    }
+    .audit-big small {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--dt-accent);
+      margin-left: 8px;
+      letter-spacing: 0;
+    }
+    .audit-delta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--dt-label-2);
+    }
+
+    .audit-bar-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .audit-bar {
+      width: 100%;
+      height: 8px;
+      border-radius: 4px;
+      background: rgba(0, 122, 255, 0.14);
+      overflow: hidden;
+      display: flex;
+    }
+    .audit-bar-sent {
+      width: 14%;
+      height: 100%;
+      background: var(--dt-accent);
+      border-radius: 4px;
+    }
+    .audit-bar-labels {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--dt-label-2);
+      font-weight: 500;
+    }
+
+    .audit-foot {
+      padding-top: 10px;
+      border-top: 0.5px solid rgba(0, 0, 0, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 550;
+      color: var(--dt-label-2);
+    }
+    .audit-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--dt-label-1);
+    }
+    .audit-chip-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--dt-ok);
+    }
+
+    /* Subtle frosted macOS Dock silhouette at bottom */
+    .dock {
+      position: absolute;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      height: 58px;
+      padding: 0 12px;
+      border-radius: 18px;
+      background: rgba(255, 255, 255, 0.30);
+      backdrop-filter: blur(24px) saturate(180%);
+      -webkit-backdrop-filter: blur(24px) saturate(180%);
+      border: 0.5px solid rgba(255, 255, 255, 0.44);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.16);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      z-index: 12;
+      opacity: 0.72;
+    }
+    .dock-item {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.16);
+    }
+    .dock-item img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .dock-sep {
+      width: 1px;
+      height: 30px;
+      background: rgba(255, 255, 255, 0.40);
+      margin: 0 2px;
+    }
+    .dock-dot {
+      position: absolute;
+      bottom: -6px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 4px;
+      height: 4px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.90);
+    }
+    .dock-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <!-- Pure SVG Morning Silk Ribbons -->
+    <svg class="wallpaper-silk" viewBox="0 0 1680 900" fill="none" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none">
+      <defs>
+        <linearGradient id="silk1" x1="0" y1="0" x2="1680" y2="900" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.52"/>
+          <stop offset="48%" stop-color="#A8CEFA" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="#F7C79E" stop-opacity="0.34"/>
+        </linearGradient>
+        <linearGradient id="silk2" x1="1680" y1="0" x2="0" y2="900" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#76B4F4" stop-opacity="0.38"/>
+          <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#F2B88C" stop-opacity="0.30"/>
+        </linearGradient>
+        <linearGradient id="silk3" x1="200" y1="900" x2="1480" y2="80" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stop-color="#9AC6F2" stop-opacity="0.32"/>
+          <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+        </linearGradient>
+      </defs>
+      <path d="M-80 620 C 320 420, 620 790, 1080 510 C 1340 350, 1520 420, 1780 260 L 1780 940 L -80 940 Z" fill="url(#silk1)"/>
+      <path d="M-60 280 C 260 540, 740 160, 1180 340 C 1420 438, 1560 190, 1760 120 L 1760 -40 L -60 -40 Z" fill="url(#silk2)"/>
+      <path d="M-40 760 C 400 580, 760 880, 1240 640 C 1480 520, 1620 610, 1740 540 L 1740 940 L -40 940 Z" fill="url(#silk3)"/>
+    </svg>
+
+    <!-- Background Peeking Desktop Windows (for natural frosted refraction) -->
+    <div class="bg-win bg-win-notes">
+      <div class="bg-notes-bar">
+        <span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span>
+      </div>
+      <div class="bg-notes-body">
+        <div class="sk-line" style="width: 56%;"></div>
+        <div class="sk-line" style="width: 82%;"></div>
+        <div class="sk-line" style="width: 68%;"></div>
+        <div class="sk-block"></div>
+        <div class="sk-line" style="width: 74%;"></div>
+        <div class="sk-line" style="width: 52%;"></div>
+        <div class="sk-block" style="height: 118px;"></div>
+      </div>
+    </div>
+
+    <div class="bg-win bg-win-code">
+      <div class="bg-win-bar">
+        <span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span>
+      </div>
+      <div class="bg-code-lines">
+        <div><span class="cm">// Snapcut MCP Helper · zero vision-token bridge</span></div>
+        <div><span class="kw">actor</span> <span class="fn">CaptureBridgeServer</span> {</div>
+        <div>&nbsp;&nbsp;<span class="kw">func</span> <span class="fn">readCaptureText</span>(id: String) -&gt; <span class="st">OCRPayload</span> {</div>
+        <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="kw">let</span> blocks = visionEngine.recognize(id)</div>
+        <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="kw">return</span> OCRPayload(blocks, redacted: <span class="st">true</span>)</div>
+        <div>&nbsp;&nbsp;}</div>
+        <div>&nbsp;&nbsp;<span class="kw">func</span> <span class="fn">extractQRCode</span>(in rect: CGRect) -&gt; URL?</div>
+        <div>&nbsp;&nbsp;<span class="kw">func</span> <span class="fn">voiceNoteTranscript</span>(session: UUID) -&gt; String</div>
+        <div>}</div>
+        <div style="margin-top: 12px;"><span class="cm">// Desktop Grab · 120Hz WindowServer layer</span></div>
+        <div><span class="kw">let</span> glass = DesignTokens.Mat.<span class="fn">fixedLightCrystalBlur</span>(</div>
+        <div>&nbsp;&nbsp;cornerRadius: <span class="st">14</span>, tintAlpha: <span class="st">0.08</span></div>
+        <div>)</div>
+      </div>
+    </div>
+
+    <!-- Ambient Dim Scrim outside Selection -->
+    <div class="scrim"></div>
+
+    <!-- Top Native macOS Menu Bar -->
+    <header class="menubar">
+      <div class="mb-left">
+        <svg width="14" height="17" viewBox="0 0 14 17" fill="currentColor" aria-hidden="true">
+          <path d="M11.6 9.02c-.02-1.88 1.54-2.79 1.61-2.83-.88-1.29-2.25-1.46-2.74-1.48-1.16-.12-2.28.69-2.87.69-.59 0-1.51-.67-2.48-.65-1.27.02-2.45.74-3.1 1.88-1.33 2.31-.34 5.72.95 7.59.63.92 1.38 1.94 2.37 1.9.95-.04 1.31-.61 2.46-.61 1.14 0 1.47.61 2.48.59 1.02-.02 1.67-.93 2.29-1.85.72-1.06 1.02-2.09 1.04-2.14-.02-.01-1.99-.77-2.01-3.09zM9.72 3.47c.53-.64.88-1.52.78-2.41-.76.03-1.69.51-2.23 1.14-.49.56-.92 1.46-.8 2.32.85.07 1.72-.43 2.25-1.05z"/>
+        </svg>
+        <span class="mb-brand">Snapcut</span>
+        <span class="mb-item">文件</span>
+        <span class="mb-item">编辑</span>
+        <span class="mb-item">视图</span>
+        <span class="mb-item">窗口</span>
+      </div>
+      <div class="mb-right">
+        <span class="mb-status-pill">
+          <svg width="15" height="15" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round">
+            <path d="M4 12 V7.5 A3.5 3.5 0 0 1 7.5 4 H12"/>
+            <path d="M20 4 H24.5 A3.5 3.5 0 0 1 28 7.5 V12"/>
+            <path d="M28 20 V24.5 A3.5 3.5 0 0 1 24.5 28 H20"/>
+            <path d="M12 28 H7.5 A3.5 3.5 0 0 1 4 24.5 V20"/>
+            <circle cx="16" cy="16" r="2.8" fill="currentColor" stroke="none"/>
+          </svg>
+        </span>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
+          <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
+          <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+          <circle cx="12" cy="20" r="1" fill="currentColor" stroke="none"/>
+        </svg>
+        <svg width="21" height="12" viewBox="0 0 24 13" fill="none" stroke="currentColor" stroke-width="1.5">
+          <rect x="1" y="1" width="19" height="11" rx="2.5" opacity="0.65"/>
+          <rect x="3" y="3" width="14" height="7" rx="1.2" fill="currentColor" stroke="none"/>
+          <path d="M22 4.5v4" stroke-linecap="round" opacity="0.55"/>
+        </svg>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <circle cx="11" cy="11" r="7"/>
+          <path d="m20 20-3.5-3.5"/>
+        </svg>
+        <span class="snapcut-tabular">周一 09:42</span>
+      </div>
+    </header>
+
+    <!-- Selection Dimension Badge -->
+    <div class="selection-badge snapcut-tabular">
+      <span class="badge-dot"></span>
+      <span>1040 × 520</span>
+      <span class="badge-sep"></span>
+      <span>二维码</span>
+    </div>
+
+    <!-- Main Bright Capture Selection (1:1 Snapcut Working State) -->
+    <section class="selection-frame">
+      <span class="handle h-tl"></span>
+      <span class="handle h-tc"></span>
+      <span class="handle h-tr"></span>
+      <span class="handle h-ml"></span>
+      <span class="handle h-mr"></span>
+      <span class="handle h-bl"></span>
+      <span class="handle h-bc"></span>
+      <span class="handle h-br"></span>
+
+      <div class="capture-content">
+        <div class="app-chrome">
+          <div class="chrome-left">
+            <div class="chrome-dots">
+              <span class="dot dot-r"></span><span class="dot dot-y"></span><span class="dot dot-g"></span>
+            </div>
+            <div class="chrome-path">
+              <span>cheney12138 /</span>
+              <strong>snapcut</strong>
+              <span>· Release v0.8.5</span>
+            </div>
+          </div>
+          <div class="chrome-badge">
+            <span class="chrome-badge-dot"></span>
+            Apple Silicon 原生
+          </div>
+        </div>
+
+        <div class="capture-body">
+          <!-- Left Column: Product Identity + Key Metrics + Redacted Token Row -->
+          <div class="card-left">
+            <div class="product-head">
+              <div class="app-icon-box">
+                <img src="../../docs/assets/app-icon.png" alt="Snapcut App Icon" />
+              </div>
+              <div>
+                <h1 class="product-title">Snapcut 工作台</h1>
+                <p class="product-sub">Apple 原生液态玻璃截图录屏 · 零污染 AI 视觉桥</p>
+              </div>
+            </div>
+
+            <div class="spec-grid">
+              <div class="spec-cell">
+                <div class="spec-val snapcut-tabular">~19 MB</div>
+                <div class="spec-lbl">空闲常驻内存</div>
+              </div>
+              <div class="spec-cell">
+                <div class="spec-val snapcut-tabular">120 Hz</div>
+                <div class="spec-lbl">WindowServer 光圈</div>
+              </div>
+              <div class="spec-cell">
+                <div class="spec-val snapcut-tabular">0%</div>
+                <div class="spec-lbl">后台空闲 CPU</div>
+              </div>
+            </div>
+
+            <div class="secret-card">
+              <div class="secret-left">
+                <span class="secret-key">MCP_TOKEN =</span>
+                <div class="mosaic-strip" id="mosaicBlock" aria-label="已脱敏马赛克"></div>
+              </div>
+              <span class="redacted-tag">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                  <path d="m9 12 2 2 4-4"/>
+                </svg>
+                智能脱敏
+              </span>
+            </div>
+
+            <div class="capture-footnote">
+              <span class="fn-item">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                一键复制或直传 AI
+              </span>
+              <span class="fn-item">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>
+                </svg>
+                100% 端侧离线识别
+              </span>
+              <span class="fn-item">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 17.5h7M17.5 14v7"/>
+                </svg>
+                自动识别二维码载荷
+              </span>
+            </div>
+          </div>
+
+          <!-- Right Column: Clean Vector QR Code Card -->
+          <div class="qr-panel">
+            <div class="qr-top-label">
+              <span>开源仓库</span>
+              <span class="qr-live">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                  <path d="M4 9V5h4M16 5h4v4M20 15v4h-4M8 19H4v-4"/>
+                </svg>
+                已识别
+              </span>
+            </div>
+            <div class="qr-svg-wrap" id="qrHost"></div>
+            <span class="qr-caption">扫码直达 GitHub Release</span>
+          </div>
+        </div>
+
+        <!-- Clean Red Annotation Arrow inside the open gap between Mosaic block and Redacted badge -->
+        <svg class="anno-arrow-layer" viewBox="0 0 960 480" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <filter id="arrowShadow" x="-10%" y="-10%" width="130%" height="130%">
+              <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#000000" flood-opacity="0.20"/>
+            </filter>
+          </defs>
+          <g filter="url(#arrowShadow)">
+            <path d="M472 288 C 430 276, 386 276, 344 285" stroke="#FF3B30" stroke-width="3.2" stroke-linecap="round"/>
+            <path d="M332 287 L 348 278 L 350 293 Z" fill="#FF3B30"/>
+          </g>
+        </svg>
+
+        <!-- 38pt QR Hover Liquid Glass Quick Action Pill -->
+        <div class="qr-quick-pill">
+          <span class="qr-pill-icon">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="6" height="6" rx="1"/>
+              <rect x="15" y="3" width="6" height="6" rx="1"/>
+              <rect x="3" y="15" width="6" height="6" rx="1"/>
+              <path d="M15 15h2v2h-2zM19 15h2v2h-2zM15 19h2v2h-2zM19 19h2v2h-2z"/>
+            </svg>
+          </span>
+          <span class="qr-pill-url">github.com/cheney12138/snapcut</span>
+          <span class="qr-pill-sep"></span>
+          <span class="qr-pill-btn qr-pill-copy">复制</span>
+          <span class="qr-pill-btn qr-pill-open">打开链接</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 1:1 Light Crystal Main Annotation Toolbar (0px border) -->
+    <nav class="main-toolbar snapcut-glass-crystal" aria-label="Snapcut 标注工具栏">
+      <!-- Group 1: Annotation Tools -->
+      <div class="tb-group">
+        <!-- 箭头 -->
+        <span class="tb-btn" title="箭头">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="6" y1="18" x2="18" y2="6"/><polyline points="10 6 18 6 18 14"/>
+          </svg>
+        </span>
+        <!-- 矩形 -->
+        <span class="tb-btn" title="矩形">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="5" width="16" height="14" rx="2.5"/>
+          </svg>
+        </span>
+        <!-- 椭圆 -->
+        <span class="tb-btn" title="椭圆">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <circle cx="12" cy="12" r="8"/>
+          </svg>
+        </span>
+        <!-- 文字 -->
+        <span class="tb-btn" title="文字">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 6h14M12 6v13M9 19h6"/>
+          </svg>
+        </span>
+        <!-- 马赛克 (Active solid blue pill with centered dark tooltip) -->
+        <span class="tb-btn active" title="马赛克">
+          <span class="toolbar-tooltip">
+            <span>智能脱敏</span>
+            <kbd>⇧M</kbd>
+          </span>
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+            <rect x="4" y="4" width="4.5" height="4.5" rx="1"/>
+            <rect x="9.75" y="4" width="4.5" height="4.5" rx="1" opacity="0.55"/>
+            <rect x="15.5" y="4" width="4.5" height="4.5" rx="1"/>
+            <rect x="4" y="9.75" width="4.5" height="4.5" rx="1" opacity="0.55"/>
+            <rect x="9.75" y="9.75" width="4.5" height="4.5" rx="1"/>
+            <rect x="15.5" y="9.75" width="4.5" height="4.5" rx="1" opacity="0.55"/>
+            <rect x="4" y="15.5" width="4.5" height="4.5" rx="1"/>
+            <rect x="9.75" y="15.5" width="4.5" height="4.5" rx="1" opacity="0.55"/>
+            <rect x="15.5" y="15.5" width="4.5" height="4.5" rx="1"/>
+          </svg>
+        </span>
+        <!-- 序号 -->
+        <span class="tb-btn" title="序号">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="8.5"/>
+            <path d="M10.5 9.8L12.5 8.5V15.5"/>
+          </svg>
+        </span>
+        <!-- 高亮 -->
+        <span class="tb-btn" title="高亮">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m9 11-6 6v3h9l3-3"/>
+            <path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/>
+          </svg>
+        </span>
+        <!-- 聚光灯 -->
+        <span class="tb-btn" title="聚光灯">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/>
+          </svg>
+        </span>
+      </div>
+
+      <span class="tb-sep"></span>
+
+      <!-- Group 2: Undo / Redo -->
+      <div class="tb-group">
+        <span class="tb-btn" title="撤销">
+          <svg width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
+          </svg>
+        </span>
+        <span class="tb-btn muted" title="重做">
+          <svg width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/>
+          </svg>
+        </span>
+      </div>
+
+      <span class="tb-sep"></span>
+
+      <!-- Group 3: Scroll / Record / Pin / More -->
+      <div class="tb-group">
+        <span class="tb-btn" title="滚动长截图">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="3" width="12" height="18" rx="2.5"/><path d="M12 7v10m-3-3 3 3 3-3"/>
+          </svg>
+        </span>
+        <span class="tb-btn" title="录屏">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="6" width="13" height="12" rx="2.5"/><path d="m16 10 5-3v10l-5-3z"/>
+          </svg>
+        </span>
+        <span class="tb-btn" title="贴图">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 17v5"/><path d="M5 17h14v-1.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V6h1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4h1v4.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24Z"/>
+          </svg>
+        </span>
+        <span class="tb-btn" title="更多">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5.5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18.5" cy="12" r="1.7"/>
+          </svg>
+        </span>
+      </div>
+
+      <span class="tb-sep"></span>
+
+      <!-- Group 4: AI / Copy / Save / Cancel -->
+      <div class="tb-group" style="gap: 7px;">
+        <span class="tb-ai-btn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>
+          </svg>
+          发给 AI
+          <kbd>⌘↩</kbd>
+        </span>
+        <span class="tb-copy-btn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+          </svg>
+          复制
+        </span>
+        <span class="tb-btn" title="保存">
+          <svg width="16.5" height="16.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>
+          </svg>
+        </span>
+        <span class="tb-btn danger" title="取消">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>
+          </svg>
+        </span>
+      </div>
+    </nav>
+
+    <!-- Right Column: Brand Anchor + 2 Floating Native Glass Info Cards -->
+    <aside class="right-column">
+      <div class="brand-header">
+        <div class="brand-row">
+          <div class="brand-icon">
+            <img src="../../docs/assets/app-icon.png" alt="Snapcut" />
+          </div>
+          <span class="brand-name">Snapcut</span>
+          <span class="brand-ver snapcut-tabular">v0.8.5 · Pure Swift 6</span>
+        </div>
+        <p class="brand-tagline">原生液态玻璃截图录屏 · 零污染 AI 视觉桥</p>
+      </div>
+
+      <!-- Card 1: Dark HUD Glass MCP Live Preview -->
+      <div class="hud-card snapcut-glass-hud">
+        <div class="hud-head">
+          <div class="hud-title-wrap">
+            <span class="hud-live-dot"></span>
+            <span>snapcut-mcp</span>
+          </div>
+          <span class="hud-zero-pill snapcut-tabular">0 Vision Tokens</span>
+        </div>
+
+        <div class="hud-rows">
+          <div class="hud-row">
+            <div class="hud-row-top">
+              <span class="hud-fn">read_capture_text()</span>
+              <span class="hud-meta snapcut-tabular">OCR · 14ms</span>
+            </div>
+            <div class="hud-val">"cheney12138 / snapcut · v0.8.5"</div>
+          </div>
+
+          <div class="hud-row">
+            <div class="hud-row-top">
+              <span class="hud-fn">desktop_grab.qr_payload</span>
+              <span class="hud-meta">QR · 静默识别</span>
+            </div>
+            <div class="hud-val">https://github.com/cheney12138/snapcut</div>
+          </div>
+
+          <div class="hud-row">
+            <div class="hud-row-top">
+              <span class="hud-fn">voice_note.transcript</span>
+              <span class="hud-meta">边录边说 · 端侧离线</span>
+            </div>
+            <div class="hud-val">"敏感 token 已自动马赛克脱敏，直接发 AI"</div>
+          </div>
+        </div>
+
+        <div class="hud-foot">
+          <span>不喂臃肿大图 · 直出结构化文本与事件</span>
+          <kbd>⌘↩ 直传</kbd>
+        </div>
+      </div>
+
+      <!-- Card 2: Light Frosted Token Savings Mini Audit -->
+      <div class="audit-card snapcut-glass-frosted">
+        <div class="audit-head">
+          <span class="audit-title">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#007AFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20V10"/><path d="M18 20V4"/><path d="M6 20v-4"/>
+            </svg>
+            AI 省流审计
+          </span>
+          <div class="audit-seg">
+            <span class="on">今日</span>
+            <span>7 天</span>
+            <span>累计</span>
+          </div>
+        </div>
+
+        <div class="audit-metric-row">
+          <div class="audit-big snapcut-tabular">-86%<small>已省视觉 Token</small></div>
+          <span class="audit-delta snapcut-tabular">24.8k → 3.4k</span>
+        </div>
+
+        <div class="audit-bar-wrap">
+          <div class="audit-bar">
+            <div class="audit-bar-sent"></div>
+          </div>
+          <div class="audit-bar-labels snapcut-tabular">
+            <span>实发文本 14%</span>
+            <span>截省图片编码 86%</span>
+          </div>
+        </div>
+
+        <div class="audit-foot snapcut-tabular">
+          <span class="audit-chip"><span class="audit-chip-dot"></span>空闲 ~19 MB</span>
+          <span>空闲 CPU 0%</span>
+          <span>100% 离线</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Subtle Frosted macOS Dock -->
+    <div class="dock" aria-hidden="true">
+      <div class="dock-wrap">
+        <div class="dock-item" style="background: linear-gradient(180deg, #52B1FF 0%, #1C7CF0 100%);">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 9v2M16 9v2M8 15c1.5 2 6.5 2 8 0"/>
+          </svg>
+        </div>
+      </div>
+      <div class="dock-wrap">
+        <div class="dock-item" style="background: linear-gradient(180deg, #32C5FF 0%, #007AFF 100%);">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="8"/><polygon points="10,14 11.5,11.5 14,10 12.5,12.5" fill="#FFFFFF" stroke="none"/>
+          </svg>
+        </div>
+      </div>
+      <div class="dock-wrap">
+        <div class="dock-item" style="background: linear-gradient(180deg, #2D323E 0%, #14171D 100%);">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="5 8 10 12 5 16"/><line x1="12" y1="16" x2="19" y2="16"/>
+          </svg>
+        </div>
+      </div>
+      <div class="dock-wrap">
+        <div class="dock-item">
+          <img src="../../docs/assets/app-icon.png" alt="" />
+        </div>
+        <span class="dock-dot"></span>
+      </div>
+      <div class="dock-wrap">
+        <div class="dock-item" style="background: linear-gradient(180deg, #FFE066 0%, #F5A623 100%);">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.9" stroke-linecap="round">
+            <path d="M5 7h14M5 12h14M5 17h9"/>
+          </svg>
+        </div>
+      </div>
+      <span class="dock-sep"></span>
+      <div class="dock-wrap">
+        <div class="dock-item" style="background: linear-gradient(180deg, #E6EBF2 0%, #BAC4D4 100%);">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#475569" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7h18v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M3 7l3-3h12l3 3"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Populate realistic multi-tone mosaic pixelation block
+    (function buildMosaic() {
+      const tones = [
+        '#B8C4D4', '#94A4BA', '#DCE2EC', '#7C8CA3', '#CAD3E0', '#E5EAF2',
+        '#A6B5CA', '#8596AE', '#CFD8E4', '#BCC7D7', '#9AAABF', '#D8DFEA'
+      ];
+      const host = document.getElementById('mosaicBlock');
+      const pattern = [
+        0,3,6,2,8,1,5,4,9,2,7,0,6,3,10,1,4,8,
+        4,1,7,5,0,9,3,8,2,11,4,6,1,9,5,0,7,2,
+        2,6,0,10,4,2,8,1,6,3,9,5,11,0,4,8,3,6
+      ];
+      pattern.forEach(idx => {
+        const sq = document.createElement('span');
+        sq.style.background = tones[idx % tones.length];
+        host.appendChild(sq);
+      });
+    })();
+
+    // Render crisp authentic-looking 21x21 vector QR code SVG
+    (function buildQR() {
+      const N = 21;
+      const grid = Array.from({ length: N }, () => Array(N).fill(0));
+      const reserved = Array.from({ length: N }, () => Array(N).fill(false));
+
+      function placeFinder(ox, oy) {
+        for (let y = -1; y <= 7; y++) {
+          for (let x = -1; x <= 7; x++) {
+            const gx = ox + x, gy = oy + y;
+            if (gx < 0 || gy < 0 || gx >= N || gy >= N) continue;
+            reserved[gy][gx] = true;
+            if (x === -1 || x === 7 || y === -1 || y === 7) {
+              grid[gy][gx] = 0;
+            } else if (x === 0 || x === 6 || y === 0 || y === 6 || (x >= 2 && x <= 4 && y >= 2 && y <= 4)) {
+              grid[gy][gx] = 1;
+            } else {
+              grid[gy][gx] = 0;
+            }
+          }
+        }
+      }
+
+      placeFinder(0, 0);
+      placeFinder(N - 7, 0);
+      placeFinder(0, N - 7);
+
+      for (let i = 8; i < N - 8; i++) {
+        grid[6][i] = i % 2 === 0 ? 1 : 0;
+        reserved[6][i] = true;
+        grid[i][6] = i % 2 === 0 ? 1 : 0;
+        reserved[i][6] = true;
+      }
+
+      // Deterministic balanced data matrix
+      let seed = 12138;
+      for (let y = 0; y < N; y++) {
+        for (let x = 0; x < N; x++) {
+          if (reserved[y][x]) continue;
+          seed = (seed * 1664525 + 1013904223) >>> 0;
+          grid[y][x] = ((seed >>> 24) % 100) < 52 ? 1 : 0;
+        }
+      }
+
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('viewBox', `0 0 ${N} ${N}`);
+      svg.setAttribute('width', '164');
+      svg.setAttribute('height', '164');
+
+      for (let y = 0; y < N; y++) {
+        for (let x = 0; x < N; x++) {
+          if (!grid[y][x]) continue;
+          const r = document.createElementNS(ns, 'rect');
+          r.setAttribute('x', x);
+          r.setAttribute('y', y);
+          r.setAttribute('width', 0.94);
+          r.setAttribute('height', 0.94);
+          r.setAttribute('rx', 0.2);
+          r.setAttribute('fill', '#111827');
+          svg.appendChild(r);
+        }
+      }
+      document.getElementById('qrHost').appendChild(svg);
+    })();
+  </script>
+</body>
+</html>
